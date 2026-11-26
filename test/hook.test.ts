@@ -409,9 +409,13 @@ test("every hook is copied into hooks/ by the release workflow and both READMEs'
 // The READMEs also list the archive's contents for readers, by hand.
 test("both READMEs list every hook in the release archive's contents", () => {
   const hooks = fs.readdirSync(path.join(root, "hooks"));
-  for (const [file, heading] of [["README.md", "## Expected Release Install Shape"], ["README.zh-CN.md", "## Release 归档内容"]]) {
+  for (const [file, heading] of [["README.md", "### Expected release install shape"], ["README.zh-CN.md", "### Release 归档内容"]]) {
     const text = fs.readFileSync(path.join(root, file), "utf8");
-    const section = text.slice(text.indexOf(heading), text.indexOf("\n## ", text.indexOf(heading) + heading.length));
+    const start = text.indexOf(heading);
+    assert.ok(start >= 0, `${file} is missing heading ${heading}`);
+    const rest = text.slice(start + heading.length);
+    const next = rest.search(/\n#{2,3} /);
+    const section = next === -1 ? text.slice(start) : text.slice(start, start + heading.length + next);
     for (const name of hooks) {
       assert.ok(section.includes(`\`hooks/${name}\``), `${file} does not list hooks/${name}`);
     }
