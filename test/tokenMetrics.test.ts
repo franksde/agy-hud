@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Readable } from "node:stream";
 import { strip, visibleLen } from "../src/ansi";
 import { defaultConfig } from "../src/config";
 import { runCli } from "../src/main";
 import { Payload, render } from "../src/statusline";
-import { collectTokenMetrics, decodeGenMetadata, defaultLoadSqlite, resolveConversationDbPath, sqliteSupported, SqliteModule, TokenMetrics } from "../src/tokenMetrics";
+import { collectTokenMetrics, decodeGenMetadata, defaultLoadSqlite, immutableUri, resolveConversationDbPath, sqliteSupported, SqliteModule, TokenMetrics } from "../src/tokenMetrics";
 import { spawnSync } from "node:child_process";
 
 // Every temp dir a test makes is removed when the file finishes.
@@ -30,13 +31,14 @@ const fVarint = (f: number, v: bigint | number) => Buffer.concat([encVarint((f <
 const fBytes = (f: number, b: Buffer) => Buffer.concat([encVarint((f << 3) | 2), encVarint(b.length), b]);
 const encDur = ([s, ns]: [number, number]) => Buffer.concat([fVarint(1, s), fVarint(2, ns)]);
 
-function encRow(o: { inp: number; out: number; cache?: number; ttft?: [number, number]; gen?: [number, number]; maxU64?: boolean }): Buffer {
+function encRow(o: { inp: number; out: number; cache?: number; ttft?: [number, number]; gen?: [number, number]; maxU64?: boolean; model?: string }): Buffer {
   const usage = [fVarint(1, 1535), fVarint(2, o.inp), fVarint(3, o.out)];
   if (o.cache !== undefined) usage.push(fVarint(5, o.cache));
   const f1 = [fBytes(4, Buffer.concat(usage))];
   if (o.maxU64) f1.push(fBytes(9, fVarint(2, 18446744073709551615n)));
   if (o.ttft) f1.push(fBytes(11, encDur(o.ttft)));
   if (o.gen) f1.push(fBytes(12, encDur(o.gen)));
+  if (o.model !== undefined) f1.push(fBytes(21, Buffer.from(o.model, "utf8")));
   return fBytes(1, Buffer.concat(f1));
 }
 
@@ -66,32 +68,61 @@ test("decodeGenMetadata decodes valid rows (including uint64 max sibling) and re
   }
 });
 
-test("collectTokenMetrics sums decodable rows and takes last-row TTFT and output/(ttft+gen) speed", () => {
-  const convDir = makeStubDb("conv-sum");
+test("collectTokenMetrics splits the current context and takes last-row TTFT and output/(ttft+gen) speed", () => {
+  const convDir = makeStubDb("conv-ctx");
   const rows = [
-    { data: encRow({ inp: 100_000, cache: 200_000, out: 4_000, ttft: [2, 0], gen: [8, 0] }) },
+    { data: encRow({ inp: 100_000, cache: 0, out: 4_000, ttft: [2, 0], gen: [8, 0] }) },
     { data: Buffer.from([0xff, 0xff]) },
     { data: "not-a-blob" },
     { data: encRow({ inp: 7_000, cache: 117_000, out: 1_000, ttft: [3, 900_000_000], gen: [5, 700_000_000] }) }
   ];
-  const payload: Payload = { conversation_id: "conv-sum" };
-  const got = collectTokenMetrics(payload, { includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows) });
+  const payload: Payload = { conversation_id: "conv-ctx" };
+  const run = (includeCounts: boolean, includeSpeed: boolean) => collectTokenMetrics(payload, { includeCounts, includeSpeed, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows) });
+  const got = run(true, true);
   assert.ok(got);
-  assert.equal(got.inputTokens, 107_000);
-  assert.equal(got.cacheReadTokens, 317_000);
+  // The latest prompt (124k) plus its reply (1k); 5k of those 125k were generated in this conversation.
+  assert.equal(got.inputTokens, 120_000);
   assert.equal(got.outputTokens, 5_000);
+  assert.equal(got.cacheHitRatio, 117_000 / 124_000); // of the latest prompt, the only thing a cache read can be part of
   assert.ok(Math.abs((got.ttftSeconds ?? 0) - 3.9) < 0.01);
   assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 104.17) < 0.05); // 1000 / (3.9 + 5.7)
 
-  const countsOnly = collectTokenMetrics(payload, { includeCounts: true, includeSpeed: false, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows) });
-  assert.equal(countsOnly?.inputTokens, 107_000);
+  const countsOnly = run(true, false);
+  assert.equal(countsOnly?.inputTokens, 120_000);
   assert.equal(countsOnly?.tokensPerSecond, undefined);
   assert.equal(countsOnly?.ttftSeconds, undefined);
 
-  const speedOnly = collectTokenMetrics(payload, { includeCounts: false, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows) });
+  const speedOnly = run(false, true);
   assert.equal(speedOnly?.inputTokens, 0);
-  assert.equal(speedOnly?.cacheReadTokens, undefined);
+  assert.equal(speedOnly?.cacheHitRatio, undefined);
   assert.ok(Math.abs((speedOnly?.tokensPerSecond ?? 0) - 104.17) < 0.05);
+});
+
+test("context counts never accumulate across requests and restart after a compaction", () => {
+  const convDir = makeStubDb("conv-long");
+  const run = (reqs: Array<Parameters<typeof encRow>[0]>) => {
+    const got = collectTokenMetrics({ conversation_id: "conv-long" }, { includeCounts: true, includeSpeed: false, conversationsDir: convDir, loadSqlite: () => fakeSqlite(reqs.map(o => ({ data: encRow(o) }))) });
+    return got && [got.inputTokens, got.cacheHitRatio, got.outputTokens];
+  };
+  // 200 requests resend the conversation 200 times; the context is still only the last one.
+  const many = Array.from({ length: 200 }, (_, i) => ({ inp: 1_000, cache: 100_000 + i * 1_000, out: 100 }));
+  assert.deepEqual(run(many), [300_100 - 20_000, 299_000 / 300_000, 20_000]);
+  // A compaction replaces the conversation with a summary, so earlier output is no longer in context.
+  const full = { inp: 10_000, cache: 490_000, out: 5_000 };
+  assert.deepEqual(run([full, { inp: 60_000, out: 300 }]), [60_000, 0, 300]);
+  assert.deepEqual(run([full, { inp: 60_000, out: 300 }, { inp: 1_000, cache: 60_000, out: 200 }]), [60_700, 60_000 / 61_000, 500]);
+  // Anything short of half is not a compaction. Output is capped, so input cannot go negative.
+  assert.deepEqual(run([full, { inp: 10_000, cache: 440_000, out: 100 }]), [445_000, 440_000 / 450_000, 5_100]);
+  assert.deepEqual(run([{ inp: 1_000, out: 900 }, { inp: 600, out: 100 }]), [0, 0, 700]);
+  // Exactly half is not below half; one token less is.
+  assert.deepEqual(run([{ inp: 120, out: 30 }, { inp: 60, out: 5 }]), [30, 0, 35]);
+  assert.deepEqual(run([{ inp: 120, out: 30 }, { inp: 59, out: 5 }]), [59, 0, 5]);
+  // A total past 2^53 is dropped rather than rounded.
+  assert.equal(run([{ inp: Number.MAX_SAFE_INTEGER, out: 1 }]), null);
+  // The same for the generated count alone, with a small total.
+  assert.equal(run([{ inp: 1_000, out: Number.MAX_SAFE_INTEGER }, { inp: 1_000, out: 1 }]), null);
+  // An all-zero row carries no prompt, so it neither resets nor replaces the context.
+  assert.deepEqual(run([full, { inp: 0, cache: 0, out: 0 }]), [500_000, 0.98, 5_000]);
 });
 
 test("collectTokenMetrics omits speed for short/implausible durations and guards TTFT bounds", () => {
@@ -133,16 +164,91 @@ test("sqliteSupported only accepts Node versions whose node:sqlite is unflagged 
   for (const v of ["22.13.0", "22.20.1", "23.4.0", "24.0.0", "25.1.0"]) assert.equal(sqliteSupported(v), true, v);
 });
 
-test("collectTokenMetrics never opens a DB whose WAL sidecars are missing, so SQLite cannot create them", () => {
-  const convDir = makeStubDb("conv-nowal");
-  fs.rmSync(path.join(convDir, "conv-nowal.db-wal"));
-  let loads = 0;
-  const opts = { includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => { loads += 1; return fakeSqlite([]); } };
-  assert.equal(collectTokenMetrics({ conversation_id: "conv-nowal" }, opts), null);
-  fs.writeFileSync(path.join(convDir, "conv-nowal.db-wal"), "stub");
-  fs.rmSync(path.join(convDir, "conv-nowal.db-shm"));
-  assert.equal(collectTokenMetrics({ conversation_id: "conv-nowal" }, opts), null);
-  assert.equal(loads, 0);
+test("collectTokenMetrics opens a DB without sidecars immutable, and never opens a half-present pair", () => {
+  const convDir = makeStubDb("conv-state");
+  const file = (suffix: string) => path.join(convDir, `conv-state.db${suffix}`);
+  const opened: string[] = [];
+  let onRead = () => {};
+  const sqlite: SqliteModule = {
+    DatabaseSync: class {
+      constructor(location: string, options?: { readOnly?: boolean }) { opened.push(`${location} ${options?.readOnly}`); }
+      prepare() { return { all: () => { onRead(); return [{ data: encRow({ inp: 10, out: 1 }) }]; } }; }
+      close() {}
+    }
+  };
+  const read = () => collectTokenMetrics({ conversation_id: "conv-state" }, { includeCounts: true, includeSpeed: false, conversationsDir: convDir, loadSqlite: () => sqlite });
+  const immutable = `${pathToFileURL(file("")).href}?immutable=1 true`;
+
+  assert.equal(read()?.inputTokens, 10);
+  assert.deepEqual(opened.splice(0), [`${file("")} true`]);
+
+  fs.rmSync(file("-wal"));
+  assert.equal(read(), null);
+  fs.rmSync(file("-shm"));
+  fs.writeFileSync(file("-wal"), "stub");
+  assert.equal(read(), null);
+  assert.deepEqual(opened, []);
+
+  // agy 1.5.20 closes the database about 30 s after a turn, which removes both files.
+  fs.rmSync(file("-wal"));
+  assert.equal(read()?.inputTokens, 10);
+  assert.deepEqual(opened.splice(0), [immutable]);
+
+  // agy reopens it mid-read. The main file is untouched, so the rows are a whole snapshot and stand;
+  // falling back to a plain open here could recreate the sidecars if agy closed again in between.
+  onRead = () => { for (const x of ["-wal", "-shm"]) fs.writeFileSync(file(x), "stub"); };
+  assert.equal(read()?.inputTokens, 10);
+  assert.deepEqual(opened.splice(0), [immutable]);
+
+  // The main file changes under the immutable read (a checkpoint): no rows, and no second open.
+  for (const x of ["-wal", "-shm"]) fs.rmSync(file(x));
+  onRead = () => fs.appendFileSync(file(""), "x");
+  assert.equal(read(), null);
+  assert.deepEqual(opened.splice(0), [immutable]);
+
+  // Same size, only the time moves: still a change.
+  onRead = () => fs.utimesSync(file(""), new Date(), new Date(Date.now() + 5_000));
+  assert.equal(read(), null);
+
+  // Same size and time, another file: a replacement between the stamps is a change too.
+  onRead = () => {
+    const { size, atime, mtime } = fs.statSync(file(""));
+    fs.writeFileSync(file(".new"), "y".repeat(size));
+    fs.utimesSync(file(".new"), atime, mtime);
+    fs.utimesSync(file(""), atime, mtime);
+    fs.renameSync(file(".new"), file(""));
+  };
+  fs.utimesSync(file(""), 1_000, 1_000);
+  assert.equal(read(), null);
+
+  // agy reopens it and is halfway through a checkpoint by the time the sidecars have been looked for.
+  // The stamp has to predate both looks, or the half-written file compares equal to itself.
+  onRead = () => {};
+  const patchable = fs as unknown as { statSync: (...a: unknown[]) => unknown };
+  const statSync = patchable.statSync;
+  for (const suffix of ["-wal", "-shm"]) {
+    let probed = false;
+    patchable.statSync = (p, ...rest) => {
+      try { return statSync(p, ...rest); }
+      finally { if (p === file(suffix) && !probed) { probed = true; fs.appendFileSync(file(""), "x"); } }
+    };
+    try { assert.equal(read(), null, suffix); } finally { patchable.statSync = statSync; }
+    assert.ok(probed, suffix);
+    assert.equal(read()?.inputTokens, 10);
+  }
+  opened.length = 0;
+
+  // An open that fails is not retried in another mode.
+  onRead = () => { throw new Error("busy"); };
+  assert.equal(read(), null);
+  assert.deepEqual(opened, [immutable]);
+});
+
+test("a closed database's URI keeps a UNC path in the path, where SQLite accepts it", () => {
+  // SQLite rejects any authority but localhost: file://server/share fails with "invalid uri authority".
+  assert.equal(immutableUri("file://server/share/a%20b/c.db"), "file:////server/share/a%20b/c.db?immutable=1");
+  assert.equal(immutableUri("file:///C:/Users/me/c.db"), "file:///C:/Users/me/c.db?immutable=1");
+  assert.equal(immutableUri("file:///Users/me/c.db"), "file:///Users/me/c.db?immutable=1");
 });
 
 test("speed needs both a valid TTFT and a generation duration and skips trailing zero-output rows", () => {
@@ -164,8 +270,14 @@ test("speed needs both a valid TTFT and a generation duration and skips trailing
     assert.ok(Math.abs((got?.tokensPerSecond ?? 0) - 100) < 0.01, `includeCounts=${includeCounts}`);
     assert.equal(got?.ttftSeconds, 2);
   }
+  // A row without a prompt is not a response (0 of 17,999 real rows have output alone), so it moves
+  // neither the counts nor the speed.
+  const stray = [rows[0], { data: encRow({ inp: 0, out: 8, ttft: [1, 0], gen: [1, 0] }) }];
+  const kept = collectTokenMetrics({ conversation_id: "conv-speed" }, { includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite(stray) });
+  assert.deepEqual([kept?.inputTokens, kept?.outputTokens, kept?.ttftSeconds], [1000, 500, 2]);
+  assert.equal(collectTokenMetrics({ conversation_id: "conv-speed" }, { includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite([stray[1]]) }), null);
   const countsOnly = collectTokenMetrics({ conversation_id: "conv-speed" }, { includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite([{ data: encRow({ inp: 900, out: 0, cache: 100 }) }]) });
-  assert.equal(countsOnly?.inputTokens, 900);
+  assert.equal(countsOnly?.inputTokens, 1000);
   assert.equal(countsOnly?.tokensPerSecond, undefined);
 });
 
@@ -188,6 +300,9 @@ test("loading node:sqlite prints nothing to stderr", { skip: !sqliteSupported() 
 });
 
 const realSqlite = defaultLoadSqlite();
+// node:sqlite accepts file: URIs from 22.15 / 23.10; before that the closed-database read finds nothing.
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+const uriSupported = nodeMajor > 23 || (nodeMajor === 23 && nodeMinor >= 10) || (nodeMajor === 22 && nodeMinor >= 15);
 
 test("reads a real WAL-mode SQLite DB end-to-end", { skip: realSqlite === null }, () => {
   const convDir = tempDir("agy-hud-wal-");
@@ -199,8 +314,8 @@ test("reads a real WAL-mode SQLite DB end-to-end", { skip: realSqlite === null }
   try {
     const got = collectTokenMetrics({ conversation_id: "conv-live" }, { includeCounts: true, includeSpeed: true, conversationsDir: convDir });
     assert.ok(got);
-    assert.equal(got.inputTokens, 17_000);
-    assert.equal(got.cacheReadTokens, 34_000);
+    assert.equal(got.inputTokens, 35_800);
+    assert.equal(got.cacheHitRatio, 24_000 / 36_000);
     assert.equal(got.outputTokens, 1_000);
     assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 100) < 0.01); // 800 / (4 + 4)
     assert.ok(Math.abs((got.ttftSeconds ?? 0) - 4) < 0.01);
@@ -209,52 +324,121 @@ test("reads a real WAL-mode SQLite DB end-to-end", { skip: realSqlite === null }
   }
 });
 
+test("reads a closed WAL-mode DB without creating sidecars", { skip: !uriSupported }, () => {
+  const convDir = tempDir("agy-hud-closed #%-");
+  const writer = new realSqlite!.DatabaseSync(path.join(convDir, "conv-closed.db"));
+  writer.exec?.("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+  writer.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run?.(0, encRow({ inp: 5_000, cache: 10_000, out: 200, ttft: [1, 0], gen: [1, 0] }));
+  writer.close();
+  assert.deepEqual(fs.readdirSync(convDir), ["conv-closed.db"]);
+  const got = collectTokenMetrics({ conversation_id: "conv-closed" }, { includeCounts: true, includeSpeed: true, conversationsDir: convDir });
+  assert.equal(got?.inputTokens, 15_000);
+  assert.equal(got?.cacheHitRatio, 10_000 / 15_000);
+  assert.deepEqual(fs.readdirSync(convDir), ["conv-closed.db"]);
+});
+
 test("renderer formats line 3, hit colors, toggles, width degradation, and single-line mode", () => {
   const basePayload: Payload = {
     cwd: "/work/agy-hud", model: { display_name: "Gemini 4 Neon (High)" },
     context_window: { used_percentage: 12 }, agent_state: "idle", plan_tier: "Ultra", terminal_width: 120
   };
-  const metrics: TokenMetrics = { inputTokens: 107_000, cacheReadTokens: 317_000, outputTokens: 5_000, ttftSeconds: 3.9, tokensPerSecond: 104.2 };
+  const metrics: TokenMetrics = { inputTokens: 83_170, cacheHitRatio: 95_692 / 99_449, outputTokens: 16_666, ttftSeconds: 3.9, tokensPerSecond: 104.2 };
   const cfg = { ...defaultConfig(), color: false, showTokens: true, showTokenSpeed: true };
 
   const full = render(basePayload, { config: cfg, tokenMetrics: metrics }).split("\n");
   assert.equal(full.length, 3);
-  assert.equal(full[2], "Tokens 429k [in 107k · cache 317k (75%) · out 5k] │ TTFT 3.9s │ 104 tok/s");
+  assert.equal(full[2], "Tokens 100k [in 83k (96% cached) · out 17k] │ TTFT 3.9s │ 104 tok/s");
 
   const colored = render(basePayload, { config: { ...cfg, color: true }, tokenMetrics: { ...metrics, tokensPerSecond: 9.44 } }).split("\n")[2];
-  assert.ok(colored.includes("\x1b[32m(75%)\x1b[0m"));
+  assert.ok(colored.includes("\x1b[32m(96% cached)\x1b[0m"));
   assert.ok(colored.includes("\x1b[90mTTFT 3.9s\x1b[0m"));
   assert.ok(colored.includes("\x1b[36m9.4 tok/s\x1b[0m"));
-  assert.ok(render(basePayload, { config: { ...cfg, color: true }, tokenMetrics: { inputTokens: 50_000, cacheReadTokens: 50_000, outputTokens: 1000 } }).split("\n")[2].includes("\x1b[33m(50%)\x1b[0m"));
-  assert.ok(render(basePayload, { config: { ...cfg, color: true }, tokenMetrics: { inputTokens: 90_000, cacheReadTokens: 10_000, outputTokens: 1000 } }).split("\n")[2].includes("\x1b[90m(10%)\x1b[0m"));
+  assert.ok(render(basePayload, { config: { ...cfg, color: true }, tokenMetrics: { inputTokens: 99_000, cacheHitRatio: 0.5, outputTokens: 1000 } }).split("\n")[2].includes("\x1b[33m(50% cached)\x1b[0m"));
+  assert.ok(render(basePayload, { config: { ...cfg, color: true }, tokenMetrics: { inputTokens: 99_000, cacheHitRatio: 0.1, outputTokens: 1000 } }).split("\n")[2].includes("\x1b[90m(10% cached)\x1b[0m"));
 
   assert.equal(render(basePayload, { config: { ...cfg, showTokens: false }, tokenMetrics: metrics }).split("\n")[2], "TTFT 3.9s │ 104 tok/s");
-  assert.equal(render(basePayload, { config: { ...cfg, showTokenSpeed: false }, tokenMetrics: metrics }).split("\n")[2], "Tokens 429k [in 107k · cache 317k (75%) · out 5k]");
+  assert.equal(render(basePayload, { config: { ...cfg, showTokenSpeed: false }, tokenMetrics: metrics }).split("\n")[2], "Tokens 100k [in 83k (96% cached) · out 17k]");
   assert.equal(render(basePayload, { config: { ...cfg, showTokens: false, showTokenSpeed: false }, tokenMetrics: metrics }).split("\n").length, 2);
 
   const atWidth = (w: number) => render({ ...basePayload, terminal_width: w }, { config: cfg, tokenMetrics: metrics }).split("\n")[2];
-  assert.equal(atWidth(60), "Tokens 429k (75% hit) │ TTFT 3.9s │ 104 tok/s");
-  assert.equal(atWidth(40), "Tokens 429k (75% hit) │ 104 tok/s");
-  assert.equal(atWidth(25), "Tokens 429k (75% hit)");
-  assert.equal(atWidth(15), "Tokens 429k");
+  assert.equal(atWidth(60), "Tokens 100k (96% hit) │ TTFT 3.9s │ 104 tok/s");
+  assert.equal(atWidth(40), "Tokens 100k (96% hit) │ 104 tok/s");
+  assert.equal(atWidth(25), "Tokens 100k (96% hit)");
+  assert.equal(atWidth(15), "Tokens 100k");
   assert.equal(visibleLen(atWidth(8)), 8);
 
   const singleWide = render({ ...basePayload, terminal_width: 140 }, { config: { ...cfg, multiline: false, showIcons: false }, tokenMetrics: metrics });
   assert.doesNotMatch(singleWide, /\n/);
-  assert.match(singleWide, /Tokens 429k \(75% hit\)  104 tok\/s/);
+  assert.match(singleWide, /Tokens 100k \(96% hit\)  104 tok\/s/);
   const singleNarrow = render({ ...basePayload, terminal_width: 55 }, { config: { ...cfg, multiline: false, showIcons: false }, tokenMetrics: metrics });
   assert.ok(visibleLen(singleNarrow) <= 55);
-  assert.doesNotMatch(singleNarrow, /Tokens 429k/);
+  assert.doesNotMatch(singleNarrow, /Tokens 100k/);
   assert.match(singleNarrow, /Ctx 12%.*Idle/);
   // Speed is dropped before the token segment, as on the multiline token line.
   const singleMid = render({ ...basePayload, terminal_width: 79 }, { config: { ...cfg, multiline: false, showIcons: false }, tokenMetrics: metrics });
   assert.ok(visibleLen(singleMid) <= 79);
-  assert.match(singleMid, /Tokens 429k \(75% hit\)/);
+  assert.match(singleMid, /Tokens 100k \(96% hit\)/);
   assert.doesNotMatch(singleMid, /tok\/s/);
 
   // 999,999 rounds to 1M, never "1000k".
-  const nearMillion = render(basePayload, { config: cfg, tokenMetrics: { inputTokens: 999_999, cacheReadTokens: 0, outputTokens: 0 } }).split("\n")[2];
+  const nearMillion = render(basePayload, { config: cfg, tokenMetrics: { inputTokens: 999_999, cacheHitRatio: 0, outputTokens: 0 } }).split("\n")[2];
   assert.match(nearMillion, /^Tokens 1M /);
+});
+
+test("an Orchestrator session names the model the token line is about", () => {
+  const convDir = makeStubDb("conv-orch");
+  const collect = (rows: Array<Parameters<typeof encRow>[0]>, includeCounts = true) => collectTokenMetrics({ conversation_id: "conv-orch" }, {
+    includeCounts, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows.map(o => ({ data: encRow(o) })))
+  });
+  const neon = { inp: 5_000, cache: 95_000, out: 50, model: "Gemini 4 Neon (Medium)", ttft: [1, 0] as [number, number], gen: [1, 0] as [number, number] };
+  const hydrogen = { ...neon, model: "Gemini 4 Hydrogen (High)" };
+  assert.equal(collect([hydrogen, neon])?.model, "Gemini 4 Neon (Medium)");
+  assert.equal(collect([neon, hydrogen])?.model, "Gemini 4 Hydrogen (High)");
+  assert.equal(collect([neon, hydrogen], false)?.model, "Gemini 4 Hydrogen (High)");
+  // A row without a prompt moves nothing, and neither does its model.
+  assert.equal(collect([neon, { inp: 0, out: 0, model: "Gemini 4 Hydrogen (High)" }])?.model, "Gemini 4 Neon (Medium)");
+  // TTFT and speed come from the latest row with output. A newer row without any would put its own
+  // name on the older row's speed, so then there is no name.
+  for (const includeCounts of [true, false]) {
+    const mixed = collect([neon, { ...hydrogen, out: 0 }], includeCounts);
+    assert.equal(mixed?.model, undefined);
+    assert.equal(mixed?.tokensPerSecond, 25);
+  }
+  assert.equal(collect([neon, { ...hydrogen, out: 0 }, neon])?.model, "Gemini 4 Neon (Medium)");
+  // Protobuf: the last occurrence of a field wins, also when it is no usable name.
+  const twice = (a: string, b: string) => fBytes(1, Buffer.concat([
+    fBytes(4, Buffer.concat([fVarint(2, 10), fVarint(3, 5)])), fBytes(21, Buffer.from(a)), fBytes(21, Buffer.from(b))
+  ]));
+  assert.equal(decodeGenMetadata(twice("Gemini 4 Neon (Low)", "Gemini 4 Hydrogen (High)"))?.model, "Gemini 4 Hydrogen (High)");
+  assert.equal(decodeGenMetadata(twice("Gemini 4 Neon (Low)", "\x1b[31m"))?.model, undefined);
+  // The latest response without a usable name shows none rather than an older one. The name is read
+  // from a database, so anything but short printable ASCII never reaches the terminal.
+  for (const model of [undefined, "", "\x1b]0;pwned\x07", "Gemini\n4", "Gemini 4\x7f", "Gemini 4 \u202eNeon", "x".repeat(65)]) {
+    assert.equal(collect([neon, { ...hydrogen, model }])?.model, undefined, JSON.stringify(model));
+    assert.equal(collect([neon, { ...hydrogen, model }])?.outputTokens, 100);
+  }
+
+  const metrics: TokenMetrics = { inputTokens: 83_170, cacheHitRatio: 95_692 / 99_449, outputTokens: 16_666, ttftSeconds: 3.9, tokensPerSecond: 104.2, model: "Gemini 4 Hydrogen (High)" };
+  const payload: Payload = { cwd: "/work/agy-hud", model: { display_name: "Orchestrator (Neon)" }, context_window: { used_percentage: 12 }, agent_state: "idle", plan_tier: "Pro", terminal_width: 120 };
+  const cfg = { ...defaultConfig(), color: false, showTokens: true, showTokenSpeed: true };
+  const line = (p: Partial<Payload> = {}, m: Partial<TokenMetrics> = {}, c: Partial<typeof cfg> = {}) =>
+    render({ ...payload, ...p }, { config: { ...cfg, ...c }, tokenMetrics: { ...metrics, ...m } }).split("\n")[2];
+  const rest = "Tokens 100k [in 83k (96% cached) · out 17k] │ TTFT 3.9s │ 104 tok/s";
+  assert.equal(line(), `4 Hydrogen High │ ${rest}`);
+  assert.equal(line({ model: { id: "gemini-pro-orchestrator-neon", display_name: "" } }), `4 Hydrogen High │ ${rest}`);
+  assert.ok(line({}, {}, { color: true }).startsWith("\x1b[34m4 Hydrogen High\x1b[0m │ Tokens 100k "));
+  assert.equal(line({}, {}, { showTokens: false }), "4 Hydrogen High │ TTFT 3.9s │ 104 tok/s");
+  // Only an Orchestrator hides which model answered; everywhere else the badge above already says it.
+  assert.equal(line({ model: { display_name: "Gemini 4 Neon (High)" } }), rest);
+  assert.equal(line({}, { model: undefined }), rest);
+  assert.equal(line({}, {}, { showModel: false }), rest);
+  // It is the first thing a narrow terminal gives up, and on its own it is not a line.
+  const labelled = visibleLen(`4 Hydrogen High │ ${rest}`);
+  assert.equal(line({ terminal_width: labelled }), `4 Hydrogen High │ ${rest}`);
+  assert.equal(line({ terminal_width: labelled - 1 }), rest);
+  assert.equal(line({ terminal_width: 60 }), "Tokens 100k (96% hit) │ TTFT 3.9s │ 104 tok/s");
+  assert.equal(line({}, { inputTokens: 0, outputTokens: 0, ttftSeconds: undefined, tokensPerSecond: undefined }), undefined);
+  for (let w = 1; w <= 130; w++) assert.ok(visibleLen(line({ terminal_width: w })) <= w, `width ${w}`);
 });
 
 test("runCli keeps defaults off and tolerates malformed payload types", async () => {
@@ -298,7 +482,7 @@ test("runCli keeps defaults off and tolerates malformed payload types", async ()
 
   const on = (await run({ color: false, show_tokens: true, show_token_speed: true }, payload)).split("\n");
   assert.equal(on.length, 3);
-  assert.equal(on[2], "Tokens 429k [in 107k · cache 317k (75%) · out 5k] │ TTFT 3.9s │ 104 tok/s");
+  assert.equal(on[2], "Tokens 429k [in 424k (75% cached) · out 5k] │ TTFT 3.9s │ 104 tok/s");
   assert.equal(sqliteLoads, 1);
 
   const malformed = await run({ color: false, show_tokens: true, show_token_speed: true }, { ...payload, agent_state: 123, conversation_id: { bad: true } });

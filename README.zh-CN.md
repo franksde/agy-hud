@@ -372,10 +372,10 @@ node <插件根目录>/dist/agy-hud.js doctor --json
 - `show_mode`:在模型段末尾、目录之前显示用 `Shift+Tab` 切换的 agent 模式(Antigravity CLI 1.3.5+):`Plan`、`Accept Edits` 或 `Auto`,分别为青色、黄色、橙色。`default` 模式(`cycle_mode` 缺失或为 `"default"`)不显示;注意自 Antigravity CLI 1.5.7 起,支持 Auto 模式的账号默认即以 `auto` 模式启动,因此新会话启动时就会显示 `Auto`,切到 `default` 模式才会隐藏。默认情况下自定义状态栏会替换 CLI 的内置状态栏,而开始打字后,内置状态栏是唯一还显示模式的地方(在 `settings.json` 的 `statusLine` 里设置 `"stack_with_default": true` 可以叠加显示在内置状态栏下方;`/statusline off` 会写入 `"enabled": false` 暂停自定义状态栏,运行 `/statusline enable` 恢复)。默认开启。
 - `show_title`:显示 Antigravity CLI 1.1.27+ 提供的会话标题 `conversation_title`,位于分支与 agent 状态之间(单行模式在状态之前)。默认关闭。标题会被整理成单行纯文本、去掉控制字符,最多占 24 列;一行放不下时它最先被省略,早于费用。
 - `show_icons`:显示 Nerd Font 图标。如果你的终端字体把图标渲染成方框,设为 `false` 可回退到纯文本。跑 `doctor` 可以看到图标探针和确切的修复方式;完整说明见[图标显示成方块](#图标显示成方块)。
-- `show_tokens`:在多行模式下用第三行显示当前会话累计的 token 用量,例如 `Tokens 429k [in 107k · cache 317k (75%) · out 5k]`。`in` 是按全价计费的输入,`cache` 是命中提示缓存的输入,百分比是缓存命中率,即 cache ÷ (in + cache),70% 起为绿色,30% 起为黄色。每次请求都会把整段对话重新发一遍,所以这些累计值比上下文进度条涨得快得多:它们统计的是处理过的 token 量,不是上下文大小。终端较窄时缩短为 `Tokens 429k (75% hit)`,单行模式也用这个写法。默认关闭。
+- `show_tokens`:在多行模式下用第三行显示当前上下文的构成,例如 `Tokens 100k [in 83k (96% cached) · out 17k]`。总量是最近一次回复之后的上下文大小;`out` 是其中由模型生成的部分,`in` 是其余内容,例如你的消息、文件和工具结果。百分比是最近一次请求的缓存命中率,即它发送的输入有多少是从提示缓存读取的,70% 起为绿色,30% 起为黄色。使用 Orchestrator 模型时,在规划模型和执行模型之间切换会让命中率和总量跳动,因为两个模型各有自己的缓存和提示词;这时行首会标出作答的模型,例如 `4 Hydrogen High │ Tokens …`(终端足够宽时)。这些数不跨请求累加,上下文压缩之后 `out` 重新计。总量可能比 Context 那一段略小,因为后者用的是 CLI 自己的计数。终端较窄时缩短为 `Tokens 100k (96% hit)`,单行模式也用这个写法。默认关闭。
 - `show_token_speed`:追加最近一次回复的首 token 延迟和输出速度,`TTFT 3.9s │ 104 tok/s`。速度是这次回复的输出 token(含思考 token)除以 TTFT 加生成耗时,因为模型在输出第一个可见 token 之前就在思考。速度放在最后,数字宽度变化时不会挤动其他内容;终端变窄时先省略方括号里的明细,再省略 TTFT,最后省略速度。默认关闭。
 
-  两者都通过 Node 内置的 `node:sqlite` 以只读方式读取当前会话的数据库 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`,因此需要 Node 22.13+ 或 23.4+;Node 更旧时这一行不显示。不写入任何文件。会话出现第一次模型回复后,这一行才会显示。
+  两者都通过 Node 内置的 `node:sqlite` 以只读方式读取当前会话的数据库 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`,因此需要 Node 22.13+ 或 23.4+;Node 更旧时这一行不显示。会话空闲时要一直显示这一行,需要 Node 22.15+、23.10+ 或 24+。会话出现第一次模型回复后,这一行才会显示。
 - `context_value`:`percent`、`tokens` 或 `both`。默认为 `percent`,即上下文显示当前输入侧窗口占用率。存在 token 总量时,百分比和进度条会由 `total_input_tokens / context_window_size` 计算,避免最近一次长输出让 HUD 跳动。
 - `usage_value`:`remaining` 或 `percent`。默认为 `remaining`,即配额文字和进度条都显示剩余量。当 Antigravity 提供 5 小时和周两个窗口时,HUD 会按顺序分开显示各自的刷新倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。
 
@@ -471,7 +471,7 @@ Windows 上没有查找 loopback 服务所需的 `ps` 和 `lsof`,所以 `quota r
 
 `agy-hud doctor` 只读取本地文件、只打印本地事实,不向任何地方发送数据,也不写入任何文件。它唯一运行的程序是 `agy plugin list --json`,即本地列出已安装插件。由于它的输出正是你会贴进 bug 报告的内容,家目录下的路径会缩写成 `~/…`,从而去掉你的账户名。`doctor --json` 保留绝对路径,因为它面向的是同一台机器上的 agent——把这份输出贴到别处之前请先自己过一遍。
 
-打开 `show_tokens` 或 `show_token_speed` 后,每次重绘会以只读方式打开 `~/.gemini/antigravity-cli/conversations/` 下当前会话的数据库,只从每次回复的用量记录(`gen_metadata`)里解码 token 数和耗时,不读取消息内容。只有 CLI 的 `-wal` 和 `-shm` 文件已经存在时才会打开,因为否则 SQLite 的只读打开会把它们建出来;并且只在能正确遵守只读模式的 Node 版本上使用 `node:sqlite`。不写入任何文件,两次重绘之间也不保留任何状态。
+打开 `show_tokens` 或 `show_token_speed` 后,每次重绘会以只读方式打开 `~/.gemini/antigravity-cli/conversations/` 下当前会话的数据库,只从每次回复的用量记录(`gen_metadata`)里解码 token 数、耗时和模型名,不读取消息内容。CLI 开着数据库时,`-wal` 和 `-shm` 文件都在,用普通只读方式打开;每轮结束后不久 CLI 会关闭数据库,这时改用 SQLite 的 `immutable=1` 打开,不会建出这两个文件。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。读取已关闭的数据库需要 Node 22.15+、23.10+ 或 24+,更早的受支持版本上这一行会隐藏到下一轮。只在能正确遵守只读模式的 Node 版本上使用 `node:sqlite`。agy-hud 自身不写入任何文件,两次重绘之间也不保留任何状态。
 
 请勿在 issue 或 pull request 中放入原始 Antigravity probe 负载、日志、cookie、token、邮箱或本机路径。
 

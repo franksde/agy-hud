@@ -68,15 +68,51 @@ If the live CLI still shows old output, first check that this installed bundle w
 database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table `gen_metadata`
 (`src/tokenMetrics.ts`). Rules that are easy to undo by accident:
 
-- **Stateless and read-only.** One read-only open per redraw, all rows summed, nothing written to
+- **Stateless and read-only.** One read-only open per redraw, all rows read, nothing written to
   disk. The largest of 565 local databases had 287 rows and read in about 1.4 ms, which is why
   the earlier transcript cursor and state file were removed. Do not bring back a token state file.
 - **Keep the Node version gate (`sqliteSupported`).** Node 22.5–22.11 with
   `--experimental-sqlite` ignores `readOnly`; a review measured one HUD read checkpointing and
   removing a live database's WAL. Only 22.13+ / 23.4+ / 24+ may load `node:sqlite`.
-- **Open only when `-wal` and `-shm` already exist.** A read-only open of a WAL database creates
-  missing sidecars and leaves them behind. Do not switch to `immutable=1` either: it ignores the
-  WAL, so the live conversation's latest rows go missing.
+- **Pick the open mode by the sidecars (`readRows`).** Both `-wal` and `-shm` present: plain
+  read-only. Both absent: `file:…?immutable=1`. Only one present: do not open. A plain read-only
+  open of a WAL database creates missing sidecars and leaves them behind, and `immutable=1` ignores
+  a WAL that exists, so neither mode works for both states. CLI 1.5.20 closes the database about
+  30 s after a turn, which removes both files while the conversation is still on screen; requiring
+  them made the token line vanish on the next idle redraw. Do not infer what agy does from
+  a snapshot of the sidecars: all 565 local databases had a `-wal` on 2026-11-26, one of 568 did at
+  midday on 2026-11-29, and 569 did for a few seconds that afternoon. The cause is unknown, and
+  other programs read these files too. File URIs need Node 22.15+ / 23.10+; 22.13–22.14 and 23.4–23.9
+  fail to open the URI, create nothing, and show no token line while the database is closed.
+- **The immutable read takes no locks: keep the stamps of the main file, keep the first one ahead of
+  the sidecar check, and do not add a retry.** agy writes the main file only in a checkpoint, which
+  keeps the `-wal` in place until it is done, so a checkpoint under way is either seen as a sidecar
+  or moves the stamp. With the stamp taken after the check, a half-written file compared equal to
+  itself (review, 2026-11-29). Sidecars that appear after the check do not matter: while
+  the stamp holds, the rows are a whole snapshot, at worst one frame old. The stamp is only as good
+  as the file time: one too coarse to move (old Linux kernels, Windows before the writer closes its
+  handle; neither run here) could accept a torn read, if agy also reopened and checkpointed within it. A retry through the plain open recreated the sidecars when
+  agy closed again in between. The plain open keeps a window of its own: if agy closes between the
+  check and the end of the read, both files stay, the `-wal` possibly with agy's data, until the
+  database is next queried and closed normally.
+- **Counts describe the current context, never session totals.** Every request resends the whole
+  conversation, so summing rows counts the same text once per request: one 27-request session at
+  10% of the window read as 2M cached tokens. Total = latest prompt (input + cache read) + its
+  reply; `out` = output since the last compaction (a prompt below half the previous one); `in` is
+  the rest. Across 17,431 consecutive requests in 553 local databases the prompt grew by at least
+  the previous output 99.7% of the time, and 44 of the 45 shrinks were by more than half.
+- **`f2` input excludes the cache; the percentage is the latest prompt's hit rate**, cache read ÷
+  (input + cache read). Only input can be read from cache, so it stands beside `in`. Print no
+  absolute cache count: earlier output is resent as input, so the count can exceed `in`.
+- **Orchestrator alternates two models, and each has its own cache and prompt size.** After a
+  switch the hit rate drops (0–95% over four switches in one session, usually back to about 98% on
+  the next request) and the total can move by about 10% either way; neither is a HUD bug. So an
+  Orchestrator session puts the answering model (`f1` → `f21`, on all 18,077 local rows) ahead of
+  the line. Take the name only as short printable ASCII, and only from a row with output: TTFT and speed come
+  from the latest such row, so any other name could sit beside another model's speed. Do not smooth
+  the rate: only 3 of 554 local conversations have a switch, too few to tune a rule on.
+- The total runs below the Context segment, which uses the CLI's own count (about 11–12k higher in
+  four payloads on CLI 1.5.20).
 - **The protobuf mapping is reverse-engineered** (f1 → f4: f2 input, f3 output, f5 cache read;
   f11 TTFT, f12 generation duration). Before changing it, check per-conversation totals against
   the `PLANNER_RESPONSE` lines of
