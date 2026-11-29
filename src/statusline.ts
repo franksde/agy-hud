@@ -223,7 +223,7 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
     line2 = `${formatInt(ctxPct)}%`;
   }
   line2 = fit(line2, width);
-  const line3 = renderTokenLine(tokenMetrics, config, width);
+  const line3 = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "");
   return line3 !== "" ? `${line1}\n${line2}\n${line3}` : `${line1}\n${line2}`;
 }
 
@@ -277,18 +277,14 @@ function tokenParts(metrics: TokenMetrics | null, config: Config) {
   let full = "", short = "", bare = "", single = "";
   const pos = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0;
   if (config.showTokens && metrics) {
-    const inp = pos(metrics.inputTokens), out = pos(metrics.outputTokens), cache = pos(metrics.cacheReadTokens);
-    const hasCache = typeof metrics.cacheReadTokens === "number";
-    if (inp + cache + out > 0) {
-      bare = `Tokens ${formatTokens(inp + cache + out)}`;
-      const hitPct = hasCache && inp + cache > 0 ? clampInt(Math.trunc((cache / (inp + cache)) * 100 + 0.5)) : null;
-      const hitText = hitPct !== null ? `${formatInt(hitPct)}% hit` : "";
-      const hit = hitPct !== null ? colorize(hitText, hitColor(hitPct), config.color) : "";
-      const pct = hitPct !== null ? colorize(`(${formatInt(hitPct)}%)`, hitColor(hitPct), config.color) : "";
-      const cacheText = hasCache ? `cache ${formatTokens(cache)}${pct ? ` ${pct}` : ""}` : "";
-      full = `${bare} [${[`in ${formatTokens(inp)}`, cacheText, `out ${formatTokens(out)}`].filter(Boolean).join(" · ")}]`;
-      short = hit ? `${bare} (${hit})` : bare;
-      single = colorize(hitText ? `${bare} (${hitText})` : bare, colorMuted, config.color);
+    const inp = pos(metrics.inputTokens), out = pos(metrics.outputTokens), ratio = metrics.cacheHitRatio;
+    if (inp + out > 0) {
+      bare = `Tokens ${formatTokens(inp + out)}`;
+      const pct = typeof ratio === "number" && Number.isFinite(ratio) ? clampInt(Math.trunc(ratio * 100 + 0.5)) : null;
+      const paint = (text: string) => pct === null ? "" : ` ${colorize(`(${formatInt(pct)}% ${text})`, hitColor(pct), config.color)}`;
+      full = `${bare} [in ${formatTokens(inp)}${paint("cached")} · out ${formatTokens(out)}]`;
+      short = `${bare}${paint("hit")}`;
+      single = colorize(pct === null ? bare : `${bare} (${formatInt(pct)}% hit)`, colorMuted, config.color);
     }
   }
   const ttftVal = config.showTokenSpeed ? pos(metrics?.ttftSeconds) : 0;
@@ -303,17 +299,22 @@ function hitColor(pct: number): string {
 }
 
 // Speed comes last so its changing width never shifts the other fields.
-function renderTokenLine(metrics: TokenMetrics | null, config: Config, width: number): string {
+function renderTokenLine(metrics: TokenMetrics | null, config: Config, width: number, sessionModel: string): string {
   const { full, short, bare, ttft, speed } = tokenParts(metrics, config);
+  const line = joinHeader(full, ttft, speed);
+  // An Orchestrator alternates two models with their own caches, so its numbers jump at each switch.
+  const label = line !== "" && config.showModel && metrics?.model && /orchestrator/i.test(sessionModel)
+    ? colorize(shortModelName(metrics.model), colorBlue, config.color) : "";
   const candidates = [
-    joinHeader(full, ttft, speed),
+    joinHeader(label, line),
+    line,
     joinHeader(short, ttft, speed),
     joinHeader(short, speed),
     short,
     bare || joinHeader(ttft, speed),
     speed
   ].filter(Boolean);
-  for (const line of candidates) if (visibleLen(line) <= width) return line;
+  for (const candidate of candidates) if (visibleLen(candidate) <= width) return candidate;
   return candidates.length > 0 ? fit(candidates[candidates.length - 1], width) : "";
 }
 

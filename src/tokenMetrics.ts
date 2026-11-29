@@ -1,17 +1,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Payload } from "./statusline";
 
+// The counts describe the current context, never session totals: inputTokens + outputTokens is the
+// context after the latest response, and cacheHitRatio the share of the latest prompt read from cache.
 export interface TokenMetrics {
   inputTokens: number;
-  cacheReadTokens?: number;
+  cacheHitRatio?: number;
   outputTokens: number;
   tokensPerSecond?: number;
   ttftSeconds?: number;
+  model?: string;
 }
 
-export interface DecodedGenMetadata { inputTokens: number; outputTokens: number; cacheReadTokens: number; ttftSeconds?: number; genDurationSeconds?: number; }
+export interface DecodedGenMetadata { inputTokens: number; outputTokens: number; cacheReadTokens: number; ttftSeconds?: number; genDurationSeconds?: number; model?: string; }
 export interface SqliteDatabase { prepare(sql: string): { all(...args: unknown[]): unknown[]; run?(...args: unknown[]): unknown }; exec?(sql: string): void; close(): void; }
 export interface SqliteModule { DatabaseSync: new (location: string, options?: { readOnly?: boolean }) => SqliteDatabase; }
 
@@ -59,30 +63,39 @@ export function resolveConversationDbPath(id: unknown, homedir = os.homedir(), c
 export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenMetricsOptions): TokenMetrics | null {
   if (!payload || (!opts.includeCounts && !opts.includeSpeed)) return null;
   const dbPath = resolveConversationDbPath(payload.conversation_id, opts.homedir, opts.conversationsDir);
-  // A read-only open of a WAL database creates missing -wal/-shm files, so only open one whose
-  // sidecars already exist, as they do while agy has the conversation open.
-  if (!dbPath || ![dbPath, `${dbPath}-wal`, `${dbPath}-shm`].every(isFile)) return null;
+  if (!dbPath || !isFile(dbPath)) return null;
 
-  let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0;
-  let last: DecodedGenMetadata | null = null, decoded = false;
-  let db: SqliteDatabase | undefined;
+  let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
+  let last: DecodedGenMetadata | null = null, decoded = false, model: string | undefined;
   try {
     const sqlite = (opts.loadSqlite ?? defaultLoadSqlite)();
-    if (!sqlite) return null;
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    for (const row of db.prepare("SELECT data FROM gen_metadata ORDER BY idx").all()) {
+    const rows = sqlite && readRows(sqlite, dbPath);
+    if (!rows) return null;
+    for (const row of rows) {
       const data = typeof row === "object" && row !== null ? (row as Record<string, unknown>).data : null;
       const d = data instanceof Uint8Array ? decodeGenMetadata(data) : null;
       if (!d) continue;
-      inputTokens += d.inputTokens;
-      cacheReadTokens += d.cacheReadTokens;
-      outputTokens += d.outputTokens;
-      decoded = true;
-      // Some conversations end with an all-zero row; TTFT and speed come from the latest real response.
-      if (d.outputTokens > 0) last = d;
+      // Each request resends the whole conversation, so its prompt is the context, not an addition to it.
+      const size = d.inputTokens + d.cacheReadTokens;
+      if (!Number.isSafeInteger(size)) return null;
+      if (size > 0) {
+        // A compaction replaces the conversation with a summary; output from before it is gone.
+        if (size < prompt / 2) generated = 0;
+        generated += d.outputTokens;
+        prompt = size;
+        reply = d.outputTokens;
+        cacheRead = d.cacheReadTokens;
+        // Only a row with output, so the name, the counts and the speed below are all from the same one.
+        model = d.outputTokens > 0 ? d.model : undefined;
+        decoded = true;
+        // TTFT and speed come from the latest response with output; some conversations end with an all-zero row.
+        if (d.outputTokens > 0) last = d;
+      }
     }
-  } catch { return null; } finally { try { db?.close(); } catch { /* ignore */ } }
-  if (!decoded || ![inputTokens, cacheReadTokens, outputTokens].every(Number.isSafeInteger)) return null;
+  } catch { return null; }
+  const total = prompt + reply;
+  if (!decoded || ![total, generated].every(Number.isSafeInteger)) return null;
+  const outputTokens = Math.min(generated, total), inputTokens = total - outputTokens;
 
   let ttftSeconds: number | undefined, tokensPerSecond: number | undefined;
   if (opts.includeSpeed && last) {
@@ -94,27 +107,62 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
       if (Number.isFinite(tps) && tps <= 5000) tokensPerSecond = tps;
     }
   }
-  const hasCounts = opts.includeCounts && (inputTokens > 0 || cacheReadTokens > 0 || outputTokens > 0);
+  const hasCounts = opts.includeCounts && total > 0;
   if (!hasCounts && ttftSeconds === undefined && tokensPerSecond === undefined) return null;
   return {
     inputTokens: opts.includeCounts ? inputTokens : 0,
-    cacheReadTokens: opts.includeCounts ? cacheReadTokens : undefined,
+    cacheHitRatio: hasCounts ? cacheRead / prompt : undefined,
     outputTokens: opts.includeCounts ? outputTokens : 0,
     ttftSeconds,
-    tokensPerSecond
+    tokensPerSecond,
+    model
   };
 }
 
+// A UNC path becomes file://server/share, and SQLite rejects that authority; file:////server/share works.
+export function immutableUri(href: string): string {
+  return `${href.replace(/^file:\/\/(?=[^/])/, "file:////")}?immutable=1`;
+}
+
+// A plain read-only open of a WAL database creates missing -wal/-shm files, so it is used only while
+// both exist. agy closes the database about 30 s after a turn (seen on CLI 1.5.20), which moves
+// everything into the main file and removes both; `immutable=1` then reads it all and creates nothing.
+// It takes no locks, so its rows count only if the main file did not change around the read. The first
+// stamp comes before the look for sidecars: agy writes the main file only in a checkpoint, which keeps
+// the -wal in place until it is done, so one under way is either seen there or moves the stamp. (A file
+// time too coarse to move, as on old Linux kernels or on Windows before the writer closes its handle,
+// could hide a write, but only if agy also reopened the database and checkpointed within the read.)
+// There is no retry: a plain open then could recreate the sidecars if agy closed again in between. The
+// plain open keeps a window of its own, if agy closes between the check and the end of the read: both
+// files then stay until the database is next used and closed normally.
+function readRows(sqlite: SqliteModule, dbPath: string): unknown[] | null {
+  const stamp = () => {
+    const { size, mtimeNs, ino } = fs.statSync(dbPath, { bigint: true });
+    return [size, mtimeNs, ino].join();
+  };
+  const before = stamp();
+  const live = isFile(`${dbPath}-wal`);
+  if (live !== isFile(`${dbPath}-shm`)) return null;
+  let db: SqliteDatabase | undefined;
+  try {
+    db = new sqlite.DatabaseSync(live ? dbPath : immutableUri(pathToFileURL(dbPath).href), { readOnly: true });
+    const rows = db.prepare("SELECT data FROM gen_metadata ORDER BY idx").all();
+    return live || stamp() === before ? rows : null;
+  } finally { try { db?.close(); } catch { /* ignore */ } }
+}
+
 // Protobuf wire decoder for agy's `gen_metadata` blobs:
-// f1 -> f4 (f2=input, f3=output, f5=cache_read), f11 (Duration TTFT), f12 (Duration gen).
+// f1 -> f4 (f2=input, f3=output, f5=cache_read), f11 (Duration TTFT), f12 (Duration gen),
+// f21 (model display name).
 export function decodeGenMetadata(bytes: Uint8Array): DecodedGenMetadata | null {
   if (bytes.length === 0) return null;
   let inner: Uint8Array | null = null;
   if (!scanProto(bytes, (f, w, _v, s) => { if (f === 1 && w === 2 && s) inner = s; }) || !inner) return null;
-  let usage: Uint8Array | null = null, ttft: Uint8Array | null = null, gen: Uint8Array | null = null;
+  let usage: Uint8Array | null = null, ttft: Uint8Array | null = null, gen: Uint8Array | null = null, name = "";
   if (!scanProto(inner, (f, w, _v, s) => {
     if (w !== 2 || !s) return;
     if (f === 4) usage = s; else if (f === 11) ttft = s; else if (f === 12) gen = s;
+    else if (f === 21) name = Buffer.from(s).toString("utf8");
   }) || !usage) return null;
   let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, valid = true;
   if (!scanProto(usage, (f, w, v) => {
@@ -127,7 +175,9 @@ export function decodeGenMetadata(bytes: Uint8Array): DecodedGenMetadata | null 
   return {
     inputTokens, outputTokens, cacheReadTokens,
     ttftSeconds: ttft ? decodeDuration(ttft) : undefined,
-    genDurationSeconds: gen ? decodeDuration(gen) : undefined
+    genDurationSeconds: gen ? decodeDuration(gen) : undefined,
+    // It ends up in the terminal, so only short printable ASCII is taken as a name.
+    model: /^[\x20-\x7e]{1,64}$/.test(name) ? name : undefined
   };
 }
 

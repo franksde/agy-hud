@@ -1010,7 +1010,7 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     line2 = `${formatInt(ctxPct)}%`;
   }
   line2 = fit(line2, width);
-  const line3 = renderTokenLine(tokenMetrics, config, width);
+  const line3 = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "");
   return line3 !== "" ? `${line1}
 ${line2}
 ${line3}` : `${line1}
@@ -1065,18 +1065,14 @@ function tokenParts(metrics, config) {
   let full = "", short = "", bare = "", single = "";
   const pos = (n) => typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0;
   if (config.showTokens && metrics) {
-    const inp = pos(metrics.inputTokens), out = pos(metrics.outputTokens), cache = pos(metrics.cacheReadTokens);
-    const hasCache = typeof metrics.cacheReadTokens === "number";
-    if (inp + cache + out > 0) {
-      bare = `Tokens ${formatTokens(inp + cache + out)}`;
-      const hitPct = hasCache && inp + cache > 0 ? clampInt(Math.trunc(cache / (inp + cache) * 100 + 0.5)) : null;
-      const hitText = hitPct !== null ? `${formatInt(hitPct)}% hit` : "";
-      const hit = hitPct !== null ? colorize(hitText, hitColor(hitPct), config.color) : "";
-      const pct = hitPct !== null ? colorize(`(${formatInt(hitPct)}%)`, hitColor(hitPct), config.color) : "";
-      const cacheText = hasCache ? `cache ${formatTokens(cache)}${pct ? ` ${pct}` : ""}` : "";
-      full = `${bare} [${[`in ${formatTokens(inp)}`, cacheText, `out ${formatTokens(out)}`].filter(Boolean).join(" \xB7 ")}]`;
-      short = hit ? `${bare} (${hit})` : bare;
-      single = colorize(hitText ? `${bare} (${hitText})` : bare, colorMuted, config.color);
+    const inp = pos(metrics.inputTokens), out = pos(metrics.outputTokens), ratio = metrics.cacheHitRatio;
+    if (inp + out > 0) {
+      bare = `Tokens ${formatTokens(inp + out)}`;
+      const pct = typeof ratio === "number" && Number.isFinite(ratio) ? clampInt(Math.trunc(ratio * 100 + 0.5)) : null;
+      const paint = (text) => pct === null ? "" : ` ${colorize(`(${formatInt(pct)}% ${text})`, hitColor(pct), config.color)}`;
+      full = `${bare} [in ${formatTokens(inp)}${paint("cached")} \xB7 out ${formatTokens(out)}]`;
+      short = `${bare}${paint("hit")}`;
+      single = colorize(pct === null ? bare : `${bare} (${formatInt(pct)}% hit)`, colorMuted, config.color);
     }
   }
   const ttftVal = config.showTokenSpeed ? pos(metrics?.ttftSeconds) : 0;
@@ -1088,17 +1084,20 @@ function tokenParts(metrics, config) {
 function hitColor(pct) {
   return pct >= 70 ? colorGreen : pct >= 30 ? colorYellow : colorMuted;
 }
-function renderTokenLine(metrics, config, width) {
+function renderTokenLine(metrics, config, width, sessionModel) {
   const { full, short, bare, ttft, speed } = tokenParts(metrics, config);
+  const line = joinHeader(full, ttft, speed);
+  const label = line !== "" && config.showModel && metrics?.model && /orchestrator/i.test(sessionModel) ? colorize(shortModelName(metrics.model), colorBlue, config.color) : "";
   const candidates = [
-    joinHeader(full, ttft, speed),
+    joinHeader(label, line),
+    line,
     joinHeader(short, ttft, speed),
     joinHeader(short, speed),
     short,
     bare || joinHeader(ttft, speed),
     speed
   ].filter(Boolean);
-  for (const line of candidates) if (visibleLen(line) <= width) return line;
+  for (const candidate of candidates) if (visibleLen(candidate) <= width) return candidate;
   return candidates.length > 0 ? fit(candidates[candidates.length - 1], width) : "";
 }
 function renderModelSegment(shortModel, rawPlan, config) {
@@ -1567,6 +1566,7 @@ function title(raw) {
 var import_node_fs6 = __toESM(require("node:fs"));
 var import_node_os2 = __toESM(require("node:os"));
 var import_node_path5 = __toESM(require("node:path"));
+var import_node_url = require("node:url");
 var safeConversationId = /^[0-9A-Za-z_-]{1,128}$/;
 var cachedSqlite;
 function sqliteSupported(version2 = process.versions.node) {
@@ -1599,33 +1599,36 @@ function resolveConversationDbPath(id, homedir = import_node_os2.default.homedir
 function collectTokenMetrics(payload, opts) {
   if (!payload || !opts.includeCounts && !opts.includeSpeed) return null;
   const dbPath = resolveConversationDbPath(payload.conversation_id, opts.homedir, opts.conversationsDir);
-  if (!dbPath || ![dbPath, `${dbPath}-wal`, `${dbPath}-shm`].every(isFile)) return null;
-  let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0;
-  let last = null, decoded = false;
-  let db;
+  if (!dbPath || !isFile(dbPath)) return null;
+  let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
+  let last = null, decoded = false, model;
   try {
     const sqlite = (opts.loadSqlite ?? defaultLoadSqlite)();
-    if (!sqlite) return null;
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    for (const row of db.prepare("SELECT data FROM gen_metadata ORDER BY idx").all()) {
+    const rows = sqlite && readRows(sqlite, dbPath);
+    if (!rows) return null;
+    for (const row of rows) {
       const data = typeof row === "object" && row !== null ? row.data : null;
       const d = data instanceof Uint8Array ? decodeGenMetadata(data) : null;
       if (!d) continue;
-      inputTokens += d.inputTokens;
-      cacheReadTokens += d.cacheReadTokens;
-      outputTokens += d.outputTokens;
-      decoded = true;
-      if (d.outputTokens > 0) last = d;
+      const size = d.inputTokens + d.cacheReadTokens;
+      if (!Number.isSafeInteger(size)) return null;
+      if (size > 0) {
+        if (size < prompt / 2) generated = 0;
+        generated += d.outputTokens;
+        prompt = size;
+        reply = d.outputTokens;
+        cacheRead = d.cacheReadTokens;
+        model = d.outputTokens > 0 ? d.model : void 0;
+        decoded = true;
+        if (d.outputTokens > 0) last = d;
+      }
     }
   } catch {
     return null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-    }
   }
-  if (!decoded || ![inputTokens, cacheReadTokens, outputTokens].every(Number.isSafeInteger)) return null;
+  const total = prompt + reply;
+  if (!decoded || ![total, generated].every(Number.isSafeInteger)) return null;
+  const outputTokens = Math.min(generated, total), inputTokens = total - outputTokens;
   let ttftSeconds, tokensPerSecond;
   if (opts.includeSpeed && last) {
     const ttft = last.ttftSeconds, gen = last.genDurationSeconds;
@@ -1635,15 +1638,39 @@ function collectTokenMetrics(payload, opts) {
       if (Number.isFinite(tps) && tps <= 5e3) tokensPerSecond = tps;
     }
   }
-  const hasCounts = opts.includeCounts && (inputTokens > 0 || cacheReadTokens > 0 || outputTokens > 0);
+  const hasCounts = opts.includeCounts && total > 0;
   if (!hasCounts && ttftSeconds === void 0 && tokensPerSecond === void 0) return null;
   return {
     inputTokens: opts.includeCounts ? inputTokens : 0,
-    cacheReadTokens: opts.includeCounts ? cacheReadTokens : void 0,
+    cacheHitRatio: hasCounts ? cacheRead / prompt : void 0,
     outputTokens: opts.includeCounts ? outputTokens : 0,
     ttftSeconds,
-    tokensPerSecond
+    tokensPerSecond,
+    model
   };
+}
+function immutableUri(href) {
+  return `${href.replace(/^file:\/\/(?=[^/])/, "file:////")}?immutable=1`;
+}
+function readRows(sqlite, dbPath) {
+  const stamp = () => {
+    const { size, mtimeNs, ino } = import_node_fs6.default.statSync(dbPath, { bigint: true });
+    return [size, mtimeNs, ino].join();
+  };
+  const before = stamp();
+  const live = isFile(`${dbPath}-wal`);
+  if (live !== isFile(`${dbPath}-shm`)) return null;
+  let db;
+  try {
+    db = new sqlite.DatabaseSync(live ? dbPath : immutableUri((0, import_node_url.pathToFileURL)(dbPath).href), { readOnly: true });
+    const rows = db.prepare("SELECT data FROM gen_metadata ORDER BY idx").all();
+    return live || stamp() === before ? rows : null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
 }
 function decodeGenMetadata(bytes) {
   if (bytes.length === 0) return null;
@@ -1651,12 +1678,13 @@ function decodeGenMetadata(bytes) {
   if (!scanProto(bytes, (f, w, _v, s) => {
     if (f === 1 && w === 2 && s) inner = s;
   }) || !inner) return null;
-  let usage2 = null, ttft = null, gen = null;
+  let usage2 = null, ttft = null, gen = null, name = "";
   if (!scanProto(inner, (f, w, _v, s) => {
     if (w !== 2 || !s) return;
     if (f === 4) usage2 = s;
     else if (f === 11) ttft = s;
     else if (f === 12) gen = s;
+    else if (f === 21) name = Buffer.from(s).toString("utf8");
   }) || !usage2) return null;
   let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, valid = true;
   if (!scanProto(usage2, (f, w, v) => {
@@ -1675,7 +1703,9 @@ function decodeGenMetadata(bytes) {
     outputTokens,
     cacheReadTokens,
     ttftSeconds: ttft ? decodeDuration(ttft) : void 0,
-    genDurationSeconds: gen ? decodeDuration(gen) : void 0
+    genDurationSeconds: gen ? decodeDuration(gen) : void 0,
+    // It ends up in the terminal, so only short printable ASCII is taken as a name.
+    model: /^[\x20-\x7e]{1,64}$/.test(name) ? name : void 0
   };
 }
 function decodeDuration(bytes) {
