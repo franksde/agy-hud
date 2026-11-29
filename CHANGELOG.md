@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.20 — 2026-11-29
+
+- Added an optional token line (#20, by @Samael-Z): `Tokens 100k [in 83k (96% cached) · out 17k] │ TTFT 3.9s │ 104 tok/s`, on a third line in multiline mode and shortened to `Tokens 100k (96% hit)` on a narrow terminal and the single line. `show_tokens` turns on the counts and cache hit rate, `show_token_speed` the latest response's time to first token and output speed. Both are off by default and need Node 22.13+ or 23.4+; on an older Node only this line is left out.
+- The counts describe the current context and never add up across requests. Every request resends the conversation, so session totals counted the same text once per request, and a session at 10% of a 1M window read as 2M cached tokens. The total is the context after the latest response; `out` is what the model generated since the last compaction, `in` is everything else, and the percentage is the last request's cache hit rate. The split is worked out from the size of each request, so after a rewind or a mild compaction `out` can read high.
+- With an Orchestrator model the line starts with the model that answered, such as `4 Hydrogen High │ Tokens …`, where the terminal is wide enough. Planner and executor each have their own cache and prompt, so the hit rate and the total jump when it switches.
+- The line reads the conversation's database under `~/.gemini/antigravity-cli/conversations/` read-only on each redraw, decodes only token counts, timings and the model's name, and keeps no state. While the CLI has the database open it is read through its write-ahead log; Antigravity CLI 1.5.20 closes it about 30 seconds after a turn, and it is then opened with SQLite's `immutable=1`, so the line stays and that read creates no file. That needs Node 22.15+, 23.10+ or 24+; older supported versions hide the line until the next turn. The record format is internal to the CLI and may change in an update.
+- Restructured both READMEs: a short overview and the agent install come first, troubleshooting and internals last.
+- CI also runs on Node 24, where the tests that use the real `node:sqlite` are not skipped.
+- Measured on macOS with Antigravity CLI 1.5.20: install, `agy plugin validate --strict`, the token line through live turns and idle redraws, and the `/usage` quota fallback. Not run on Windows here.
+
 ## 0.1.19 — 2026-11-24
 
 - `Orchestrator (Argon)` now reads the shared Gemini 5h and weekly buckets instead of Argon's standalone weekly bucket on plans that still report one. `Orchestrator (X)` plans with Gemini 4 X and executes with Gemini 4 Hydrogen, which draws on the Gemini buckets (measured on Ultra with Antigravity CLI 1.5.14).
