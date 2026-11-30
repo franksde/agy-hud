@@ -17,7 +17,13 @@ export interface Cache {
 
 export interface CachedQuotaBucket {
   remaining_fraction?: number;
+  remaining_amount?: number;
   reset_time?: string;
+  disabled?: boolean;
+}
+
+export function validQuotaAmount(amount: unknown): amount is number {
+  return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
 }
 
 export function load(cachePath: string): [Cache | null, boolean] {

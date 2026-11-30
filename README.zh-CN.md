@@ -127,7 +127,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `show_model` | `true` | 显示当前模型名和套餐徽标。 |
+| `show_model` | `true` | 显示当前模型名、可用的推理档位和套餐徽标。 |
 | `show_mode` | `true` | 显示当前的 `Shift+Tab` agent 模式。 |
 | `show_cwd` | `true` | 显示当前工作目录名。 |
 | `show_git_branch` | `true` | 显示当前 git 分支。 |
@@ -283,6 +283,8 @@ GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,�
 | `nerdFont` | 只是提示,不能作为判据。不要仅凭这一字段关闭图标或建议安装字体,以用户答复或普通 `doctor` 的探针为准。 |
 
 ### 配额缓存
+
+已禁用的配额桶会隐藏。CLI 提供绝对余量时，HUD 会显示 `12.5 left` 这样的数值，省略进度条。
 
 #### 配额桶选择
 

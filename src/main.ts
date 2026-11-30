@@ -747,7 +747,11 @@ function saveUsageCache(cachePath: string, quota: Record<string, CachedQuotaBuck
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
   const summary = Object.entries(quota)
-    .map(([key, bucket]) => `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`)
+    .map(([key, bucket]) => {
+      if (bucket.disabled) return `${key} disabled`;
+      if (bucket.remaining_amount !== undefined) return `${key} ${bucket.remaining_amount} left`;
+      return `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`;
+    })
     .join(", ");
   return { ok: true, message: `Cached quota from agy /usage to ${cachePath}`, cachePath, summary };
 }

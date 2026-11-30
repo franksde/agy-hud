@@ -1,6 +1,6 @@
 import { Config } from "./config";
 import { truncateColumns, visibleLen } from "./ansi";
-import { Cache, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent } from "./quota";
+import { Cache, CachedQuotaBucket, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent, validQuotaAmount } from "./quota";
 import type { TokenMetrics } from "./tokenMetrics";
 import path from "node:path";
 
@@ -25,6 +25,7 @@ export interface Payload {
   model?: {
     id?: string;
     display_name?: string;
+    effort?: string;
   };
   context_window?: {
     total_input_tokens?: number;
@@ -56,22 +57,17 @@ export interface Payload {
   };
 }
 
-interface OfficialQuotaBucket {
-  remaining_fraction?: number;
-  reset_time?: string;
+interface OfficialQuotaBucket extends CachedQuotaBucket {
   reset_in_seconds?: number;
 }
 
-interface QuotaWindowDisplay {
+type QuotaWindowDisplay = {
   label: string;
-  usagePct: number;
   reset: string;
-}
+} & ({ usagePct: number; remainingAmount?: never } | { usagePct?: never; remainingAmount: number });
 
 interface QuotaDisplay {
-  usagePct: number;
-  reset: string;
-  hasQuota: boolean;
+  selected: QuotaWindowDisplay | null;
   windows: QuotaWindowDisplay[];
 }
 
@@ -83,7 +79,9 @@ export interface RenderOptions {
   now?: Date;
 }
 
-export function shortModelName(display: string): string {
+const effortLabels = new Map([["low", "Low"], ["medium", "Med"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]]);
+
+export function shortModelName(display: string, effort?: string): string {
   let short = display.split("Gemini").join("");
   short = short.split("Claude").join("");
   short = short.split("Thinking").join("");
@@ -92,10 +90,13 @@ export function shortModelName(display: string): string {
   short = short.split(")").join("");
   short = short.split("Medium").join("Med");
   short = short.trim().split(/\s+/).filter(Boolean).join(" ");
-  if (visibleLen(short) > 18) {
-    short = `${truncateColumns(short, 15)}...`;
+  const suffix = effort !== undefined && !/(?:^|[\s_-])(?:low|med(?:ium)?|(?:extra[ -]?)?high|x[ -]?high|max|extra)$/i.test(short)
+    ? effortLabels.get(effort) : undefined;
+  const nameWidth = suffix === undefined ? 18 : 17 - suffix.length;
+  if (visibleLen(short) > nameWidth) {
+    short = `${truncateColumns(short, nameWidth - 3)}...`;
   }
-  return short;
+  return suffix === undefined ? short : `${short} ${suffix}`;
 }
 
 export function formatCost(usd: number): string {
@@ -136,7 +137,7 @@ export function render(payload: Payload, opts: RenderOptions): string {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width!;
   const modelDisplay = payload.model?.display_name || payload.model?.id || "Gemini";
-  const modelSegment = renderModelSegment(shortModelName(modelDisplay), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
+  const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
   const ctxPct = contextPercent(payload.context_window);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? new Date());
@@ -184,38 +185,18 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   }
   ctx += contextValue(config, payload.context_window, ctxPct);
 
-  let usage = "";
-  if (quota.hasQuota) {
-    usage = usageLabel(config, quota, true);
-    if (quota.windows.length <= 1 && quota.reset !== "") {
-      usage += resetSuffix(config, quota.reset);
-    }
-  }
-  let line2 = joinHeader(ctx, usage);
+  let line2 = joinHeader(ctx, usageLabel(config, quota, true));
   if (visibleLen(line2) > width) {
-    let usageNoBar = "";
-    if (quota.hasQuota) {
-      usageNoBar = usageLabel(config, quota, false);
-      if (quota.windows.length <= 1 && quota.reset !== "") {
-        usageNoBar += resetSuffix(config, quota.reset);
-      }
-    }
+    const usageNoBar = usageLabel(config, quota, false);
     line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
-  }
-  if (visibleLen(line2) > width) {
-    let usageCompact = "";
-    if (quota.hasQuota) {
-      usageCompact = usageLabel(config, quota, false);
-      if (quota.windows.length <= 1 && quota.reset !== "") {
-        usageCompact += resetSuffix(config, quota.reset);
-      }
+    if (visibleLen(line2) > width) {
+      line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
     }
-    line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageCompact);
   }
   if (visibleLen(line2) > width) {
     let coreUsage = "";
-    if (quota.hasQuota) {
-      coreUsage = `Use ${usageValue(config, quota.usagePct)}`;
+    if (quota.selected) {
+      coreUsage = `Use ${usageValue(config, quota.selected)}`;
     }
     line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
   }
@@ -236,14 +217,7 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
   } else {
     tokens = "";
   }
-  let usage = "";
-  if (quota.hasQuota) {
-    let text = usageLabel(config, quota, false);
-    if (quota.windows.length <= 1 && quota.reset !== "") {
-      text += resetSuffix(config, quota.reset);
-    }
-    usage = colorize(text, colorMuted, config.color);
-  }
+  const usage = colorize(usageLabel(config, quota, false), colorMuted, config.color);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
   const titleText = renderTitle(payload.conversation_title, config);
@@ -398,7 +372,9 @@ function quotaInfo(cache: Cache | null | undefined, modelDisplay: string, offici
   const cacheInfo = cacheQuotaInfo(cache, modelDisplay);
   const official = officialQuotaInfo(officialQuota, modelDisplay);
   if (official !== null) {
-    if (official.hasQuota && cacheInfo !== null && cacheInfo.hasQuota && cacheIsFresh(cache, now)) {
+    const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota).some(({ key, label }) =>
+      label === "5h" && officialQuota[key]?.disabled === true);
+    if (official.selected && cacheInfo?.selected && !blocksLegacy5h && cacheIsFresh(cache, now)) {
       return mergeFreshCacheQuota(official, cacheInfo);
     }
     return official;
@@ -433,14 +409,21 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
   }
   const live: Record<string, OfficialQuotaBucket> = {};
   for (const [key, bucket] of Object.entries(cache.quota)) {
-    const remaining = bucket?.remaining_fraction;
-    const reset = typeof bucket?.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
-    if (typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0 || remaining > 1 || !Number.isFinite(reset)) {
+    if (!bucket) continue;
+    if (bucket.disabled === true) {
+      if (cacheIsFresh(cache, now)) live[key] = { disabled: true };
+      continue;
+    }
+    const remaining = bucket.remaining_fraction;
+    const amount = bucket.remaining_amount;
+    const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+    const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
+    if ((!fractionValid && !validQuotaAmount(amount)) || !Number.isFinite(reset)) {
       continue;
     }
     if (isUnsetResetTime(reset)) {
-      if (remaining === 1) {
-        live[key] = { remaining_fraction: remaining, reset_time: bucket.reset_time };
+      if (remaining === 1 || (!fractionValid && validQuotaAmount(amount) && cacheIsFresh(cache, now))) {
+        live[key] = bucket;
       }
       continue;
     }
@@ -449,7 +432,7 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
     }
     // A countdown from now, so a cached window reads like one straight from the payload.
     live[key] = {
-      remaining_fraction: remaining,
+      ...(fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }),
       reset_time: bucket.reset_time,
       reset_in_seconds: Math.trunc((reset - now.getTime()) / 1000)
     };
@@ -476,10 +459,16 @@ function mergeQuotaBuckets(
   const merged: Record<string, OfficialQuotaBucket> = { ...official };
   for (const [key, fromCache] of Object.entries(cached)) {
     const fromPayload = Object.prototype.hasOwnProperty.call(official, key) ? official[key] : undefined;
-    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction)) {
-      merged[key] = fromCache;
+    // A live disabled state or absolute reading cannot be replaced using a cached percentage.
+    // A cached disabled state also cannot overrule a live reading from the active account.
+    if (fromPayload && (fromPayload.disabled === true || fromCache.disabled === true)) {
       continue;
     }
+    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction)) {
+      if (!validQuotaAmount(fromPayload?.remaining_amount)) merged[key] = fromCache;
+      continue;
+    }
+    if (validQuotaAmount(fromCache.remaining_amount)) continue;
     const payloadRemaining = fromPayload.remaining_fraction ?? 1;
     const cacheRemaining = fromCache.remaining_fraction ?? 1;
     const payloadReset = typeof fromPayload.reset_time === "string" ? Date.parse(fromPayload.reset_time) : Number.NaN;
@@ -551,6 +540,7 @@ function officialQuotaInfo(
     }
     sawKnownBucket = true;
     const bucket = officialQuota[key];
+    if (!bucket || bucket.disabled === true) continue;
     if (Number.isFinite(bucket.remaining_fraction)) {
       const usagePct = quotaUsagePercent({
         remainingFraction: bucket.remaining_fraction ?? 1,
@@ -558,6 +548,8 @@ function officialQuotaInfo(
       });
       const reset = usagePct > 0 ? formatOfficialReset(bucket) : "";
       buckets.push({ label, usagePct, reset });
+    } else if (validQuotaAmount(bucket.remaining_amount)) {
+      buckets.push({ label, remainingAmount: bucket.remaining_amount, reset: formatOfficialReset(bucket) });
     }
   }
   if (buckets.length === 0) {
@@ -567,43 +559,39 @@ function officialQuotaInfo(
 }
 
 function mergeFreshCacheQuota(official: QuotaDisplay, cache: QuotaDisplay): QuotaDisplay {
-  if (!cache.hasQuota || cache.windows.length === 0) {
+  const cacheWindow = cache.selected;
+  const cachedPercent = cacheWindow?.usagePct;
+  if (cacheWindow === null || cachedPercent === undefined) {
     return official;
   }
-  const cacheWindow = cache.windows[0];
   const windows = official.windows.map(window => {
-    if (window.label !== "5h") {
+    if (window.label !== "5h" || window.usagePct === undefined) {
       return window;
     }
-    if (cacheWindow.usagePct <= window.usagePct) {
+    if (cachedPercent <= window.usagePct) {
       return window;
     }
-    return { ...window, usagePct: cacheWindow.usagePct, reset: cacheWindow.reset };
+    return { label: window.label, usagePct: cachedPercent, reset: cacheWindow.reset };
   });
   const hasFiveHourWindow = windows.some(window => window.label === "5h");
-  if (!hasFiveHourWindow && cacheWindow.usagePct > official.usagePct) {
+  if (!hasFiveHourWindow && official.selected?.usagePct !== undefined && cachedPercent > official.selected.usagePct) {
     return cache;
   }
   return quotaDisplay(windows);
 }
 
 function quotaDisplay(windows: QuotaWindowDisplay[]): QuotaDisplay {
-  let selected = windows[0] ?? { label: "", usagePct: 0, reset: "" };
+  let selected = windows[0] ?? null;
   for (const window of windows.slice(1)) {
-    if (window.usagePct > selected.usagePct) {
+    if (window.usagePct !== undefined && window.usagePct > (selected?.usagePct ?? -1)) {
       selected = window;
     }
   }
-  return {
-    usagePct: selected.usagePct,
-    reset: selected.reset,
-    hasQuota: windows.length > 0,
-    windows
-  };
+  return { selected, windows };
 }
 
 function noQuota(): QuotaDisplay {
-  return { usagePct: 0, reset: "", hasQuota: false, windows: [] };
+  return { selected: null, windows: [] };
 }
 
 // Historically (CLI 1.4.x on Pro plans), /usage listed Gemini 4 Argon as a group of its own with a
@@ -695,33 +683,26 @@ function usageLabel(config: Config, quota: QuotaDisplay, withBar: boolean): stri
   if (quota.windows.length > 1) {
     return `Usage ${quota.windows.map(window => usageWindowLabel(config, window, withBar)).join(" |  ")}`;
   }
-  let label = "Usage ";
-  if (withBar && config.showProgressBar) {
-    label += `${usageBar(config, quota.usagePct)} `;
-  }
-  return label + usageValue(config, quota.usagePct);
+  const window = quota.selected;
+  if (window === null) return "";
+  const reset = window.reset === "" ? "" : resetSuffix(config, window.reset);
+  return `Usage ${quotaBar(config, window, withBar)}${usageValue(config, window)}${reset}`;
 }
 
 function usageWindowLabel(config: Config, window: QuotaWindowDisplay, withBar: boolean): string {
-  let label = "";
-  if (withBar && config.showProgressBar) {
-    label += `${usageBar(config, window.usagePct, 10)} `;
-  }
-  return label + usageWindowValue(config, window.usagePct) + inlineResetSuffix(config, window.reset);
+  return quotaBar(config, window, withBar, 10) + usageValue(config, window, true) + inlineResetSuffix(config, window.reset);
 }
 
-function usageWindowValue(config: Config, usagePct: number): string {
-  if (config.usageValue === "remaining") {
-    return `${formatInt(100 - usagePct)}%`;
-  }
-  return `${formatInt(usagePct)}%`;
+function quotaBar(config: Config, window: QuotaWindowDisplay, withBar: boolean, width?: number): string {
+  return withBar && config.showProgressBar && window.usagePct !== undefined ? `${usageBar(config, window.usagePct, width)} ` : "";
 }
 
-function usageValue(config: Config, usagePct: number): string {
+function usageValue(config: Config, window: QuotaWindowDisplay, inline = false): string {
+  if (window.remainingAmount !== undefined) return `${window.remainingAmount} left`;
   if (config.usageValue === "remaining") {
-    return `${formatInt(100 - usagePct)}% left`;
+    return `${formatInt(100 - window.usagePct)}%${inline ? "" : " left"}`;
   }
-  return `${formatInt(usagePct)}%`;
+  return `${formatInt(window.usagePct)}%`;
 }
 
 function usageBar(config: Config, usagePct: number, width = 8): string {

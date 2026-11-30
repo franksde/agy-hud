@@ -54,6 +54,69 @@ test("combined model plan badge and no duplicate model", () => {
   assert.equal((out.match(/3\.5 Flash Med/g) ?? []).length, 1);
 });
 
+test("uses structured model effort as a fallback and keeps it visible on long model names", () => {
+  const payload = { ...fixturePayload(), terminal_width: 150 };
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const line = (display_name: string, effort: string) => {
+    const model = { display_name, effort };
+    return render({ ...payload, model }, { config }).split("\n")[0];
+  };
+  assert.match(line("Custom", "max"), /^Custom Max \|/);
+  assert.match(line("Very long custom model", "xhigh"), /^Very long\.\.\. XHigh \|/);
+  assert.match(line("Gemini 4 Neon (Extra High)", "xhigh"), /^4 Neon Extra High \|/);
+  assert.match(line("Custom", "\x1b[31m"), /^Custom \|/);
+});
+
+test("disabled payload buckets block structured and legacy cached quota", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const disabled = { remaining_fraction: 0.4, disabled: true };
+  const reset_time = "2026-05-19T13:00:00Z";
+  const payload = { ...fixturePayload(), terminal_width: 150, quota: {
+    "gemini-5h": disabled,
+    "gemini-weekly": { remaining_fraction: 0.8, reset_time }
+  } };
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const models = { "Gemini 3.5 Flash (Medium)": { remainingFraction: 0.1, resetTime: reset_time } };
+  for (const quota of [null, { models, timestamp: now.toISOString() }, {
+    models: {}, quota: { "gemini-5h": { remaining_fraction: 0.1, reset_time } }
+  }]) {
+    const line = render(payload, { config, quota, now }).split("\n")[1];
+    assert.match(line, /Usage 80% left/);
+    assert.doesNotMatch(line, /(?:10|40)%/);
+  }
+});
+
+test("cached disabled buckets stay hidden without masking a live payload", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const reset_time = "2026-05-19T13:00:00Z";
+  const disabled = { disabled: true, remaining_fraction: 0, reset_time };
+  const quota: Cache = {
+    timestamp: now.toISOString(), models: {},
+    quota: { "gemini-5h": disabled }
+  };
+  const payload = { ...fixturePayload(), terminal_width: 150 };
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  assert.doesNotMatch(render(payload, { config, quota, now }), /Usage/);
+  assert.match(render({ ...payload, quota: { "gemini-5h": { remaining_fraction: 0.7, reset_time } } }, { config, quota, now }), /Usage 70% left/);
+});
+
+test("absolute quota is rendered as a remaining amount in every layout and never becomes a percentage", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const reset_time = "2026-05-19T13:00:00Z";
+  const payload = { ...fixturePayload(), terminal_width: 150, quota: {
+    "gemini-5h": { remaining_amount: 12.5, reset_time, reset_in_seconds: 3600 }
+  } };
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const quota = { models: {}, quota: { "gemini-5h": { remaining_fraction: 0.1, reset_time } } };
+  assert.match(render(payload, { config, quota, now }), /Usage 12\.5 left Reset 1h 0m/);
+  assert.match(render({ ...payload, terminal_width: 24 }, { config, quota, now }), /Use 12\.5 left/);
+  assert.match(render(payload, { config: { ...config, multiline: false, usageValue: "used" }, quota, now }), /Usage 12\.5 left/);
+  const mixed = { ...payload.quota, "gemini-weekly": { remaining_fraction: 0.7, reset_time } };
+  assert.match(render({ ...payload, quota: mixed }, { config, now }), /12\.5 left.+70%/);
+  const cachedAmount = { models: {}, quota: { "gemini-5h": { remaining_amount: 0, reset_time } } };
+  assert.match(render(fixturePayload(), { config, quota: cachedAmount, now }), /Usage 0 left/);
+});
+
 test("multiline default shape uses context and quota", () => {
   const cache: Cache = {
     models: {

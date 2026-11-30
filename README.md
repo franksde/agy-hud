@@ -127,7 +127,7 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `show_model` | `true` | Shows the model name and plan badge. |
+| `show_model` | `true` | Shows the model name, reasoning effort when available, and plan badge. |
 | `show_mode` | `true` | Shows the active `Shift+Tab` agent mode. |
 | `show_cwd` | `true` | Shows the current working directory name. |
 | `show_git_branch` | `true` | Shows the current git branch. |
@@ -283,6 +283,8 @@ GitHub releases publish a single platform-independent plugin archive, `agy-hud.t
 | `nerdFont` | Hint only, never a decision. Do not disable icons or suggest installing fonts from this field alone; rely on the user's answer or plain `doctor`'s probe. |
 
 ### Quota cache
+
+Disabled buckets are hidden. When the CLI reports an absolute remaining amount, the HUD displays it as `12.5 left`, without a progress bar.
 
 #### Bucket selection
 

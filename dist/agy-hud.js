@@ -236,6 +236,9 @@ function merge(base, patch) {
 
 // src/quota.ts
 var import_node_fs2 = __toESM(require("node:fs"));
+function validQuotaAmount(amount) {
+  return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
+}
 function load(cachePath) {
   let raw;
   try {
@@ -656,11 +659,19 @@ function parseUsageOutput(stdout) {
       const bucket = record(raw);
       const id = bucket.id;
       const fraction = bucket.remaining_fraction;
+      const amount = bucket.remaining_amount;
       const reset = bucket.reset_time;
       if (typeof id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(id)) continue;
-      if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
+      if (bucket.disabled === true) {
+        quota[id] = { disabled: true };
+        continue;
+      }
       if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
-      quota[id] = { remaining_fraction: fraction, reset_time: reset };
+      if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
+        quota[id] = { remaining_fraction: fraction, reset_time: reset };
+      } else if (validQuotaAmount(amount)) {
+        quota[id] = { remaining_amount: amount, reset_time: reset };
+      }
     }
   }
   return Object.keys(quota).length > 0 ? quota : null;
@@ -884,7 +895,8 @@ var colorMagenta = "\x1B[35m";
 var colorRed = "\x1B[31m";
 var colorOrange = "\x1B[38;5;208m";
 var colorMuted = "\x1B[90m";
-function shortModelName(display) {
+var effortLabels = /* @__PURE__ */ new Map([["low", "Low"], ["medium", "Med"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]]);
+function shortModelName(display, effort) {
   let short = display.split("Gemini").join("");
   short = short.split("Claude").join("");
   short = short.split("Thinking").join("");
@@ -893,10 +905,12 @@ function shortModelName(display) {
   short = short.split(")").join("");
   short = short.split("Medium").join("Med");
   short = short.trim().split(/\s+/).filter(Boolean).join(" ");
-  if (visibleLen(short) > 18) {
-    short = `${truncateColumns(short, 15)}...`;
+  const suffix = effort !== void 0 && !/(?:^|[\s_-])(?:low|med(?:ium)?|(?:extra[ -]?)?high|x[ -]?high|max|extra)$/i.test(short) ? effortLabels.get(effort) : void 0;
+  const nameWidth = suffix === void 0 ? 18 : 17 - suffix.length;
+  if (visibleLen(short) > nameWidth) {
+    short = `${truncateColumns(short, nameWidth - 3)}...`;
   }
-  return short;
+  return suffix === void 0 ? short : `${short} ${suffix}`;
 }
 function formatCost(usd) {
   if (!Number.isFinite(usd) || usd <= 0) {
@@ -927,7 +941,7 @@ function render(payload, opts) {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width;
   const modelDisplay = payload.model?.display_name || payload.model?.id || "Gemini";
-  const modelSegment = renderModelSegment(shortModelName(modelDisplay), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
+  const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
   const ctxPct = contextPercent(payload.context_window);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
@@ -971,38 +985,18 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     ctx += `${progressBar(ctxPct, 10, config.color)} `;
   }
   ctx += contextValue(config, payload.context_window, ctxPct);
-  let usage2 = "";
-  if (quota.hasQuota) {
-    usage2 = usageLabel(config, quota, true);
-    if (quota.windows.length <= 1 && quota.reset !== "") {
-      usage2 += resetSuffix(config, quota.reset);
-    }
-  }
-  let line2 = joinHeader(ctx, usage2);
+  let line2 = joinHeader(ctx, usageLabel(config, quota, true));
   if (visibleLen(line2) > width) {
-    let usageNoBar = "";
-    if (quota.hasQuota) {
-      usageNoBar = usageLabel(config, quota, false);
-      if (quota.windows.length <= 1 && quota.reset !== "") {
-        usageNoBar += resetSuffix(config, quota.reset);
-      }
-    }
+    const usageNoBar = usageLabel(config, quota, false);
     line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
-  }
-  if (visibleLen(line2) > width) {
-    let usageCompact = "";
-    if (quota.hasQuota) {
-      usageCompact = usageLabel(config, quota, false);
-      if (quota.windows.length <= 1 && quota.reset !== "") {
-        usageCompact += resetSuffix(config, quota.reset);
-      }
+    if (visibleLen(line2) > width) {
+      line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
     }
-    line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageCompact);
   }
   if (visibleLen(line2) > width) {
     let coreUsage = "";
-    if (quota.hasQuota) {
-      coreUsage = `Use ${usageValue(config, quota.usagePct)}`;
+    if (quota.selected) {
+      coreUsage = `Use ${usageValue(config, quota.selected)}`;
     }
     line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
   }
@@ -1025,14 +1019,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   } else {
     tokens = "";
   }
-  let usage2 = "";
-  if (quota.hasQuota) {
-    let text = usageLabel(config, quota, false);
-    if (quota.windows.length <= 1 && quota.reset !== "") {
-      text += resetSuffix(config, quota.reset);
-    }
-    usage2 = colorize(text, colorMuted, config.color);
-  }
+  const usage2 = colorize(usageLabel(config, quota, false), colorMuted, config.color);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
   const titleText = renderTitle(payload.conversation_title, config);
@@ -1164,7 +1151,8 @@ function quotaInfo(cache, modelDisplay, officialQuota, now) {
   const cacheInfo = cacheQuotaInfo(cache, modelDisplay);
   const official = officialQuotaInfo(officialQuota, modelDisplay);
   if (official !== null) {
-    if (official.hasQuota && cacheInfo !== null && cacheInfo.hasQuota && cacheIsFresh(cache, now)) {
+    const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota).some(({ key, label }) => label === "5h" && officialQuota[key]?.disabled === true);
+    if (official.selected && cacheInfo?.selected && !blocksLegacy5h && cacheIsFresh(cache, now)) {
       return mergeFreshCacheQuota(official, cacheInfo);
     }
     return official;
@@ -1190,14 +1178,21 @@ function liveCachedBuckets(cache, now) {
   }
   const live = {};
   for (const [key, bucket] of Object.entries(cache.quota)) {
-    const remaining = bucket?.remaining_fraction;
-    const reset = typeof bucket?.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
-    if (typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0 || remaining > 1 || !Number.isFinite(reset)) {
+    if (!bucket) continue;
+    if (bucket.disabled === true) {
+      if (cacheIsFresh(cache, now)) live[key] = { disabled: true };
+      continue;
+    }
+    const remaining = bucket.remaining_fraction;
+    const amount = bucket.remaining_amount;
+    const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+    const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
+    if (!fractionValid && !validQuotaAmount(amount) || !Number.isFinite(reset)) {
       continue;
     }
     if (isUnsetResetTime(reset)) {
-      if (remaining === 1) {
-        live[key] = { remaining_fraction: remaining, reset_time: bucket.reset_time };
+      if (remaining === 1 || !fractionValid && validQuotaAmount(amount) && cacheIsFresh(cache, now)) {
+        live[key] = bucket;
       }
       continue;
     }
@@ -1205,7 +1200,7 @@ function liveCachedBuckets(cache, now) {
       continue;
     }
     live[key] = {
-      remaining_fraction: remaining,
+      ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount },
       reset_time: bucket.reset_time,
       reset_in_seconds: Math.trunc((reset - now.getTime()) / 1e3)
     };
@@ -1216,10 +1211,14 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
   const merged = { ...official };
   for (const [key, fromCache] of Object.entries(cached)) {
     const fromPayload = Object.prototype.hasOwnProperty.call(official, key) ? official[key] : void 0;
-    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction)) {
-      merged[key] = fromCache;
+    if (fromPayload && (fromPayload.disabled === true || fromCache.disabled === true)) {
       continue;
     }
+    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction)) {
+      if (!validQuotaAmount(fromPayload?.remaining_amount)) merged[key] = fromCache;
+      continue;
+    }
+    if (validQuotaAmount(fromCache.remaining_amount)) continue;
     const payloadRemaining = fromPayload.remaining_fraction ?? 1;
     const cacheRemaining = fromCache.remaining_fraction ?? 1;
     const payloadReset = typeof fromPayload.reset_time === "string" ? Date.parse(fromPayload.reset_time) : Number.NaN;
@@ -1278,6 +1277,7 @@ function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
     }
     sawKnownBucket = true;
     const bucket = officialQuota[key];
+    if (!bucket || bucket.disabled === true) continue;
     if (Number.isFinite(bucket.remaining_fraction)) {
       const usagePct = usagePercent({
         remainingFraction: bucket.remaining_fraction ?? 1,
@@ -1285,6 +1285,8 @@ function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
       });
       const reset = usagePct > 0 ? formatOfficialReset(bucket) : "";
       buckets.push({ label, usagePct, reset });
+    } else if (validQuotaAmount(bucket.remaining_amount)) {
+      buckets.push({ label, remainingAmount: bucket.remaining_amount, reset: formatOfficialReset(bucket) });
     }
   }
   if (buckets.length === 0) {
@@ -1293,41 +1295,37 @@ function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
   return quotaDisplay(buckets);
 }
 function mergeFreshCacheQuota(official, cache) {
-  if (!cache.hasQuota || cache.windows.length === 0) {
+  const cacheWindow = cache.selected;
+  const cachedPercent = cacheWindow?.usagePct;
+  if (cacheWindow === null || cachedPercent === void 0) {
     return official;
   }
-  const cacheWindow = cache.windows[0];
   const windows = official.windows.map((window) => {
-    if (window.label !== "5h") {
+    if (window.label !== "5h" || window.usagePct === void 0) {
       return window;
     }
-    if (cacheWindow.usagePct <= window.usagePct) {
+    if (cachedPercent <= window.usagePct) {
       return window;
     }
-    return { ...window, usagePct: cacheWindow.usagePct, reset: cacheWindow.reset };
+    return { label: window.label, usagePct: cachedPercent, reset: cacheWindow.reset };
   });
   const hasFiveHourWindow = windows.some((window) => window.label === "5h");
-  if (!hasFiveHourWindow && cacheWindow.usagePct > official.usagePct) {
+  if (!hasFiveHourWindow && official.selected?.usagePct !== void 0 && cachedPercent > official.selected.usagePct) {
     return cache;
   }
   return quotaDisplay(windows);
 }
 function quotaDisplay(windows) {
-  let selected = windows[0] ?? { label: "", usagePct: 0, reset: "" };
+  let selected = windows[0] ?? null;
   for (const window of windows.slice(1)) {
-    if (window.usagePct > selected.usagePct) {
+    if (window.usagePct !== void 0 && window.usagePct > (selected?.usagePct ?? -1)) {
       selected = window;
     }
   }
-  return {
-    usagePct: selected.usagePct,
-    reset: selected.reset,
-    hasQuota: windows.length > 0,
-    windows
-  };
+  return { selected, windows };
 }
 function noQuota() {
-  return { usagePct: 0, reset: "", hasQuota: false, windows: [] };
+  return { selected: null, windows: [] };
 }
 var argonWeeklyKey = "gemini-argon-wtu-weekly";
 var geminiPlanKeys = ["gemini-5h", "gemini-weekly", argonWeeklyKey];
@@ -1401,32 +1399,25 @@ function contextPercent(ctx) {
 }
 function usageLabel(config, quota, withBar) {
   if (quota.windows.length > 1) {
-    return `Usage ${quota.windows.map((window) => usageWindowLabel(config, window, withBar)).join(" |  ")}`;
+    return `Usage ${quota.windows.map((window2) => usageWindowLabel(config, window2, withBar)).join(" |  ")}`;
   }
-  let label = "Usage ";
-  if (withBar && config.showProgressBar) {
-    label += `${usageBar(config, quota.usagePct)} `;
-  }
-  return label + usageValue(config, quota.usagePct);
+  const window = quota.selected;
+  if (window === null) return "";
+  const reset = window.reset === "" ? "" : resetSuffix(config, window.reset);
+  return `Usage ${quotaBar(config, window, withBar)}${usageValue(config, window)}${reset}`;
 }
 function usageWindowLabel(config, window, withBar) {
-  let label = "";
-  if (withBar && config.showProgressBar) {
-    label += `${usageBar(config, window.usagePct, 10)} `;
-  }
-  return label + usageWindowValue(config, window.usagePct) + inlineResetSuffix(config, window.reset);
+  return quotaBar(config, window, withBar, 10) + usageValue(config, window, true) + inlineResetSuffix(config, window.reset);
 }
-function usageWindowValue(config, usagePct) {
-  if (config.usageValue === "remaining") {
-    return `${formatInt(100 - usagePct)}%`;
-  }
-  return `${formatInt(usagePct)}%`;
+function quotaBar(config, window, withBar, width) {
+  return withBar && config.showProgressBar && window.usagePct !== void 0 ? `${usageBar(config, window.usagePct, width)} ` : "";
 }
-function usageValue(config, usagePct) {
+function usageValue(config, window, inline = false) {
+  if (window.remainingAmount !== void 0) return `${window.remainingAmount} left`;
   if (config.usageValue === "remaining") {
-    return `${formatInt(100 - usagePct)}% left`;
+    return `${formatInt(100 - window.usagePct)}%${inline ? "" : " left"}`;
   }
-  return `${formatInt(usagePct)}%`;
+  return `${formatInt(window.usagePct)}%`;
 }
 function usageBar(config, usagePct, width = 8) {
   const fillPct = config.usageValue === "remaining" ? 100 - usagePct : usagePct;
@@ -2724,7 +2715,11 @@ function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()
   } catch (error) {
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
-  const summary = Object.entries(quota).map(([key, bucket]) => `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`).join(", ");
+  const summary = Object.entries(quota).map(([key, bucket]) => {
+    if (bucket.disabled) return `${key} disabled`;
+    if (bucket.remaining_amount !== void 0) return `${key} ${bucket.remaining_amount} left`;
+    return `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`;
+  }).join(", ");
   return { ok: true, message: `Cached quota from agy /usage to ${cachePath}`, cachePath, summary };
 }
 function quotaCacheNeedsRefresh(cache, now = /* @__PURE__ */ new Date()) {
