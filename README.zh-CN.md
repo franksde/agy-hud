@@ -15,11 +15,13 @@
 - Agent 状态(`Idle`、`Working`、`Tool`、`Reviewing`、`Thinking`、`Initializing`、`Auth` 或红色 `Error`)
 - 可选的会话费用、会话标题,以及显示当前上下文构成和回复速度的一行
 
+在 Orchestrator 会话中，首行显示选中的 Orchestrator 模型。开启可选的 token 行且终端足够宽时，token 行行首会标出实际作答的模型。会话在规划模型和执行模型之间切换时，这个名称也会更新，例如从 `4 Neon High` 切换到 `4 Hydrogen High`。
+
 终端较窄时,低优先级字段会按固定顺序省略以保持版面整洁,详情见[标准输入时序与布局宽度](#标准输入时序与布局宽度)。
 
 ## 面向 AI Agent
 
-1. 先检查是否已安装:读取 `~/.gemini/antigravity-cli/settings.json` 里的 `statusLine.command`。如果已经指向 `agy-hud` 的 bundle 或 hook,这次是升级,直接覆盖 `<插件根目录>/dist/agy-hud.js` 即可(见[升级](#升级))。不要只跑 `agy plugin install` 就结束,该命令不更新 `statusLine.command`,CLI 会无报错继续运行旧副本。
+1. 读取 `~/.gemini/antigravity-cli/settings.json` 里的 `statusLine.command`。如果已指向 agy-hud，按[升级](#升级)操作，并保留用户已选的运行时。全新安装前，运行 `node --version` 和 `bun --version`，让用户选择运行时。如果两者都不符合要求，推荐启动更快的 Bun，让用户自行安装 [Bun](https://bun.com/docs/installation) 或 [Node.js](https://nodejs.org/en/download)。等选定的运行时可用后再继续，勿代装。
 2. 全新安装时,把下面两种预览都发给用户,让用户选一个作为起点。说明其中的模型和套餐、目录、分支、agent 状态、会话费用、上下文条,以及带重置时间的配额条。完整版会在上下文条后附上 token 数,并多出第三行,显示当前上下文的输入与输出、缓存命中率、首 token 延迟和输出速度。在同一条消息里附上图标探针并等待用户答复。
 
    默认版:
@@ -27,7 +29,7 @@
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
    ```
-   完整版(`context_value: both`,打开 `show_tokens` 和 `show_token_speed`;第三行需要 Node 22.13+ 或 23.4+):
+   完整版（`context_value: both`，打开 `show_tokens` 和 `show_token_speed`，第三行需要 Bun 1.4+ 或支持只读 SQLite 的 Node）：
    ```text
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% (125k/1M) │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
@@ -41,9 +43,9 @@
 
    只有当输出显示在用户运行 Antigravity CLI 的同一终端里,探针才作数。如果用户是在网页或另一个终端里和你对话,请如实说明,并请用户在第 5 步之后去 CLI 终端自行运行 `doctor`。
 3. 如果用户看到的是方块、`[?]` 或空白,在安装前先把 `{"show_icons": false}` 写入 `~/.config/agy-hud/config.json`,保证首次渲染就正常。Windows 上使用[图标显示成方块](#图标显示成方块)里的 PowerShell 命令。如果 `doctor` 报的 `configPath` 在别处,请改写那个文件。如果用户希望保留图标,把[图标显示成方块](#图标显示成方块)里的两步操作交给用户自己完成。
-4. 按用户的选择写配置。选完整版时,把 `"context_value": "both"`、`"show_tokens": true` 和 `"show_token_speed": true` 合并进第 3 步用的同一个配置文件。先运行 `node --version` 确认版本:低于 22.13(或在 23.0 到 23.3 之间)时,告诉用户第三行不会出现,HUD 其余部分照常。另外询问用户是否要调整 `multiline` 或 `usage_value`。
-5. 下载 `https://github.com/franksde/agy-hud/releases/latest/download/agy-hud.tar.gz`,解压后运行 `agy plugin install <解压目录>`。命令报错时把错误直接展示给用户,不要静默重试。
-6. 运行 `node <插件根目录>/dist/agy-hud.js doctor --json`,对照[doctor JSON 字段参考](#doctor-json-字段参考)完成验收。不带 `--json` 的 `doctor` 会输出同样的检查结果以及图标探针。
+4. 按用户的选择写配置。选完整版时，把 `"context_value": "both"`、`"show_tokens": true` 和 `"show_token_speed": true` 合并进第 3 步用的同一个配置文件。如果用户选择了 Node，告知低于 22.13 或介于 23.0 和 23.3 的版本会省略第三行。另外询问用户是否要调整 `multiline` 或 `usage_value`。
+5. 下载 `https://github.com/franksde/agy-hud/releases/latest/download/agy-hud.tar.gz`，解压后运行 `agy plugin install <解压目录>`，再[接入用户选择的运行时](#选择运行时)。命令报错时直接展示错误，勿静默重试。
+6. 按[CLI 命令](#cli-命令)章节用选定的运行时执行 `doctor --json`，对照[doctor JSON 字段参考](#doctor-json-字段参考)完成验收。不带 `--json` 的 `doctor` 还会输出图标探针。
 
 规则:
 
@@ -59,7 +61,7 @@
 ### 运行要求
 
 - Antigravity CLI 1.1.0 或更高版本。
-- Node.js 18+(仅可选的 token 行需要 22.13+ 或 23.4+)。
+- Bun 1.4+ 或 Node.js 18+（使用 Node 时，可选的 token 行需要 22.13+ 或 23.4+）。
 - macOS、Linux 或 Windows。
 - 可选的 Nerd Font 终端字体;不装也能以纯文本正常使用。
 
@@ -81,7 +83,11 @@ tar -xzf agy-hud.tar.gz
 agy plugin install .\agy-hud
 ```
 
-接着在 Antigravity CLI 内接线启用。Windows 上不要加引号,路径含空格时请使用 8.3 短路径(见[Windows 注意事项](#windows-注意事项))。
+### 选择运行时
+
+在 Antigravity CLI 内接线启用。Windows 上不要加引号，路径含空格时请使用 8.3 短路径（见[Windows 注意事项](#windows-注意事项)）。
+
+**Node.js** 使用随包提供的 hook。
 
 ```text
 # macOS / Linux
@@ -90,17 +96,26 @@ agy plugin install .\agy-hud
 /statusline %USERPROFILE%\.gemini\config\plugins\agy-hud\hooks\status-line.cmd
 ```
 
+**Bun** 直接启动同一个 bundle。使用包含 `bunfig.toml` 的发布包，或[从本地构建安装](#从本地路径安装)。在 macOS/Linux 用 `command -v bun` 查找可执行文件，在 PowerShell 用 `(Get-Command bun.exe).Source`。把下面的占位路径替换为绝对路径。插件自带的 `bunfig.toml` 让 HUD 及其后台刷新跳过工作区的 `.env` 文件和 `bunfig.toml` 预加载脚本。
+
+```text
+# macOS / Linux
+/statusline "/path/to/bun" --config="/path/to/agy-hud/bunfig.toml" "/path/to/agy-hud/dist/agy-hud.js" statusline
+# Windows
+/statusline <path-to-bun.exe> --config=<插件根目录>\bunfig.toml <插件根目录>\dist\agy-hud.js statusline
+```
+
 ### 升级
 
-`agy plugin install` 不会更新 `statusLine.command`。先查出当前运行的 `<插件根目录>`(路径里的 `agy-hud` 目录,不是 `hooks/` 或 `dist/`),按上文下载并解压最新归档,再覆盖其中的 bundle 文件:
+`agy plugin install` 不会更新 `statusLine.command`。先查出当前运行的 `<插件根目录>`（路径里的 `agy-hud` 目录），按上文下载并解压最新归档，再复制 bundle 和 Bun 配置：
 
 ```sh
 grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json
 cp agy-hud/dist/agy-hud.js <插件根目录>/dist/agy-hud.js
-node <插件根目录>/dist/agy-hud.js version
+cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 ```
 
-无需重新运行 `/statusline`。如果配置文件放在插件目录内,重装前请先把它迁到 `~/.config/agy-hud/config.json`(见[Git 分支与配置查找](#git-分支与配置查找))。
+升级完成后，用当前运行时执行下文的 `version` 命令。切换运行时时，按[选择运行时](#选择运行时)重新接线。如果配置文件放在插件目录内,重装前请先把它迁到 `~/.config/agy-hud/config.json`(见[Git 分支与配置查找](#git-分支与配置查找))。
 
 ### 卸载
 
@@ -148,12 +163,12 @@ node <插件根目录>/dist/agy-hud.js version
 - 渲染器不会输出邮箱、session ID、会话 ID、transcript 路径、token、CSRF 值、cookie、密钥或完整工作区路径。获取 git 分支时直接读取 `.git/HEAD`,不调用 `git`。
 - `PATH` 里找不到 `node` 时,`hooks/status-line.sh` 只读取版本管理器目录名、nvm alias 和 nodenv `version` 文件。它不写磁盘,也不启动该 Node 之外的程序。
 - `doctor` 只读取本地文件并运行 `agy plugin list --json`,不写文件也不外传数据。普通 `doctor` 输出会把家目录缩写为 `~/…` 以便贴进 issue;`doctor --json` 保留绝对路径供同机 agent 使用,对外分享前请先检查。
-- `show_tokens` 和 `show_token_speed` 只在当前 Node 遵守只读 `node:sqlite` 时,以只读方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`。CLI 开着数据库时,`-wal` 和 `-shm` 文件都在,用普通只读方式打开;回合结束约 30 秒后 CLI 会关闭数据库,这时改用 SQLite 的 `immutable=1` 打开,不会建出这两个文件。后一种情况需要 Node 22.15+、23.10+ 或 24+,更早的受支持版本会把这一行隐藏到下一轮。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。它们只解码 `gen_metadata` 中的 token 数、耗时和模型名,不读消息正文,也不跨重绘保存状态。
+- `show_tokens` 和 `show_token_speed` 通过 Bun 或支持只读 `node:sqlite` 的 Node，以只读方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`。CLI 开着数据库时,`-wal` 和 `-shm` 文件都在,用普通只读方式打开;回合结束约 30 秒后 CLI 会关闭数据库,这时改用 SQLite 的 `immutable=1` 打开,不会建出这两个文件。使用 Node 时，后一种情况需要 Node 22.15+、23.10+ 或 24+，更早的受支持 Node 版本会把这一行隐藏到下一轮。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。它们只解码 `gen_metadata` 中的 token 数、耗时和模型名,不读消息正文,也不跨重绘保存状态。
 - 请勿在 issue 或 PR 中粘贴原始 probe 负载、日志、cookie、token、邮箱或本机路径。
 
 ## CLI 命令
 
-安装插件不会把 `agy-hud` 加入 `PATH`。请用 `node` 直接运行 bundle,其中 `<插件根目录>` 取自 `statusLine.command`(通常为 `~/.gemini/config/plugins/agy-hud`):
+安装插件不会把 `agy-hud` 加入 `PATH`。请用所选的运行时启动 bundle，其中 `<插件根目录>` 取自 `statusLine.command`(通常为 `~/.gemini/config/plugins/agy-hud`):
 
 ```sh
 node <插件根目录>/dist/agy-hud.js statusline < statusline_payload.json  # 从 stdin 渲染 HUD
@@ -162,6 +177,8 @@ node <插件根目录>/dist/agy-hud.js doctor                                # �
 node <插件根目录>/dist/agy-hud.js doctor --json                         # 机器可读报告
 node <插件根目录>/dist/agy-hud.js version                               # 输出 bundle 版本
 ```
+
+使用 Bun 时，把这些命令里的 `node` 换成 `bun --config=<插件根目录>/bunfig.toml`。
 
 ## 开发
 
@@ -202,6 +219,8 @@ Antigravity CLI 启动状态栏时可能不加载 `.zshrc` 或 `.bashrc`,导致�
 
 从 0.1.12 起,当 `PATH` 里没有 `node` 时,`hooks/status-line.sh` 会按下表顺序查找常见安装目录,跳过低于 Node 18 的版本,并把命中的目录追加到 `PATH`。对于 Volta 和 mise,脚本直接使用已安装的二进制而不是 shim,因此会选出已安装的最高版本,而不是默认配置。对于核心 HUD 而言,任意 Node 18 及以上版本行为一致。
 
+如果 hook 找不到 Node，会报错并以退出码 127 退出。使用此 hook 需要自行安装 Node，也可以[选择 Bun](#选择运行时)。
+
 | 来源 | 选取规则 |
 | --- | --- |
 | Volta | 已安装的最高版本(直接使用二进制) |
@@ -223,11 +242,11 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 
 ### HUD 不显示或仍显示旧版本
 
-先运行 `grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json`。其中的 `statusLine.command` 要么指向 `<插件根目录>/hooks/status-line.sh`(Windows 为 `.cmd`),要么指向 `node <插件根目录>/dist/agy-hud.js statusline`,这里的 `<插件根目录>` 是路径中的 `agy-hud` 目录。
+先运行 `grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json`。其中的 `statusLine.command` 要么指向 `<插件根目录>/hooks/status-line.sh`(Windows 为 `.cmd`),要么用 Node 或 Bun 运行 `<插件根目录>/dist/agy-hud.js statusline`,这里的 `<插件根目录>` 是路径中的 `agy-hud` 目录。
 
 - 如果看到 `"enabled": false`,说明之前执行过 `/statusline off`,在 CLI 里运行 `/statusline enable` 即可恢复。
-- 如果 `doctor` 报 `statuslineRunsInstalled: false`,说明 `statusLine.command` 仍指向旧副本。可以运行 `/statusline <installedPlugin.path>/hooks/status-line.sh`(Windows 用 `.cmd`),或者按[升级](#升级)的步骤覆盖 `<插件根目录>/dist/agy-hud.js`。
-- 如果 `doctor` 检查通过但 HUD 依然空白,请看[找不到 Node](#找不到-node),因为 CLI 的 `PATH` 可能比交互 shell 短。
+- 如果 `doctor` 报 `statuslineRunsInstalled: false`，说明 `statusLine.command` 指向另一份副本。可用 `installedPlugin.path` 按[选择运行时](#选择运行时)重新接线，或按[升级](#升级)更新正在运行的副本。
+- 如果 `doctor` 检查通过但 HUD 依然空白,使用 Node hook 时请看[找不到 Node](#找不到-node)。使用 Bun 时，检查[选择运行时](#选择运行时)中的三个绝对路径。
 
 ### 从本地路径安装
 
@@ -237,7 +256,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 npm ci && npm run build && npm test
 stage=$(mktemp -d)/agy-hud
 mkdir -p "$stage/hooks" "$stage/dist" "$stage/docs"
-cp plugin.json config.example.json README.md README.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CONTRIBUTING.md CHANGELOG.md "$stage/"
+cp plugin.json config.example.json bunfig.toml README.md README.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CONTRIBUTING.md CHANGELOG.md "$stage/"
 cp hooks/status-line.sh hooks/status-line.cmd "$stage/hooks/"
 cp dist/agy-hud.js "$stage/dist/"
 cp docs/hud-preview.png "$stage/docs/"
@@ -246,20 +265,21 @@ agy plugin validate "$stage" && agy plugin install "$stage"
 
 ### Release 归档内容
 
-GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,而不是 npm 包。包内包含 `plugin.json`、`hooks/status-line.sh`、`hooks/status-line.cmd`、`dist/agy-hud.js`、`config.example.json`、`README.md`、`README.zh-CN.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 以及配套文档。运行依赖已全部打包进 `dist/agy-hud.js`。
+GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,而不是 npm 包。包内包含 `plugin.json`、`hooks/status-line.sh`、`hooks/status-line.cmd`、`dist/agy-hud.js`、`bunfig.toml`、`config.example.json`、`README.md`、`README.zh-CN.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 以及配套文档。运行依赖已全部打包进 `dist/agy-hud.js`。
 
 ### doctor JSON 字段参考
 
-`doctor --json` 会输出 `version`、`homedir`、`nodeVersion`、`nodeOk`、`platform`、`statuslineCommand`、`statuslineEnabled`、`statuslineWired`、`configPath`、`suggestedConfigPath`、`userConfigPath`、`configInPluginDir`、`showIcons`、`terminal`、`remoteSession`、`nerdFont`、`nerdFontMatches`、`installedPlugin`(`{ version, path, enabled }`)、`installedPluginStatus` 和 `statuslineRunsInstalled`。
+`doctor --json` 会输出 `version`、`homedir`、`nodeVersion`、`nodeOk`、`platform`、`statuslineCommand`、`statuslineEnabled`、`statuslineWired`、`configPath`、`suggestedConfigPath`、`userConfigPath`、`configInPluginDir`、`showIcons`、`terminal`、`remoteSession`、`nerdFont`、`nerdFontMatches`、`installedPlugin`(`{ version, path, enabled }`)、`installedPluginStatus` 和 `statuslineRunsInstalled`。用 Bun 运行时，还会输出 `bunVersion`。
 
 | 字段 / 取值 | 处理方式 |
 | --- | --- |
-| `nodeOk: false` | Node 低于 18,告知用户 HUD 无法运行。`nodeOk` 反映的是 shell 的 `PATH`;如果为 `true` 但 HUD 仍空白,请排查[找不到 Node](#找不到-node)。 |
-| `nodeVersion` | token 行需要 22.13+ 或 23.4+。低于该版本时告知用户只会跳过 token 行。该行在首次模型回复之前也不会显示。 |
-| `statuslineWired: false` | 如果 `statuslineEnabled` 为 `false`,请让用户运行 `/statusline enable`。否则运行 `/statusline <插件根目录>/hooks/status-line.sh`(`win32` 上用 `\hooks\status-line.cmd`)。如果已有启用的 `statuslineCommand` 属于其他工具,先说明情况,不要覆盖。 |
+| `nodeOk: false` | 使用 Node 时，低于 18 的版本无法运行 HUD。该字段描述运行 `doctor` 的运行时。若 Node hook 仍然空白，请排查[找不到 Node](#找不到-node)。 |
+| `bunVersion` | 当前使用 Bun 运行 `doctor`。用此字段确认满足 Bun 1.4+ 要求，此时 `nodeVersion` 是 Bun 的 Node 兼容版本。 |
+| `nodeVersion` | 使用 Node 时，token 行需要 22.13+ 或 23.4+。低于该版本时告知用户只会跳过 token 行。该行在首次模型回复之前也不会显示。 |
+| `statuslineWired: false` | 如果 `statuslineEnabled` 为 `false`,请让用户运行 `/statusline enable`。否则按[选择运行时](#选择运行时)配置。如果已有启用的 `statuslineCommand` 属于其他工具,先说明情况,不要覆盖。 |
 | `showIcons` | 确认当前生效的图标开关。 |
 | `configInPluginDir: true` | CLI 1.1.28+ 重跑 `agy plugin install` 时会删除插件目录里的配置。征得用户同意后合并迁至 `userConfigPath`,再删掉插件目录副本,免得它继续压住新配置。 |
-| `statuslineRunsInstalled: false` | 状态栏当前运行的不是 `installedPlugin.path` 里的副本。运行 `/statusline <installedPlugin.path>/hooks/status-line.sh`(Windows 用 `.cmd`,普通 `doctor` 会直接给出该命令)。取值为 `null` 表示未接线,或者 `installedPluginStatus` 不是 `found`(CLI 1.3.4 之前为 `unknown`)。 |
+| `statuslineRunsInstalled: false` | 状态栏当前运行的不是 `installedPlugin.path` 里的副本。用 `installedPlugin.path` 和选定的运行时重新接线。取值为 `null` 表示未接线,或者 `installedPluginStatus` 不是 `found`(CLI 1.3.4 之前为 `unknown`)。 |
 | `nerdFont` | 只是提示,不能作为判据。不要仅凭这一字段关闭图标或建议安装字体,以用户答复或普通 `doctor` 的探针为准。 |
 
 ### 配额缓存
@@ -360,4 +380,4 @@ Loopback 缓存 JSON 结构:
 - `show_agent_state` 将 `agent_state` 显示为 `Idle`、`Working`、`Tool`、`Reviewing`、`Thinking`、`Initializing`、`Auth` 或红色 `Error`。
 - `show_cost` 读取 CLI 1.1.21+ 的 `cost.total_usd`,显示在首行或单行末尾。估算值带波浪号如 `~$0.02`,零值显示 `$0.00`,低于 `$0.001` 显示 `<$0.001`。字段缺失、为负数或非有限数值时自动隐藏。该数值不累加 `subagent_usd`,不计算订阅费用,也不作为账单依据。
 - `context_value` 在存在 token 总量时按 `total_input_tokens / context_window_size` 计算占比,避免单次很长的回复导致进度条大幅跳动。双窗口配额会分开显示各自的倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。
-- `show_tokens` 和 `show_token_speed` 需要 Node 22.13+ 或 23.4+ 以使用 `node:sqlite`,更旧的 Node 只会跳过这一行。会话空闲时要一直显示这一行,需要 Node 22.15+、23.10+ 或 24+。输出示例为 `Tokens 100k [in 83k (96% cached) · out 17k]` 接 `TTFT 3.9s │ 104 tok/s`。总量是最近一次回复之后的上下文大小。`out` 是其中由模型生成的部分,从上次上下文压缩之后算起;`in` 是其余内容,例如你的消息、文件和工具结果。百分比是最近一次请求的缓存命中率,即它发送的输入有多少是从提示缓存读取的(70% 及以上为绿色,30% 及以上为黄色)。使用 Orchestrator 模型时,在规划模型和执行模型之间切换会让命中率和总量跳动,因为两个模型各有自己的缓存和提示词;这时行首会标出作答的模型,例如 `4 Hydrogen High │ Tokens …`(终端足够宽时)。这些数不跨请求累加。输入与输出的划分由每次请求的大小推算,回退或小幅压缩之后 `out` 可能偏大。总量可能比 Context 那一段略小,因为后者用的是 CLI 自己的计数。输出速度按输出 token(含思考 token)除以 TTFT 与生成耗时之和计算,放在行尾以免宽度变化挤动其他字段。终端较窄时,先去掉 Orchestrator 的模型名,再把计数缩短为 `Tokens 100k (96% hit)`,然后依次省略 TTFT 和速度。单行模式使用这个短写法,带速度、不带 TTFT,空间不够时先省略速度再省略计数。这两个选项都以只读方式读取 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`,不写入磁盘,并在首次模型回复后出现。
+- `show_tokens` 和 `show_token_speed` 通过 `node:sqlite` 支持 Bun 1.4+、Node 22.13+ 或 23.4+，更旧的 Node 只会跳过这一行。使用 Node 时，要在会话空闲时显示这一行，需要 Node 22.15+、23.10+ 或 24+。输出示例为 `Tokens 100k [in 83k (96% cached) · out 17k]` 接 `TTFT 3.9s │ 104 tok/s`。总量是最近一次回复之后的上下文大小。`out` 是其中由模型生成的部分,从上次上下文压缩之后算起;`in` 是其余内容,例如你的消息、文件和工具结果。百分比是最近一次请求的缓存命中率,即它发送的输入有多少是从提示缓存读取的(70% 及以上为绿色,30% 及以上为黄色)。使用 Orchestrator 模型时,在规划模型和执行模型之间切换会让命中率和总量跳动,因为两个模型各有自己的缓存和提示词;这时行首会标出作答的模型,例如 `4 Hydrogen High │ Tokens …`(终端足够宽时)。这些数不跨请求累加。输入与输出的划分由每次请求的大小推算,回退或小幅压缩之后 `out` 可能偏大。总量可能比 Context 那一段略小,因为后者用的是 CLI 自己的计数。输出速度按输出 token(含思考 token)除以 TTFT 与生成耗时之和计算,放在行尾以免宽度变化挤动其他字段。终端较窄时,先去掉 Orchestrator 的模型名,再把计数缩短为 `Tokens 100k (96% hit)`,然后依次省略 TTFT 和速度。单行模式使用这个短写法,带速度、不带 TTFT,空间不够时先省略速度再省略计数。这两个选项都以只读方式读取 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`,不写入磁盘,并在首次模型回复后出现。

@@ -25,6 +25,15 @@ test("reports node version and flags releases older than 18", () => {
   assert.equal(collectDoctorReport(deps({ nodeVersion: "not-a-version" })).nodeOk, false);
 });
 
+test("doctor identifies Bun as the runtime when it runs on Bun", () => {
+  const runtime = { ...deps({ nodeVersion: "v26.3.0" }), bunVersion: "1.4.0" };
+  const report = collectDoctorReport(runtime);
+  assert.equal(JSON.parse(JSON.stringify(report)).bunVersion, "1.4.0");
+  const text = formatDoctorReport(report);
+  assert.match(text, /^\s*bun\s+1\.4\.0$/m);
+  assert.ok(text.includes('/statusline "<path-to-bun>" --config="<plugin-root>/bunfig.toml" "<plugin-root>/dist/agy-hud.js" statusline'));
+});
+
 test("reads statusLine.command from the Antigravity settings file", () => {
   const settings = "/home/u/.gemini/antigravity-cli/settings.json";
   const report = collectDoctorReport(deps({

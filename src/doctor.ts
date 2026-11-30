@@ -13,6 +13,7 @@ export const iconProbe: { glyph: string; label: string }[] = [
 export interface DoctorDeps {
   version: string;
   nodeVersion: string;
+  bunVersion?: string;
   platform: string;
   env: Record<string, string | undefined>;
   homedir: string;
@@ -45,6 +46,7 @@ export interface DoctorReport {
   homedir: string;
   nodeVersion: string;
   nodeOk: boolean;
+  bunVersion?: string;
   platform: string;
   statuslineCommand: string | null;
   statuslineEnabled: boolean;
@@ -84,6 +86,7 @@ export function collectDoctorReport(deps: DoctorDeps): DoctorReport {
     homedir: deps.homedir,
     nodeVersion: deps.nodeVersion,
     nodeOk: nodeMajor(deps.nodeVersion) >= 18,
+    ...(deps.bunVersion ? { bunVersion: deps.bunVersion } : {}),
     platform: deps.platform,
     statuslineCommand: statusline.command,
     statuslineEnabled: statusline.enabled,
@@ -365,7 +368,11 @@ export function formatDoctorReport(report: DoctorReport): string {
   lines.push("agy-hud doctor");
   lines.push("");
   row("plugin", report.version);
-  row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
+  if (report.bunVersion) {
+    row("bun", report.bunVersion);
+  } else {
+    row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
+  }
   rows("statusline", statuslineLines(report, short, sep));
   rows("installed", installedLines(report, short));
   rows("config", [
@@ -439,10 +446,16 @@ function statuslineLines(report: DoctorReport, short: (filePath: string) => stri
     }
     return [`${displayed}${report.statuslineWired ? "" : "   not pointing at agy-hud"}`];
   }
-  if (!report.statuslineEnabled) {
-    return [`disabled in settings — run /statusline <plugin-root>${sep}hooks${sep}${hookName(report.platform)} in the CLI`];
+  const state = report.statuslineEnabled ? "not configured" : "disabled in settings";
+  return [`${state} — run ${statuslineSetupCommand(report, "<plugin-root>", sep)} in the CLI`];
+}
+
+function statuslineSetupCommand(report: DoctorReport, root: string, sep: string): string {
+  if (report.bunVersion) {
+    const quote = report.platform === "win32" ? "" : '"';
+    return `/statusline ${quote}<path-to-bun>${quote} --config=${quote}${root}${sep}bunfig.toml${quote} ${quote}${root}${sep}dist${sep}agy-hud.js${quote} statusline`;
   }
-  return [`not configured — run /statusline <plugin-root>${sep}hooks${sep}${hookName(report.platform)} in the CLI`];
+  return `/statusline ${root}${sep}hooks${sep}${hookName(report.platform)}`;
 }
 
 function installedLines(report: DoctorReport, short: (filePath: string) => string): string[] {
@@ -458,7 +471,7 @@ function installedLines(report: DoctorReport, short: (filePath: string) => strin
     out.push("`agy plugin install` will not reach it. Rewire it in the CLI:");
     const sep = separator(report.platform);
     const root = plugin.path.replace(report.platform === "win32" ? /[\\/]$/ : /\/$/, "");
-    out.push(`/statusline ${short(root)}${sep}hooks${sep}${hookName(report.platform)}`);
+    out.push(statuslineSetupCommand(report, report.bunVersion ? "<installed-plugin-path>" : short(root), sep));
   }
   return out;
 }

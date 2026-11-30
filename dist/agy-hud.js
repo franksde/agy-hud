@@ -1788,6 +1788,7 @@ function collectDoctorReport(deps) {
     homedir: deps.homedir,
     nodeVersion: deps.nodeVersion,
     nodeOk: nodeMajor(deps.nodeVersion) >= 18,
+    ...deps.bunVersion ? { bunVersion: deps.bunVersion } : {},
     platform: deps.platform,
     statuslineCommand: statusline.command,
     statuslineEnabled: statusline.enabled,
@@ -2016,7 +2017,11 @@ function formatDoctorReport(report) {
   lines.push("agy-hud doctor");
   lines.push("");
   row("plugin", report.version);
-  row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
+  if (report.bunVersion) {
+    row("bun", report.bunVersion);
+  } else {
+    row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
+  }
   rows("statusline", statuslineLines(report, short, sep));
   rows("installed", installedLines(report, short));
   rows("config", [
@@ -2081,10 +2086,15 @@ function statuslineLines(report, short, sep) {
     }
     return [`${displayed}${report.statuslineWired ? "" : "   not pointing at agy-hud"}`];
   }
-  if (!report.statuslineEnabled) {
-    return [`disabled in settings \u2014 run /statusline <plugin-root>${sep}hooks${sep}${hookName(report.platform)} in the CLI`];
+  const state2 = report.statuslineEnabled ? "not configured" : "disabled in settings";
+  return [`${state2} \u2014 run ${statuslineSetupCommand(report, "<plugin-root>", sep)} in the CLI`];
+}
+function statuslineSetupCommand(report, root, sep) {
+  if (report.bunVersion) {
+    const quote = report.platform === "win32" ? "" : '"';
+    return `/statusline ${quote}<path-to-bun>${quote} --config=${quote}${root}${sep}bunfig.toml${quote} ${quote}${root}${sep}dist${sep}agy-hud.js${quote} statusline`;
   }
-  return [`not configured \u2014 run /statusline <plugin-root>${sep}hooks${sep}${hookName(report.platform)} in the CLI`];
+  return `/statusline ${root}${sep}hooks${sep}${hookName(report.platform)}`;
 }
 function installedLines(report, short) {
   if (report.installedPluginStatus === "unknown" || report.installedPlugin === null) {
@@ -2097,7 +2107,7 @@ function installedLines(report, short) {
     out.push("`agy plugin install` will not reach it. Rewire it in the CLI:");
     const sep = separator(report.platform);
     const root = plugin.path.replace(report.platform === "win32" ? /[\\/]$/ : /\/$/, "");
-    out.push(`/statusline ${short(root)}${sep}hooks${sep}${hookName(report.platform)}`);
+    out.push(statuslineSetupCommand(report, report.bunVersion ? "<installed-plugin-path>" : short(root), sep));
   }
   return out;
 }
@@ -2326,6 +2336,7 @@ function doctorDepsFromEnv() {
   return {
     version,
     nodeVersion: process.version,
+    bunVersion: process.versions.bun,
     platform: process.platform,
     env: process.env,
     homedir: import_node_os3.default.homedir(),
@@ -2601,7 +2612,9 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
 }
 function spawnQuotaRefresh(cliVersion, lockToken) {
   try {
+    const runtimeArgs = process.versions.bun ? [`--config=${import_node_path6.default.resolve(__dirname, "../bunfig.toml")}`] : [];
     const args = [
+      ...runtimeArgs,
       __filename,
       "quota",
       "refresh",

@@ -280,6 +280,7 @@ export function doctorDepsFromEnv(): DoctorDeps {
   return {
     version,
     nodeVersion: process.version,
+    bunVersion: process.versions.bun,
     platform: process.platform,
     env: process.env,
     homedir: os.homedir(),
@@ -603,8 +604,10 @@ function triggerBackgroundRefreshIfNeeded(
 
 function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
   try {
+    // Use the shipped configuration again so the child ignores workspace bunfig.toml and .env files.
+    const runtimeArgs = process.versions.bun ? [`--config=${path.resolve(__dirname, "../bunfig.toml")}`] : [];
     const args = [
-      __filename, "quota", "refresh",
+      ...runtimeArgs, __filename, "quota", "refresh",
       ...(cliVersion ? ["--cli-version", cliVersion] : []),
       "--background", "--lock-token", lockToken
     ];

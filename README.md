@@ -15,11 +15,13 @@ What it shows:
 - Agent state (`Idle`, `Working`, `Tool`, `Reviewing`, `Thinking`, `Initializing`, `Auth`, or red `Error`)
 - Optional session cost, conversation title, and a line showing what the current context is made of and how fast the model replies
 
+In an Orchestrator session, the header shows the selected Orchestrator model. With the optional token line enabled and enough terminal width, that line starts with the model that answered. The label updates as the session switches between the planner and executor, for example from `4 Neon High` to `4 Hydrogen High`.
+
 On narrow terminals, lower-priority segments drop in order so the bar still fits. See [Stdin timing and layout width](#stdin-timing-and-layout-width) for layout details.
 
 ## For AI Agents
 
-1. Check for an existing install by reading `statusLine.command` in `~/.gemini/antigravity-cli/settings.json`. If it already points to an `agy-hud` bundle or hook, upgrade by overwriting `<plugin-root>/dist/agy-hud.js` (see [Upgrade](#upgrade)). Do not stop after `agy plugin install`, because it does not update `statusLine.command` and the CLI keeps running the old copy with no error.
+1. Check for an existing install by reading `statusLine.command` in `~/.gemini/antigravity-cli/settings.json`. If it already points to agy-hud, follow [Upgrade](#upgrade) and keep the user's runtime choice unless they ask to switch. For a new install, check `node --version` and `bun --version` and ask which runtime the user wants. If neither meets the requirements, recommend Bun for faster startup and let the user install [Bun](https://bun.com/docs/installation) or [Node.js](https://nodejs.org/en/download). Wait until their chosen runtime is available. Never install either runtime on the user's behalf.
 2. For a new install, show both previews below and let the user choose a starting point. Explain the elements: model and plan, folder, branch, agent state, session cost, context bar, and quota bars with reset times. The full version adds token detail on the context bar and a third line with the current context split into input and output, cache hit rate, time to first token, and output speed. In the same message, send the icon probe and wait for the reply.
 
    Default:
@@ -27,7 +29,7 @@ On narrow terminals, lower-priority segments drop in order so the bar still fits
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
    ```
-   Full (`context_value: both`, `show_tokens` and `show_token_speed` on; the third line needs Node 22.13+ or 23.4+):
+   Full (`context_value: both`, `show_tokens` and `show_token_speed` on; the third line needs Bun 1.4+ or a Node version with read-only SQLite):
    ```text
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% (125k/1M) │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
@@ -41,9 +43,9 @@ On narrow terminals, lower-priority segments drop in order so the bar still fits
 
    The probe only counts inside the terminal where the user runs Antigravity CLI. If they read you in a web UI or another terminal, tell them and have them run `doctor` in their CLI terminal after step 5.
 3. If the user sees boxes, `[?]`, or blanks, write `{"show_icons": false}` to `~/.config/agy-hud/config.json` before installing so the first render works. On Windows, use the PowerShell commands in [Icons render as boxes](#icons-render-as-boxes). If `doctor` reports a different `configPath`, edit that file instead. If they want icons, give them the two steps in [Icons render as boxes](#icons-render-as-boxes).
-4. Apply the user's choice. For the full version, merge `"context_value": "both"`, `"show_tokens": true` and `"show_token_speed": true` into the same config file as step 3. Check `node --version` first: below 22.13 (or 23.0 to 23.3), tell the user the third line will not appear while the rest of the HUD works. Also ask whether they want to change `multiline` or `usage_value`.
-5. Download `https://github.com/franksde/agy-hud/releases/latest/download/agy-hud.tar.gz`, extract it, and run `agy plugin install <extracted-dir>`. If anything fails, show the error instead of retrying silently.
-6. Verify with `node <plugin-root>/dist/agy-hud.js doctor --json` and follow the [Doctor JSON reference](#doctor-json-reference). Plain `doctor` prints the same checks along with the icon probe.
+4. Apply the user's choice. For the full version, merge `"context_value": "both"`, `"show_tokens": true` and `"show_token_speed": true` into the same config file as step 3. If they picked Node, tell them that Node older than 22.13 or 23.0 to 23.3 omits the third line. Also ask whether they want to change `multiline` or `usage_value`.
+5. Download `https://github.com/franksde/agy-hud/releases/latest/download/agy-hud.tar.gz`, extract it, and run `agy plugin install <extracted-dir>`. Wire [the chosen runtime](#choose-a-runtime). If anything fails, show the error instead of retrying silently.
+6. Run `doctor --json` with the chosen runtime as shown in [CLI commands](#cli-commands), and follow the [Doctor JSON reference](#doctor-json-reference). Plain `doctor` prints the same checks along with the icon probe.
 
 Rules:
 
@@ -59,7 +61,7 @@ Rules:
 ### Requirements
 
 - Antigravity CLI 1.1.0 or newer.
-- Node.js 18+ (22.13+ or 23.4+ only for the optional token line).
+- Bun 1.4+ or Node.js 18+ (on Node, the optional token line requires 22.13+ or 23.4+).
 - macOS, Linux, or Windows.
 - Optional Nerd Font in your terminal profile for icons; plain text works without one.
 
@@ -81,7 +83,11 @@ tar -xzf agy-hud.tar.gz
 agy plugin install .\agy-hud
 ```
 
+### Choose a runtime
+
 Wire the HUD inside Antigravity CLI. On Windows, omit quotes and use 8.3 short paths if any directory has spaces (see [Windows notes](#windows-notes)).
+
+**Node.js** uses the bundled hooks.
 
 ```text
 # macOS / Linux
@@ -90,17 +96,26 @@ Wire the HUD inside Antigravity CLI. On Windows, omit quotes and use 8.3 short p
 /statusline %USERPROFILE%\.gemini\config\plugins\agy-hud\hooks\status-line.cmd
 ```
 
+**Bun** starts the same bundle directly. Use a release that includes `bunfig.toml` or [install from a local build](#install-from-local-path). Find the absolute executable path with `command -v bun` on macOS/Linux or `(Get-Command bun.exe).Source` in PowerShell. Replace the placeholders below with absolute paths. The shipped `bunfig.toml` keeps workspace `.env` files and `bunfig.toml` preloads out of the HUD and its background refresh.
+
+```text
+# macOS / Linux
+/statusline "/path/to/bun" --config="/path/to/agy-hud/bunfig.toml" "/path/to/agy-hud/dist/agy-hud.js" statusline
+# Windows
+/statusline <path-to-bun.exe> --config=<plugin-root>\bunfig.toml <plugin-root>\dist\agy-hud.js statusline
+```
+
 ### Upgrade
 
-`agy plugin install` does not update `statusLine.command`. Find the active `<plugin-root>` (the `agy-hud` directory in `statusLine.command`, not `hooks/` or `dist/`), download and extract the latest archive as above, and overwrite its bundle:
+`agy plugin install` does not update `statusLine.command`. Find the active `<plugin-root>` (the `agy-hud` directory in `statusLine.command`, not `hooks/` or `dist/`), download and extract the latest archive as above, and copy the bundle and Bun configuration:
 
 ```sh
 grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json
 cp agy-hud/dist/agy-hud.js <plugin-root>/dist/agy-hud.js
-node <plugin-root>/dist/agy-hud.js version
+cp agy-hud/bunfig.toml <plugin-root>/bunfig.toml
 ```
 
-No `/statusline` change is needed. If your config file lives inside the plugin directory, move it to `~/.config/agy-hud/config.json` before reinstalling (see [Git branch and config lookup](#git-branch-and-config-lookup)).
+Verify with the `version` command for your current runtime. To switch runtimes, follow [Choose a runtime](#choose-a-runtime). If your config file lives inside the plugin directory, move it to `~/.config/agy-hud/config.json` before reinstalling (see [Git branch and config lookup](#git-branch-and-config-lookup)).
 
 ### Uninstall
 
@@ -148,12 +163,12 @@ Background refreshes only fire when Antigravity CLI redraws the status line, nev
 - The renderer never prints emails, session IDs, conversation IDs, transcript paths, tokens, CSRF values, cookies, keys, or full workspace paths. Git branch detection reads `.git/HEAD` directly without running `git`.
 - When `node` is not on `PATH`, `hooks/status-line.sh` reads only version-manager directory names, nvm aliases, and the nodenv `version` file. It writes nothing and launches only that Node binary.
 - `doctor` reads local files and runs only `agy plugin list --json`. It writes and sends nothing. Plain `doctor` output abbreviates home paths to `~/…` so you can paste it in issues, while `doctor --json` keeps absolute paths for local agents and should be reviewed before sharing.
-- `show_tokens` and `show_token_speed` open `~/.gemini/antigravity-cli/conversations/<id>.db` read-only, and only on Node versions that honor read-only `node:sqlite`. While the CLI has the database open, its `-wal` and `-shm` files exist and a plain read-only open is used. Once the CLI closes it, about 30 seconds after a turn, it is opened with SQLite's `immutable=1`, which creates neither file; that needs Node 22.15+, 23.10+ or 24+, and older supported versions hide the line until the next turn. If the CLI closes the database in the instant between that check and the end of a plain read, SQLite leaves the two files in place, until the CLI next uses and closes that database; no data is lost. They decode only token counts, timings and the model's name in `gen_metadata`, never read message content, and write nothing to disk.
+- `show_tokens` and `show_token_speed` open `~/.gemini/antigravity-cli/conversations/<id>.db` read-only, using Bun or a Node version that honors read-only `node:sqlite`. While the CLI has the database open, its `-wal` and `-shm` files exist and a plain read-only open is used. Once the CLI closes it, about 30 seconds after a turn, it is opened with SQLite's `immutable=1`, which creates neither file; on Node that needs 22.15+, 23.10+ or 24+, and older supported Node versions hide the line until the next turn. If the CLI closes the database in the instant between that check and the end of a plain read, SQLite leaves the two files in place, until the CLI next uses and closes that database; no data is lost. They decode only token counts, timings and the model's name in `gen_metadata`, never read message content, and write nothing to disk.
 - Do not paste raw probe payloads, logs, cookies, tokens, emails, or local paths into issues or pull requests.
 
 ## CLI commands
 
-Installing the plugin does not add `agy-hud` to `PATH`. Run the bundle with `node`, using `<plugin-root>` from `statusLine.command` (usually `~/.gemini/config/plugins/agy-hud`):
+Installing the plugin does not add `agy-hud` to `PATH`. Run the bundle with your chosen runtime, using `<plugin-root>` from `statusLine.command` (usually `~/.gemini/config/plugins/agy-hud`):
 
 ```sh
 node <plugin-root>/dist/agy-hud.js statusline < statusline_payload.json  # render HUD from stdin
@@ -162,6 +177,8 @@ node <plugin-root>/dist/agy-hud.js doctor                                # read-
 node <plugin-root>/dist/agy-hud.js doctor --json                         # machine-readable report
 node <plugin-root>/dist/agy-hud.js version                               # print bundle version
 ```
+
+For Bun, replace `node` in these commands with `bun --config=<plugin-root>/bunfig.toml`.
 
 ## Development
 
@@ -202,6 +219,8 @@ Antigravity CLI can launch the status line without loading `.zshrc` or `.bashrc`
 
 Since 0.1.12, when `node` is not on `PATH`, `hooks/status-line.sh` checks common installation directories in order, skips any Node older than 18, and appends the matching directory to `PATH`. For Volta and mise, the hook uses installed binaries directly rather than shims, so it picks the highest installed version instead of a configured default. Any Node 18 or newer works the same for the core HUD.
 
+If the hook cannot find Node, it reports an error and exits with code 127. Install Node separately to use this hook, or [choose Bun](#choose-a-runtime).
+
 | Source | Selection |
 | --- | --- |
 | Volta | Highest installed version (direct binary) |
@@ -223,11 +242,11 @@ Output of `agy-hud` with `exit 0` means the hook found Node. Output of `agy-hud:
 
 ### HUD does not appear or still shows the old version
 
-Run `grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json`. The `statusLine.command` field points either to `<plugin-root>/hooks/status-line.sh` (`.cmd` on Windows) or to `node <plugin-root>/dist/agy-hud.js statusline`, where `<plugin-root>` is the `agy-hud` directory.
+Run `grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json`. The `statusLine.command` field points either to `<plugin-root>/hooks/status-line.sh` (`.cmd` on Windows) or runs `<plugin-root>/dist/agy-hud.js statusline` with Node or Bun, where `<plugin-root>` is the `agy-hud` directory.
 
 - If `"enabled": false` is set because `/statusline off` was run, run `/statusline enable` inside the CLI.
-- If `doctor` reports `statuslineRunsInstalled: false`, `statusLine.command` points to an older copy. Run `/statusline <installedPlugin.path>/hooks/status-line.sh` (`.cmd` on Windows), or overwrite `<plugin-root>/dist/agy-hud.js` as shown in [Upgrade](#upgrade).
-- If `doctor` passes but the HUD stays blank, check [Node is not found](#node-is-not-found), because the CLI's `PATH` can be shorter than your interactive shell's.
+- If `doctor` reports `statuslineRunsInstalled: false`, `statusLine.command` points to a different copy. Use `installedPlugin.path` when following [Choose a runtime](#choose-a-runtime), or update the active copy as shown in [Upgrade](#upgrade).
+- If `doctor` passes but the HUD stays blank with the Node hook, check [Node is not found](#node-is-not-found). If you use Bun, verify the three absolute paths in [Choose a runtime](#choose-a-runtime).
 
 ### Install from local path
 
@@ -237,7 +256,7 @@ Never pass a git clone directly to `agy plugin install`. It copies `.git/`, `src
 npm ci && npm run build && npm test
 stage=$(mktemp -d)/agy-hud
 mkdir -p "$stage/hooks" "$stage/dist" "$stage/docs"
-cp plugin.json config.example.json README.md README.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CONTRIBUTING.md CHANGELOG.md "$stage/"
+cp plugin.json config.example.json bunfig.toml README.md README.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CONTRIBUTING.md CHANGELOG.md "$stage/"
 cp hooks/status-line.sh hooks/status-line.cmd "$stage/hooks/"
 cp dist/agy-hud.js "$stage/dist/"
 cp docs/hud-preview.png "$stage/docs/"
@@ -246,20 +265,21 @@ agy plugin validate "$stage" && agy plugin install "$stage"
 
 ### Expected release install shape
 
-GitHub releases publish a single platform-independent plugin archive, `agy-hud.tar.gz`, rather than an npm package. It contains `plugin.json`, `hooks/status-line.sh`, `hooks/status-line.cmd`, `dist/agy-hud.js`, `config.example.json`, `README.md`, `README.zh-CN.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and supporting docs. Runtime dependencies are bundled inside `dist/agy-hud.js`.
+GitHub releases publish a single platform-independent plugin archive, `agy-hud.tar.gz`, rather than an npm package. It contains `plugin.json`, `hooks/status-line.sh`, `hooks/status-line.cmd`, `dist/agy-hud.js`, `bunfig.toml`, `config.example.json`, `README.md`, `README.zh-CN.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and supporting docs. Runtime dependencies are bundled inside `dist/agy-hud.js`.
 
 ### Doctor JSON reference
 
-`doctor --json` outputs `version`, `homedir`, `nodeVersion`, `nodeOk`, `platform`, `statuslineCommand`, `statuslineEnabled`, `statuslineWired`, `configPath`, `suggestedConfigPath`, `userConfigPath`, `configInPluginDir`, `showIcons`, `terminal`, `remoteSession`, `nerdFont`, `nerdFontMatches`, `installedPlugin` (`{ version, path, enabled }`), `installedPluginStatus`, and `statuslineRunsInstalled`.
+`doctor --json` outputs `version`, `homedir`, `nodeVersion`, `nodeOk`, `platform`, `statuslineCommand`, `statuslineEnabled`, `statuslineWired`, `configPath`, `suggestedConfigPath`, `userConfigPath`, `configInPluginDir`, `showIcons`, `terminal`, `remoteSession`, `nerdFont`, `nerdFontMatches`, `installedPlugin` (`{ version, path, enabled }`), `installedPluginStatus`, and `statuslineRunsInstalled`. When run with Bun it also includes `bunVersion`.
 
 | Field / value | Action |
 | --- | --- |
-| `nodeOk: false` | Node is older than 18; tell the user the HUD will not run. `nodeOk` reflects your shell `PATH`, so if it is true and the HUD is still blank, check [Node is not found](#node-is-not-found). |
-| `nodeVersion` | The token line needs 22.13+ or 23.4+. Below that, tell the user only the token line is omitted. The line also stays hidden until the first model response. |
-| `statuslineWired: false` | If `statuslineEnabled` is `false`, tell the user to run `/statusline enable`. Otherwise run `/statusline <plugin-root>/hooks/status-line.sh`, or `\hooks\status-line.cmd` on `win32`. If another tool owns an enabled `statuslineCommand`, report it instead of overwriting. |
+| `nodeOk: false` | When using Node, a version below 18 cannot run the HUD. This field describes the runtime running `doctor`. If the Node hook still shows a blank HUD, check [Node is not found](#node-is-not-found). |
+| `bunVersion` | Bun is running `doctor`. Check this field against the Bun 1.4+ requirement. `nodeVersion` then reports Bun's Node compatibility version. |
+| `nodeVersion` | When using Node, the token line needs 22.13+ or 23.4+. Below that, tell the user only the token line is omitted. The line also stays hidden until the first model response. |
+| `statuslineWired: false` | If `statuslineEnabled` is `false`, tell the user to run `/statusline enable`. Otherwise follow [Choose a runtime](#choose-a-runtime). If another tool owns an enabled `statuslineCommand`, report it instead of overwriting. |
 | `showIcons` | Confirms the active icon setting. |
 | `configInPluginDir: true` | CLI 1.1.28+ deletes configs inside the plugin directory during `agy plugin install`. Ask to merge the file into `userConfigPath` and remove the plugin-directory copy so it stops shadowing. |
-| `statuslineRunsInstalled: false` | The status line runs a copy other than `installedPlugin.path`. Run `/statusline <installedPlugin.path>/hooks/status-line.sh` (`.cmd` on Windows; plain `doctor` prints the command). A `null` value means the status line is unwired or `installedPluginStatus` is not `found` (it is `unknown` before CLI 1.3.4). |
+| `statuslineRunsInstalled: false` | The status line runs a copy other than `installedPlugin.path`. Rewire using `installedPlugin.path` and the chosen runtime. A `null` value means the status line is unwired or `installedPluginStatus` is not `found` (it is `unknown` before CLI 1.3.4). |
 | `nerdFont` | Hint only, never a decision. Do not disable icons or suggest installing fonts from this field alone; rely on the user's answer or plain `doctor`'s probe. |
 
 ### Quota cache
@@ -360,4 +380,4 @@ Loopback cache JSON shape:
 - `show_agent_state` renders `agent_state` as `Idle`, `Working`, `Tool`, `Reviewing`, `Thinking`, `Initializing`, `Auth`, or red `Error`.
 - `show_cost` reads CLI 1.1.21+ `cost.total_usd` and places it at the end of the top or single line. Estimated values carry a tilde like `~$0.02`, zero renders as `$0.00`, and values below `$0.001` render as `<$0.001`. Missing, negative, or non-finite values are hidden. It does not add `subagent_usd`, does not compute subscription charges, and is not an invoice.
 - `context_value` uses `total_input_tokens / context_window_size` when token totals exist so a large latest reply does not cause the bar to jump. Dual-window quota shows both reset durations separately, for example `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`.
-- `show_tokens` and `show_token_speed` require Node 22.13+ or 23.4+ for `node:sqlite`; older Node omits only this line. Keeping the line while the session is idle needs Node 22.15+, 23.10+ or 24+. Example output is `Tokens 100k [in 83k (96% cached) · out 17k]` followed by `TTFT 3.9s │ 104 tok/s`. The total is the context after the latest response. `out` is the part the model generated since the last compaction, and `in` is everything else, such as your messages, files and tool results. The percentage is the cache hit rate of the last request, meaning how much of the input it sent was read from the prompt cache (green at 70% or higher, yellow at 30% or higher). With an Orchestrator model the rate and the total jump when it switches between planner and executor, because each model has its own cache and prompt; the line then starts with the model that answered, such as `4 Hydrogen High │ Tokens …`, where the terminal is wide enough. Counts do not add up across requests. The split is worked out from the size of each request, so after a rewind or a mild compaction `out` can read high. The total can be lower than the Context segment, which uses the CLI's own count. Speed divides output tokens (including thinking) by TTFT plus generation time, and sits last so width changes do not shift other segments. A narrow terminal first drops the Orchestrator model, then shortens the counts to `Tokens 100k (96% hit)`, then drops TTFT, then speed. Single-line mode uses that short form with the speed and no TTFT, and drops the speed before the counts. Both options read `~/.gemini/antigravity-cli/conversations/<conversation_id>.db` read-only, write nothing, and appear after the first model response.
+- `show_tokens` and `show_token_speed` work on Bun 1.4+ and on Node 22.13+ or 23.4+ through `node:sqlite`. Older Node omits only this line. On Node, showing it while the session is idle needs 22.15+, 23.10+ or 24+. Example output is `Tokens 100k [in 83k (96% cached) · out 17k]` followed by `TTFT 3.9s │ 104 tok/s`. The total is the context after the latest response. `out` is the part the model generated since the last compaction, and `in` is everything else, such as your messages, files and tool results. The percentage is the cache hit rate of the last request, meaning how much of the input it sent was read from the prompt cache (green at 70% or higher, yellow at 30% or higher). With an Orchestrator model the rate and the total jump when it switches between planner and executor, because each model has its own cache and prompt; the line then starts with the model that answered, such as `4 Hydrogen High │ Tokens …`, where the terminal is wide enough. Counts do not add up across requests. The split is worked out from the size of each request, so after a rewind or a mild compaction `out` can read high. The total can be lower than the Context segment, which uses the CLI's own count. Speed divides output tokens (including thinking) by TTFT plus generation time, and sits last so width changes do not shift other segments. A narrow terminal first drops the Orchestrator model, then shortens the counts to `Tokens 100k (96% hit)`, then drops TTFT, then speed. Single-line mode uses that short form with the speed and no TTFT, and drops the speed before the counts. Both options read `~/.gemini/antigravity-cli/conversations/<conversation_id>.db` read-only, write nothing, and appear after the first model response.
