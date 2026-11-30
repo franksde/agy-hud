@@ -21,7 +21,7 @@
 
 ## 面向 AI Agent
 
-1. 读取 `~/.gemini/antigravity-cli/settings.json` 里的 `statusLine.command`。如果已指向 agy-hud，按[升级](#升级)操作，并保留用户已选的运行时。全新安装前，运行 `node --version` 和 `bun --version`，让用户选择运行时。如果两者都不符合要求，推荐启动更快的 Bun，让用户自行安装 [Bun](https://bun.com/docs/installation) 或 [Node.js](https://nodejs.org/en/download)。等选定的运行时可用后再继续，勿代装。
+1. 读取 `~/.gemini/antigravity-cli/settings.json` 里的 `statusLine.command`。如果已指向 agy-hud，按[升级](#升级)操作，并保留用户已选的运行时。全新安装前，运行 `node --version` 和 `bun --version`，让用户选择运行时。如果两者都不符合要求，让用户自行选择并安装 [Node.js](https://nodejs.org/en/download) 或 [Bun](https://bun.com/docs/installation)（启动更快）。等选定的运行时可用后再继续，勿代装。
 2. 全新安装时,把下面两种预览都发给用户,让用户选一个作为起点。说明其中的模型和套餐、目录、分支、agent 状态、会话费用、上下文条,以及带重置时间的配额条。完整版会在上下文条后附上 token 数,并多出第三行,显示当前上下文的输入与输出、缓存命中率、首 token 延迟和输出速度。在同一条消息里附上图标探针并等待用户答复。
 
    默认版:
