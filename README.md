@@ -243,17 +243,18 @@ Never pass a git clone directly to `agy plugin install`. It copies `.git/`, `src
 ```sh
 npm ci && npm run build && npm test
 stage=$(mktemp -d)/agy-hud
-mkdir -p "$stage/hooks" "$stage/dist" "$stage/docs"
+mkdir -p "$stage/hooks" "$stage/dist" "$stage/docs" "$stage/skills/hud-summary"
 cp plugin.json config.example.json README.md README.zh-CN.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CONTRIBUTING.md CHANGELOG.md "$stage/"
 cp hooks/status-line.sh hooks/status-line.cmd "$stage/hooks/"
 cp dist/agy-hud.js "$stage/dist/"
 cp docs/hud-preview.png "$stage/docs/"
+cp skills/hud-summary/SKILL.md "$stage/skills/hud-summary/"
 agy plugin validate "$stage" && agy plugin install "$stage"
 ```
 
 ### Expected release install shape
 
-GitHub releases publish a single platform-independent plugin archive, `agy-hud.tar.gz`, rather than an npm package. It contains `plugin.json`, `hooks/status-line.sh`, `hooks/status-line.cmd`, `dist/agy-hud.js`, `config.example.json`, `README.md`, `README.zh-CN.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and supporting docs. Runtime dependencies are bundled inside `dist/agy-hud.js`.
+GitHub releases publish a single platform-independent plugin archive, `agy-hud.tar.gz`, rather than an npm package. It contains `plugin.json`, `hooks/status-line.sh`, `hooks/status-line.cmd`, `dist/agy-hud.js`, `skills/hud-summary/SKILL.md`, `config.example.json`, `README.md`, `README.zh-CN.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and supporting docs. Runtime dependencies are bundled inside `dist/agy-hud.js`.
 
 ### Doctor JSON reference
 
@@ -363,7 +364,7 @@ Loopback cache JSON shape:
 
 - `show_model` prints the model name and plan badge: `Pro`, `Ultra`, `Free`, `Google AI` prefixes, or `Plan ?` when unknown.
 - `show_mode` requires CLI 1.3.5+ and appears between model and folder: `Plan` in cyan, `Accept Edits` in yellow, and `Auto` in orange. `default` is hidden. Since CLI 1.5.7, sessions with Auto available start in `auto`, so `Auto` stays visible until you switch to `default`.
-- `show_title` places the conversation summary between branch and agent state, stripped to one plain line. `title_source` selects the source: `title` (default, reads CLI 1.1.27+ `conversation_title`), `first_prompt` (reads the first user `<USER_REQUEST>` from `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`, falling back to `conversation_title`), `auto` (`conversation_title` with `first_prompt` fallback), or `both`. Per-conversation custom overrides saved via `title set` (stored in `~/.config/agy-hud/titles.json`, or `AGY_HUD_TITLES`) and the `AGY_HUD_TITLE` environment variable take precedence over `title_source`. `title_max_columns` sets the width cap (default `24`, range `8`–`200`). `title_priority: "high"` highlights the summary and keeps it visible on narrow terminals by dropping cost and folder before the summary.
+- `show_title` places the conversation summary between branch and agent state, stripped to one plain line. `title_source` selects the source: `title` (default, reads CLI 1.1.27+ `conversation_title`), `first_prompt` (reads the first user `<USER_REQUEST>` from `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`, falling back to `conversation_title`), `auto` (`conversation_title` with `first_prompt` fallback), or `both`. Per-conversation custom overrides saved via `title set` (or the bundled `hud-summary` skill directly inside chat, e.g. `/hud-summary <text>` or natural language; stored in `~/.config/agy-hud/titles.json` or `AGY_HUD_TITLES`) and the `AGY_HUD_TITLE` environment variable take precedence over `title_source`. `title_max_columns` sets the width cap (default `24`, range `8`–`200`). `title_priority: "high"` highlights the summary and keeps it visible on narrow terminals by dropping cost and folder before the summary.
 - `show_agent_state` renders `agent_state` as `Idle`, `Working`, `Tool`, `Reviewing`, `Thinking`, `Initializing`, `Auth`, or red `Error`.
 - `show_cost` reads CLI 1.1.21+ `cost.total_usd` and places it at the end of the top or single line. Estimated values carry a tilde like `~$0.02`, zero renders as `$0.00`, and values below `$0.001` render as `<$0.001`. Missing, negative, or non-finite values are hidden. It does not add `subagent_usd`, does not compute subscription charges, and is not an invoice.
 - `context_value` uses `total_input_tokens / context_window_size` when token totals exist so a large latest reply does not cause the bar to jump. Dual-window quota shows both reset durations separately, for example `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`.
