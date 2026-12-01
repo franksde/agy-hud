@@ -1062,6 +1062,7 @@ function listCustomTitles(dir) {
   }
   const ids = names.filter((name) => name.endsWith(titleExt)).map((name) => name.slice(0, -titleExt.length));
   for (const id of ids.sort()) {
+    if (!titleConversationId.test(id)) continue;
     try {
       const title2 = readCustomTitle(id, dir);
       if (title2 !== "") titles.push([id, title2]);
@@ -2829,7 +2830,8 @@ function runTitleCommand(args, stdout, stderr, dir) {
   try {
     return runTitleSubcommand(sub, args.slice(1), stdout, stderr, dir);
   } catch (error) {
-    stderr(`${error instanceof Error ? error.message : String(error)}
+    const message = error instanceof Error ? error.message : String(error);
+    stderr(`${sanitizeTitleText(message)}
 `);
     return 2;
   }
@@ -2852,7 +2854,7 @@ function runTitleSubcommand(sub, args, stdout, stderr, dir) {
     }
     for (const [id, error] of errors) {
       const message = error instanceof Error ? error.message : String(error);
-      stderr(`${`${id}: ${message}`.replace(/[\r\n]/g, " ")}
+      stderr(`${sanitizeTitleText(`${id}: ${message}`)}
 `);
     }
     return errors.length === 0 ? 0 : 2;

@@ -225,6 +225,7 @@ export function listCustomTitles(dir: string): { titles: Array<[string, string]>
   }
   const ids = names.filter(name => name.endsWith(titleExt)).map(name => name.slice(0, -titleExt.length));
   for (const id of ids.sort()) {
+    if (!titleConversationId.test(id)) continue;
     try {
       const title = readCustomTitle(id, dir);
       if (title !== "") titles.push([id, title]);

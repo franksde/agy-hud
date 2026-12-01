@@ -552,7 +552,8 @@ function runTitleCommand(args: string[], stdout: WriteFn, stderr: WriteFn, dir: 
   try {
     return runTitleSubcommand(sub, args.slice(1), stdout, stderr, dir);
   } catch (error) {
-    stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+    const message = error instanceof Error ? error.message : String(error);
+    stderr(`${sanitizeTitleText(message)}\n`);
     return 2;
   }
 }
@@ -576,7 +577,7 @@ function runTitleSubcommand(sub: string, args: string[], stdout: WriteFn, stderr
     }
     for (const [id, error] of errors) {
       const message = error instanceof Error ? error.message : String(error);
-      stderr(`${`${id}: ${message}`.replace(/[\r\n]/g, " ")}\n`);
+      stderr(`${sanitizeTitleText(`${id}: ${message}`)}\n`);
     }
     return errors.length === 0 ? 0 : 2;
   }

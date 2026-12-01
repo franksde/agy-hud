@@ -317,10 +317,10 @@ test("renderStatusline resolves custom title over first prompt and respects titl
   assert.ok(!fromCustom.includes("Initial task prompt"), fromCustom);
 });
 
-async function runTitle(args: string[], dir: string, env: Record<string, string> = {}) {
+async function runTitle(args: string[], dir: string | undefined, env: Record<string, string> = {}) {
   let out = "";
   let err = "";
-  const keys = ["ANTIGRAVITY_CONVERSATION_ID", "AGY_HUD_QUOTA_CACHE"];
+  const keys = ["ANTIGRAVITY_CONVERSATION_ID", "AGY_HUD_QUOTA_CACHE", "AGY_HUD_TITLES_DIR"];
   const saved = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
   Object.assign(process.env, env);
@@ -390,6 +390,32 @@ test("CLI title subcommand reports an unreadable title instead of calling it uns
   }
 });
 
+test("title errors sanitize control characters from the titles directory path", async t => {
+  const dir = path.join(os.tmpdir(), "titles\x1b[31m");
+  const env = { AGY_HUD_TITLES_DIR: dir };
+  const id = ["--id", "conv-1"];
+  // Inject filesystem failures so Windows need not create a path containing ESC.
+  const fail = (file: fs.PathLike) => {
+    throw new Error(`EACCES: permission denied, '${String(file)}'`);
+  };
+  t.mock.method(fs, "readdirSync", () => ["conv-1.txt"]);
+  t.mock.method(fs, "readFileSync", fail);
+  t.mock.method(fs, "mkdirSync", fail);
+  t.mock.method(fs, "unlinkSync", fail);
+
+  for (const args of [["list"], ["get", ...id], ["set", ...id, "Title"], ["clear", ...id]]) {
+    await t.test(args[0], async () => {
+      const result = await runTitle(["title", ...args], undefined, env);
+      assert.equal(result.code, 2);
+      assert.equal(result.out, "");
+      assert.match(result.err, /EACCES: .*titles \[31m/);
+      assert.equal(result.err.endsWith("\n"), true);
+      assert.doesNotMatch(result.err.slice(0, -1), /\p{Cc}/u);
+      if (args[0] === "list") assert.match(result.err, /^conv-1: /);
+    });
+  }
+});
+
 test("an unreadable custom title does not break rendering", t => {
   const dir = mkTempDir(t);
   fs.mkdirSync(path.join(dir, "conv-1.txt"));
@@ -434,14 +460,16 @@ test("title commands reject noncanonical IDs without touching the lowercase titl
   assert.deepEqual(fs.readdirSync(dir), ["conva.txt"]);
 });
 
-test("title list reports invalid title IDs and still lists valid ones", async t => {
+test("title list ignores invalid title IDs and still lists valid ones", async t => {
   const dir = mkTempDir(t);
   setCustomTitle("healthy", "Keep me", dir);
-  fs.writeFileSync(path.join(dir, "Invalid.txt"), "Do not list");
-  const result = await runTitle(["title", "list"], dir);
-  assert.equal(result.code, 2);
-  assert.equal(result.out, "healthy\tKeep me");
-  assert.equal(result.err, "Invalid: Invalid conversation ID.\n");
+  fs.writeFileSync(path.join(dir, "Foo.txt"), "Do not list");
+  if (process.platform !== "win32") {
+    fs.writeFileSync(path.join(dir, "bad\x1b[31m.txt"), "Do not list");
+  }
+  assert.deepEqual(await runTitle(["title", "list"], dir), {
+    code: 0, out: "healthy\tKeep me", err: ""
+  });
 });
 
 function writeTranscript(brainDir: string, id: string, contents: string): string {
