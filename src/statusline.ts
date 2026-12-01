@@ -446,8 +446,9 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
 // (e.g. after a mid-window server reset), the payload wins; a cache with a later reset_time and
 // higher remaining fraction never raises a live payload, because the shared /usage cache carries no
 // account identity across account switches. Otherwise two live readings are the same window, and the
-// lower remainder wins. Absolute amounts follow the same rules, but a live amount and a live percentage
-// cannot be compared, so there the payload stands.
+// lower remainder wins. Absolute amounts follow the same rules, except that a live payload amount
+// stands against a cached amount with no valid reset. A live amount and a live percentage cannot be
+// compared, so there the payload stands.
 function mergeQuotaBuckets(
   official: Record<string, OfficialQuotaBucket>,
   cached: Record<string, OfficialQuotaBucket>,
@@ -500,6 +501,11 @@ function mergeQuotaBuckets(
 
     // Two live readings of different kinds cannot be compared, so the payload stands.
     if ((payloadAmount === undefined) !== (cacheAmount === undefined)) {
+      continue;
+    }
+
+    // A cached amount without a reset cannot be tied to the live payload's window.
+    if (!percentages && !cacheHasReset && (payloadHasReset || payloadHasLiveSeconds)) {
       continue;
     }
 

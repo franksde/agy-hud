@@ -1261,6 +1261,9 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
     if (payloadAmount === void 0 !== (cacheAmount === void 0)) {
       continue;
     }
+    if (!percentages && !cacheHasReset && (payloadHasReset || payloadHasLiveSeconds)) {
+      continue;
+    }
     const bothConsumed = !percentages || payloadRemaining < 1 && cacheRemaining < 1;
     if (bothConsumed && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
       continue;

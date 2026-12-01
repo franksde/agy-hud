@@ -185,6 +185,56 @@ test("a cached bucket without a reset time keeps only the reading it was accepte
   assert.equal(usage({ remaining_fraction: 1, remaining_amount: 50 }, ended), "Usage 100% left");
 });
 
+function renderUsageWithCachedAmount(
+  payloadBucket: NonNullable<Payload["quota"]>[string] | undefined,
+  cacheReset: string | undefined,
+  timestamp = "2026-12-01T11:58:00Z"
+): string {
+  const now = new Date("2026-12-01T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const quota: Cache = {
+    models: {},
+    source: "usage",
+    timestamp,
+    quota: { "gemini-5h": { remaining_amount: 0, reset_time: cacheReset } }
+  };
+  const payload = {
+    ...fixturePayload(),
+    model: { display_name: "Gemini 4 Neon" },
+    terminal_width: 150,
+    quota: payloadBucket && { "gemini-5h": payloadBucket }
+  };
+  return render(payload, { config, quota, now }).split("\n")[1].split("│ ")[1];
+}
+
+const amountCacheResets = ["1970-01-01T00:00:00Z", "0001-01-01T00:00:00Z"];
+
+test("an absolute cache without a live reset cannot override a live absolute payload", () => {
+  const reset_time = "2026-12-01T16:59:30Z";
+  const reset_in_seconds = 17_970;
+  for (const cacheReset of [...amountCacheResets, undefined]) {
+    assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100, reset_time, reset_in_seconds }, cacheReset), "Usage 100 left Reset 4h 59m", cacheReset);
+    assert.match(renderUsageWithCachedAmount({ remaining_amount: 100, reset_time }, cacheReset), /^Usage 100 left Reset \d{2}:\d{2}$/, cacheReset);
+    assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100, reset_in_seconds }, cacheReset), "Usage 100 left Reset 4h 59m", cacheReset);
+  }
+});
+
+test("an absolute sentinel cache still shows by itself or wins a comparison without a live payload reset", () => {
+  for (const cacheReset of amountCacheResets) {
+    assert.equal(renderUsageWithCachedAmount(undefined, cacheReset), "Usage 0 left");
+    assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100 }, cacheReset), "Usage 0 left");
+  }
+});
+
+test("an absolute sentinel cache can replace an ended payload only if sampled after its reset", () => {
+  const ended = { remaining_amount: 100, reset_time: "2026-12-01T11:57:00Z" };
+  for (const cacheReset of amountCacheResets) {
+    assert.equal(renderUsageWithCachedAmount(ended, cacheReset), "Usage 0 left");
+    assert.match(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T11:56:00Z"), /^Usage 100 left Reset /);
+    assert.match(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T12:01:00Z"), /^Usage 100 left Reset /);
+  }
+});
+
 test("a missing model name gets no effort level", () => {
   assert.equal(shortModelName("Gemini", "high"), "");
   const config = { ...defaultConfig(), color: false, showIcons: false };
