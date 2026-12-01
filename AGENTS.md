@@ -68,9 +68,13 @@ If the live CLI still shows old output, first check that this installed bundle w
 database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table `gen_metadata`
 (`src/tokenMetrics.ts`). Rules that are easy to undo by accident:
 
-- **Stateless and read-only.** One read-only open per redraw, all rows read, nothing written to
-  disk. The largest of 565 local databases had 287 rows and read in about 1.4 ms, which is why
-  the earlier transcript cursor and state file were removed. Do not bring back a token state file.
+- **Stateless and read-only.** One read-only open per redraw. agy-hud reads all rows and saves no
+  token data. While the CLI has the database open, SQLite can update the existing `-shm` shared
+  index. On macOS on 2026-12-01, Bun 1.4.0 and Node 24.22.1 each did 21 live reads. Each read
+  changed the `-shm` mtime, and one per runtime changed its bytes. The main database and `-wal`
+  kept their bytes, size, and mtime. Reads after close changed no files. The largest of 565 local
+  databases had 287 rows and read in about 1.4 ms, which is why the earlier transcript cursor
+  and state file were removed. Do not bring back a token state file.
 - **Keep the Node version gate (`sqliteSupported`).** Node 22.5–22.11 with
   `--experimental-sqlite` ignores `readOnly`; a review measured one HUD read checkpointing and
   removing a live database's WAL. Only 22.13+ / 23.4+ / 24+ may load `node:sqlite`.
@@ -257,7 +261,7 @@ only. Rules that are easy to undo by accident:
 
 - **1.4+ is a recommendation, not a floor (Frank, 2026-12-01).** Do not reject an older Bun or call it
   unsupported, in doctor or the docs. On macOS, 1.0.36, 1.1.45, 1.2.23, 1.3.0, 1.3.2, 1.3.3, 1.3.4,
-  1.3.14, 1.4.0 and 1.4.5 all rendered the HUD and left a closed and a live WAL database unchanged.
+  1.3.14, 1.4.0 and 1.4.5 all rendered the HUD. For SQLite side effects, see Token Metrics above.
   Before 1.4 there is no `node:sqlite` (1.3.14 is the newest 1.3 tested), so only the token line is
   missing; before 1.3.3 `env = false` is ignored and the workspace's `.env` is loaded.
 - **Never drop `--config=<plugin-root>/bunfig.toml`**, neither from the wiring command nor from the
