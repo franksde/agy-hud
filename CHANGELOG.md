@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The conversation title can come from elsewhere than the CLI (#21, by @jiangwenhan). `title_source` selects `title` (default), `first_prompt`, `auto` or `both`; `title set|get|clear|list` saves a summary per conversation; `AGY_HUD_TITLE` sets one for a terminal. `title_max_columns` changes the 24-column cap, and `title_priority: "high"` highlights the title and keeps it on narrow terminals, where it is shortened and never pushes out Context or Usage. With none of these set, nothing changes. Without `--id`, `title` uses the conversation whose agent runs the command, from `ANTIGRAVITY_CONVERSATION_ID`, and otherwise stops with an error. Measured on macOS with Antigravity CLI 1.5.21; not run on Windows.
+
 ## 0.1.20 — 2026-11-29
 
 - Added an optional token line (#20, by @Samael-Z): `Tokens 100k [in 83k (96% cached) · out 17k] │ TTFT 3.9s │ 104 tok/s`, on a third line in multiline mode and shortened to `Tokens 100k (96% hit)` on a narrow terminal and the single line. `show_tokens` turns on the counts and cache hit rate, `show_token_speed` the latest response's time to first token and output speed. Both are off by default and need Node 22.13+ or 23.4+; on an older Node only this line is left out.

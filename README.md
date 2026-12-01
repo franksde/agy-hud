@@ -119,7 +119,7 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `show_title` | `false` | Shows the conversation summary/title on the top line. |
 | `title_source` | `"title"` | Sets summary source: `title`, `auto`, `first_prompt`, or `both`. |
 | `title_max_columns` | `24` | Max display width (8–200 columns) for the conversation summary. |
-| `title_priority` | `"low"` | `low` drops summary first; `high` highlights it and retains it on narrow terminals. |
+| `title_priority` | `"low"` | `low` drops the summary first. `high` highlights it, and on narrow terminals shortens it and drops other segments before it. |
 | `show_agent_state` | `true` | Shows the current agent state. |
 | `show_cost` | `true` | Shows the estimated session cost on the top line. |
 | `show_icons` | `true` | Shows Nerd Font icons instead of plain text. |
@@ -152,6 +152,7 @@ Background refreshes only fire when Antigravity CLI redraws the status line, nev
 - When `node` is not on `PATH`, `hooks/status-line.sh` reads only version-manager directory names, nvm aliases, and the nodenv `version` file. It writes nothing and launches only that Node binary.
 - `doctor` reads local files and runs only `agy plugin list --json`. It writes and sends nothing. Plain `doctor` output abbreviates home paths to `~/…` so you can paste it in issues, while `doctor --json` keeps absolute paths for local agents and should be reviewed before sharing.
 - `show_tokens` and `show_token_speed` open `~/.gemini/antigravity-cli/conversations/<id>.db` read-only, and only on Node versions that honor read-only `node:sqlite`. While the CLI has the database open, its `-wal` and `-shm` files exist and a plain read-only open is used. Once the CLI closes it, about 30 seconds after a turn, it is opened with SQLite's `immutable=1`, which creates neither file; that needs Node 22.15+, 23.10+ or 24+, and older supported versions hide the line until the next turn. If the CLI closes the database in the instant between that check and the end of a plain read, SQLite leaves the two files in place, until the CLI next uses and closes that database; no data is lost. They decode only token counts, timings and the model's name in `gen_metadata`, never read message content, and write nothing to disk.
+- `title_source` `first_prompt`, `auto` and `both` read the first 16 KB of `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` and show the start of your first prompt on screen. With the default `title` the transcript is not opened. Summaries saved with `title set` are stored as plain text, readable only by you on macOS and Linux.
 - Do not paste raw probe payloads, logs, cookies, tokens, emails, or local paths into issues or pull requests.
 
 ## CLI commands
@@ -161,10 +162,10 @@ Installing the plugin does not add `agy-hud` to `PATH`. Run the bundle with `nod
 ```sh
 node <plugin-root>/dist/agy-hud.js statusline < statusline_payload.json  # render HUD from stdin
 node <plugin-root>/dist/agy-hud.js quota refresh                         # refresh local quota cache (non-zero if unreachable)
-node <plugin-root>/dist/agy-hud.js title set [--id <id>] <text>          # set custom summary (defaults to active conversation)
-node <plugin-root>/dist/agy-hud.js title get [--id <id>]                 # print custom summary for a conversation
-node <plugin-root>/dist/agy-hud.js title clear [--id <id>]               # remove custom summary and revert to title_source
-node <plugin-root>/dist/agy-hud.js title list                            # list saved custom summaries
+node <plugin-root>/dist/agy-hud.js title set [--id <id>] <text>          # set this conversation's summary
+node <plugin-root>/dist/agy-hud.js title get [--id <id>]                 # print the custom summary
+node <plugin-root>/dist/agy-hud.js title clear [--id <id>]               # remove it and go back to title_source
+node <plugin-root>/dist/agy-hud.js title list                            # list saved summaries
 node <plugin-root>/dist/agy-hud.js doctor                                # read-only check + icon probe
 node <plugin-root>/dist/agy-hud.js doctor --json                         # machine-readable report
 node <plugin-root>/dist/agy-hud.js version                               # print bundle version
@@ -350,7 +351,7 @@ Loopback cache JSON shape:
 #### Stdin timing and layout width
 
 - `statusline` starts rendering as soon as stdin holds a complete JSON object, without waiting for EOF, and gives up after 1 second. Antigravity CLI can hold the pipe open ([antigravity-cli#698](https://github.com/google-antigravity/antigravity-cli/issues/698)) and kills slow status lines.
-- Narrow terminals drop segments in a fixed order: conversation title first, then cost, then remaining details.
+- Narrow terminals drop segments in a fixed order: conversation title first, then cost, then remaining details. With `title_priority: "high"` the cost goes first and the title is shortened and kept, at the expense of the folder, the branch and the state in multiline mode, and of the token counts, speed and context bar on the single line. Context and Usage are never dropped for it.
 - CJK characters, emoji, and combining marks are measured in terminal columns without splitting grapheme clusters. Emoji appearance still depends on your terminal and font.
 
 #### Git branch and config lookup
@@ -363,7 +364,11 @@ Loopback cache JSON shape:
 
 - `show_model` prints the model name and plan badge: `Pro`, `Ultra`, `Free`, `Google AI` prefixes, or `Plan ?` when unknown.
 - `show_mode` requires CLI 1.3.5+ and appears between model and folder: `Plan` in cyan, `Accept Edits` in yellow, and `Auto` in orange. `default` is hidden. Since CLI 1.5.7, sessions with Auto available start in `auto`, so `Auto` stays visible until you switch to `default`.
-- `show_title` places the conversation summary between branch and agent state, stripped to one plain line. `title_source` selects the source: `title` (default, reads CLI 1.1.27+ `conversation_title`), `first_prompt` (reads the first user `<USER_REQUEST>` from `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`, falling back to `conversation_title`), `auto` (`conversation_title` with `first_prompt` fallback), or `both`. Per-conversation custom overrides saved via `title set` (stored in `~/.config/agy-hud/titles.json`, or `AGY_HUD_TITLES`) and the `AGY_HUD_TITLE` environment variable take precedence over `title_source`. `title_max_columns` sets the width cap (default `24`, range `8`–`200`). `title_priority: "high"` highlights the summary and keeps it visible on narrow terminals by dropping cost and folder before the summary.
+- `show_title` places the conversation summary between branch and agent state, stripped to one plain line and capped at `title_max_columns`. The first of these that is set is shown:
+  1. the `AGY_HUD_TITLE` environment variable of the terminal `agy` runs in;
+  2. the summary saved for the conversation with `title set`, one text file per conversation in `~/.config/agy-hud/titles` (`$XDG_CONFIG_HOME/agy-hud/titles`, or the directory in `AGY_HUD_TITLES_DIR`);
+  3. what `title_source` selects: `title`, the CLI 1.1.27+ `conversation_title`; `first_prompt`, your first prompt, or the title when there is none; `auto`, the title, or your first prompt until there is one; `both`, the two together.
+- `title set`, `get` and `clear` act on the conversation given with `--id` (`agy conversations list` shows the IDs). Without it they use `ANTIGRAVITY_CONVERSATION_ID`, which `agy` sets for the commands the agent runs, so you can ask the agent to run `title set <text>` for the conversation you are in. Commands you type yourself, including `!` ones, do not get that variable and need `--id`. The terminal sandbox (`agy --sandbox`) refuses the write to `~/.config`, and the command then fails and saves nothing (measured on CLI 1.5.21, macOS).
 - `show_agent_state` renders `agent_state` as `Idle`, `Working`, `Tool`, `Reviewing`, `Thinking`, `Initializing`, `Auth`, or red `Error`.
 - `show_cost` reads CLI 1.1.21+ `cost.total_usd` and places it at the end of the top or single line. Estimated values carry a tilde like `~$0.02`, zero renders as `$0.00`, and values below `$0.001` render as `<$0.001`. Missing, negative, or non-finite values are hidden. It does not add `subagent_usd`, does not compute subscription charges, and is not an invoice.
 - `context_value` uses `total_input_tokens / context_window_size` when token totals exist so a large latest reply does not cause the bar to jump. Dual-window quota shows both reset durations separately, for example `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`.

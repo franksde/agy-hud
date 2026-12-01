@@ -16,8 +16,9 @@ import {
   readFirstUserPrompt,
   resolveTitle,
   safeConversationId,
+  sanitizeTitleText,
   setCustomTitle,
-  titlesFilePath
+  titlesDir
 } from "./summary";
 import { collectTokenMetrics, SqliteModule, TokenMetrics } from "./tokenMetrics";
 import { DoctorDeps, collectDoctorReport, formatDoctorReport } from "./doctor";
@@ -40,7 +41,7 @@ interface StatuslineRefreshState {
 }
 
 export interface SummaryRenderDeps {
-  titlesPath?: string;
+  titlesDir?: string;
   brainDir?: string;
   homedir?: string;
   envTitle?: string;
@@ -77,10 +78,15 @@ export function renderStatusline(
   }
   let resolvedTitle: string | undefined;
   if (cfg.showTitle) {
-    const envTitle = summaryDeps.envTitle ?? process.env.AGY_HUD_TITLE ?? "";
-    const customTitle = envTitle === ""
-      ? getCustomTitle(payload.conversation_id, summaryDeps.titlesPath ?? titlesFilePath())
-      : "";
+    const envTitle = sanitizeTitleText(summaryDeps.envTitle ?? process.env.AGY_HUD_TITLE ?? "");
+    let customTitle = "";
+    if (envTitle === "" && typeof payload.conversation_id === "string") {
+      try {
+        customTitle = getCustomTitle(payload.conversation_id, summaryDeps.titlesDir ?? titlesDir());
+      } catch {
+        // An unsafe ID or an unreadable file only costs the custom title.
+      }
+    }
     const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title";
     const firstPrompt = needsFirstPrompt
       ? readFirstUserPrompt(payload.conversation_id, {
@@ -275,7 +281,7 @@ interface CliDeps {
   tokenMetricsHomedir?: string;
   tokenMetricsConversationsDir?: string;
   loadSqlite?: () => SqliteModule | null;
-  titlesPath?: string;
+  titlesDir?: string;
   summaryBrainDir?: string;
   summaryHomedir?: string;
 }
@@ -405,7 +411,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
       }
     }
     stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics, {
-      titlesPath: deps.titlesPath,
+      titlesDir: deps.titlesDir,
       brainDir: deps.summaryBrainDir,
       homedir: deps.summaryHomedir
     })}\n`);
@@ -413,7 +419,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
   }
 
   if (command === "title" || command === "summary") {
-    return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesPath ?? titlesFilePath());
+    return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesDir ?? titlesDir());
   }
 
   if (command === "quota") {
@@ -531,42 +537,48 @@ function parseTitleFlags(args: string[]): { id?: string; rest: string[]; error?:
   return { id, rest };
 }
 
+// agy sets ANTIGRAVITY_CONVERSATION_ID for the commands a conversation runs. The status-line state file
+// is no substitute: it names whichever window redrew last.
 function resolveTargetConversationId(explicitId?: string): string {
-  if (explicitId !== undefined) {
-    return explicitId.trim();
-  }
-  return loadRefreshStateWithFallback(quotaCacheReadCandidates())?.conversationId ?? "";
+  return (explicitId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "").trim();
 }
 
-function runTitleCommand(args: string[], stdout: WriteFn, stderr: WriteFn, filePath: string): number {
+function runTitleCommand(args: string[], stdout: WriteFn, stderr: WriteFn, dir: string): number {
   const sub = args[0];
   if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
     titleUsage(stderr);
     return sub ? 0 : 2;
   }
+  try {
+    return runTitleSubcommand(sub, args.slice(1), stdout, stderr, dir);
+  } catch (error) {
+    stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
+}
+
+function runTitleSubcommand(sub: string, args: string[], stdout: WriteFn, stderr: WriteFn, dir: string): number {
+  const parsed = parseTitleFlags(args);
+  const text = parsed.rest.join(" ").trim();
+  const wellFormed = sub === "list" ? args.length === 0
+    : sub === "set" ? text !== ""
+    : (sub === "get" || sub === "clear") && parsed.rest.length === 0;
+  if (parsed.error || !wellFormed) {
+    if (parsed.error) stderr(`${parsed.error}\n`);
+    titleUsage(stderr);
+    return 2;
+  }
 
   if (sub === "list") {
-    if (args.length > 1) {
-      titleUsage(stderr);
-      return 2;
-    }
-    const entries = listCustomTitles(filePath);
-    for (const [id, title] of entries) {
+    for (const [id, title] of listCustomTitles(dir)) {
       stdout(`${id}\t${title}\n`);
     }
     return 0;
   }
 
-  const parsed = parseTitleFlags(args.slice(1));
-  if (parsed.error) {
-    stderr(`${parsed.error}\n`);
-    titleUsage(stderr);
-    return 2;
-  }
-
   const conversationId = resolveTargetConversationId(parsed.id);
   if (conversationId === "") {
-    stderr("No active conversation found; pass --id <conversation_id>.\n");
+    stderr("No conversation given: pass --id <conversation_id> (see `agy conversations list`), or have the agent run this command in the conversation.\n");
     return 2;
   }
   if (!safeConversationId.test(conversationId)) {
@@ -575,51 +587,20 @@ function runTitleCommand(args: string[], stdout: WriteFn, stderr: WriteFn, fileP
   }
 
   if (sub === "get") {
-    if (parsed.rest.length > 0) {
-      titleUsage(stderr);
-      return 2;
-    }
-    const current = getCustomTitle(conversationId, filePath);
+    const current = getCustomTitle(conversationId, dir);
     if (current === "") {
       return 1;
     }
     stdout(`${current}\n`);
     return 0;
   }
-
   if (sub === "clear") {
-    if (parsed.rest.length > 0) {
-      titleUsage(stderr);
-      return 2;
-    }
-    try {
-      const removed = clearCustomTitle(conversationId, filePath);
-      stdout(removed ? `Cleared custom summary for ${conversationId}.\n` : `No custom summary set for ${conversationId}.\n`);
-      return 0;
-    } catch (error) {
-      stderr(`${error instanceof Error ? error.message : String(error)}\n`);
-      return 2;
-    }
+    const removed = clearCustomTitle(conversationId, dir);
+    stdout(removed ? `Cleared custom summary for ${conversationId}.\n` : `No custom summary set for ${conversationId}.\n`);
+    return 0;
   }
-
-  if (sub === "set") {
-    const text = parsed.rest.join(" ").trim();
-    if (text === "") {
-      titleUsage(stderr);
-      return 2;
-    }
-    try {
-      const saved = setCustomTitle(conversationId, text, filePath);
-      stdout(`${conversationId}\t${saved}\n`);
-      return 0;
-    } catch (error) {
-      stderr(`${error instanceof Error ? error.message : String(error)}\n`);
-      return 2;
-    }
-  }
-
-  titleUsage(stderr);
-  return 2;
+  stdout(`${conversationId}\t${setCustomTitle(conversationId, text, dir)}\n`);
+  return 0;
 }
 
 function readStdin(stdin: NodeJS.ReadableStream, timeoutMs: number): Promise<string> {

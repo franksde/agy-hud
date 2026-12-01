@@ -137,13 +137,14 @@ function fitTitleWithParts(
   trailingParts: string[],
   minCols: number
 ): string {
-  if (!config.showTitle || typeof rawTitle !== "string" || sanitizeTitleText(rawTitle) === "") return "";
+  const natural = visibleLen(renderTitle(rawTitle, config));
+  if (natural === 0) return "";
   const nonEmptyBase = baseParts.filter(Boolean);
   const nonEmptyTrailing = trailingParts.filter(Boolean);
   const withoutTitle = joinHeader(...nonEmptyBase, ...nonEmptyTrailing);
   const sepLen = withoutTitle ? 3 : 0;
   const avail = width - visibleLen(withoutTitle) - sepLen;
-  if (avail < minCols) return "";
+  if (avail < Math.min(minCols, natural)) return "";
   const cap = Math.min(config.titleMaxColumns ?? titleColumns, avail);
   const rendered = renderTitle(rawTitle, config, cap);
   if (!rendered) return "";
@@ -305,32 +306,37 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
   if (config.showProgressBar) {
     bar = progressBar(ctxPct, 10, config.color);
   }
-  const levels = config.titlePriority === "high" && titleText !== ""
-    ? [
-        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, titleText, stateText, costText],
-        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, titleText, stateText],
-        [coloredBadge, ctx, tokens, bar, usage, tokText, titleText, stateText],
-        [coloredBadge, ctx, tokens, bar, usage, titleText, stateText],
-        [coloredBadge, ctx, bar, usage, titleText, stateText],
-        [coloredBadge, ctx, usage, titleText, stateText],
-        [coloredBadge, ctx, titleText, stateText],
-        [coloredBadge, titleText, stateText],
-        [coloredBadge, ctx, stateText],
-        [ctx, stateText],
-        [`${formatInt(ctxPct)}%`, stateLabel]
-      ]
-    : [
-        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, titleText, stateText, costText],
-        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, stateText, costText],
-        [coloredBadge, ctx, tokens, bar, usage, tokText, stateText, costText],
-        [coloredBadge, ctx, tokens, bar, usage, stateText, costText],
-        [coloredBadge, ctx, tokens, bar, usage, stateText],
-        [coloredBadge, ctx, bar, usage, stateText],
-        [coloredBadge, ctx, usage, stateText],
-        [coloredBadge, ctx, stateText],
-        [ctx, stateText],
-        [`${formatInt(ctxPct)}%`, stateLabel]
-      ];
+  if (config.titlePriority === "high" && titleText !== "") {
+    // Cost goes first, then the title shrinks, then the details go. Context and Usage outrank the
+    // title: where it does not fit beside them, the levels below leave it out.
+    const natural = visibleLen(titleText);
+    const high: Array<[number, string[], string[]]> = [
+      [natural, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText, costText]],
+      [18, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText]],
+      [18, [coloredBadge, ctx, tokens, bar, usage, tokText], [stateText]],
+      [18, [coloredBadge, ctx, tokens, bar, usage], [stateText]],
+      [18, [coloredBadge, ctx, bar, usage], [stateText]],
+      [12, [coloredBadge, ctx, usage], [stateText]]
+    ];
+    for (const [minCols, before, after] of high) {
+      const avail = width - visibleLen(join(...before, ...after)) - 2;
+      if (avail < Math.min(minCols, natural)) continue;
+      const line = join(...before, renderTitle(rawTitle, config, Math.min(config.titleMaxColumns, avail)), ...after);
+      if (visibleLen(line) <= width) return line;
+    }
+  }
+  const levels = [
+    [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText],
+    [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, stateText, costText],
+    [coloredBadge, ctx, tokens, bar, usage, tokText, stateText, costText],
+    [coloredBadge, ctx, tokens, bar, usage, stateText, costText],
+    [coloredBadge, ctx, tokens, bar, usage, stateText],
+    [coloredBadge, ctx, bar, usage, stateText],
+    [coloredBadge, ctx, usage, stateText],
+    [coloredBadge, ctx, stateText],
+    [ctx, stateText],
+    [`${formatInt(ctxPct)}%`, stateLabel]
+  ];
   for (const parts of levels) {
     const line = join(...parts);
     if (visibleLen(line) <= width) {

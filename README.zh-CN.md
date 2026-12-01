@@ -119,7 +119,7 @@ node <插件根目录>/dist/agy-hud.js version
 | `show_title` | `false` | 在首行显示会话摘要/标题。 |
 | `title_source` | `"title"` | 摘要来源：`title`、`auto`、`first_prompt` 或 `both`。 |
 | `title_max_columns` | `24` | 会话摘要的最大显示宽度（8–200 列）。 |
-| `title_priority` | `"low"` | `low` 窄终端优先省略摘要；`high` 高亮显示并在窄终端优先保留。 |
+| `title_priority` | `"low"` | `low` 窄终端最先省略摘要。`high` 高亮显示,窄终端下先缩短摘要并省略其他段,最后才省略它。 |
 | `show_agent_state` | `true` | 显示当前 agent 状态。 |
 | `show_cost` | `true` | 在首行末尾显示估算的会话费用。 |
 | `show_icons` | `true` | 显示 Nerd Font 图标而非纯文本标签。 |
@@ -152,6 +152,7 @@ node <插件根目录>/dist/agy-hud.js version
 - `PATH` 里找不到 `node` 时,`hooks/status-line.sh` 只读取版本管理器目录名、nvm alias 和 nodenv `version` 文件。它不写磁盘,也不启动该 Node 之外的程序。
 - `doctor` 只读取本地文件并运行 `agy plugin list --json`,不写文件也不外传数据。普通 `doctor` 输出会把家目录缩写为 `~/…` 以便贴进 issue;`doctor --json` 保留绝对路径供同机 agent 使用,对外分享前请先检查。
 - `show_tokens` 和 `show_token_speed` 只在当前 Node 遵守只读 `node:sqlite` 时,以只读方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`。CLI 开着数据库时,`-wal` 和 `-shm` 文件都在,用普通只读方式打开;回合结束约 30 秒后 CLI 会关闭数据库,这时改用 SQLite 的 `immutable=1` 打开,不会建出这两个文件。后一种情况需要 Node 22.15+、23.10+ 或 24+,更早的受支持版本会把这一行隐藏到下一轮。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。它们只解码 `gen_metadata` 中的 token 数、耗时和模型名,不读消息正文,也不跨重绘保存状态。
+- `title_source` 为 `first_prompt`、`auto` 或 `both` 时,会读取 `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` 的前 16 KB,并把首条提问的开头显示在屏幕上。默认的 `title` 不会打开 transcript。`title set` 保存的摘要是明文,在 macOS 和 Linux 上只有你自己可读。
 - 请勿在 issue 或 PR 中粘贴原始 probe 负载、日志、cookie、token、邮箱或本机路径。
 
 ## CLI 命令
@@ -161,7 +162,7 @@ node <插件根目录>/dist/agy-hud.js version
 ```sh
 node <插件根目录>/dist/agy-hud.js statusline < statusline_payload.json  # 从 stdin 渲染 HUD
 node <插件根目录>/dist/agy-hud.js quota refresh                         # 刷新本地配额缓存(不可达时非零退出)
-node <插件根目录>/dist/agy-hud.js title set [--id <id>] <文本>          # 自定义当前(或指定)会话摘要
+node <插件根目录>/dist/agy-hud.js title set [--id <id>] <文本>          # 设置会话的自定义摘要
 node <插件根目录>/dist/agy-hud.js title get [--id <id>]                 # 查看会话的自定义摘要
 node <插件根目录>/dist/agy-hud.js title clear [--id <id>]               # 清除自定义摘要并恢复 title_source
 node <插件根目录>/dist/agy-hud.js title list                            # 列出所有自定义摘要
@@ -350,7 +351,7 @@ Loopback 缓存 JSON 结构:
 #### 标准输入时序与布局宽度
 
 - `statusline` 一旦从标准输入读到完整 JSON 对象就会立即渲染,不会等待 EOF,超过 1 秒未读完则直接放弃。这是因为 Antigravity CLI 有时会保持管道打开([antigravity-cli#698](https://github.com/google-antigravity/antigravity-cli/issues/698)),同时会杀掉响应过慢的状态栏进程。
-- 终端较窄时,各段按固定顺序省略:先省会话标题,再省费用,最后省其余细节。
+- 终端较窄时,各段按固定顺序省略:先省会话标题,再省费用,最后省其余细节。`title_priority: "high"` 时先省费用,再缩短标题并保留它:多行模式下依次让出目录、分支和状态,单行模式下让出 token 数、速度和上下文进度条。Context 和 Usage 不会为它让位。
 - 中文、emoji 和组合字符均按终端显示列宽计算,截断时不会拆断字素簇。emoji 的实际显示效果仍取决于所用终端和字体。
 
 #### Git 分支与配置查找
@@ -363,7 +364,11 @@ Loopback 缓存 JSON 结构:
 
 - `show_model` 显示模型名与套餐徽标,包括 `Pro`、`Ultra`、`Free`、`Google AI` 前缀,未知时显示 `Plan ?`。
 - `show_mode` 需要 CLI 1.3.5+,显示在模型与目录之间:`Plan` 为青色、`Accept Edits` 为黄色、`Auto` 为橙色,`default` 隐藏。从 CLI 1.5.7 起,支持 Auto 的会话默认以 `auto` 启动,因此在切换到 `default` 之前会一直显示 `Auto`。
-- `show_title` 在分支与状态之间以单行纯文本显示会话摘要（去掉控制字符）。`title_source` 控制摘要来源：`title`（默认，读取 CLI 1.1.27+ 的 `conversation_title`）、`first_prompt`（只读 `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` 提取首条 `<USER_REQUEST>`，缺失时回退到 `conversation_title`）、`auto`（优先 `conversation_title`，缺失时回退首问）或 `both`（同时展示）。通过 `title set` 保存的自定义摘要（存放在 `~/.config/agy-hud/titles.json`，可用 `AGY_HUD_TITLES` 覆盖路径）以及 `AGY_HUD_TITLE` 环境变量优先级高于 `title_source`。`title_max_columns` 设置长度上限（默认 `24`，范围 `8`–`200`）；`title_priority: "high"` 会高亮显示并在窄终端下优先丢弃费用与目录，尽量保留摘要。
+- `show_title` 在分支与状态之间以单行纯文本显示会话摘要,去掉控制字符,长度上限为 `title_max_columns`。按以下顺序取第一个有值的:
+  1. 运行 `agy` 的终端里的 `AGY_HUD_TITLE` 环境变量;
+  2. 用 `title set` 为该会话保存的摘要,每个会话一个文本文件,放在 `~/.config/agy-hud/titles`(或 `$XDG_CONFIG_HOME/agy-hud/titles`,也可用 `AGY_HUD_TITLES_DIR` 指定目录);
+  3. `title_source` 选定的来源:`title` 为 CLI 1.1.27+ 的 `conversation_title`;`first_prompt` 为你的首条提问,没有时用标题;`auto` 为标题,还没有标题时用首条提问;`both` 两者都显示。
+- `title set`、`get`、`clear` 作用于 `--id` 指定的会话(ID 可用 `agy conversations list` 查看)。不带 `--id` 时使用 `ANTIGRAVITY_CONVERSATION_ID`,`agy` 会为 agent 执行的命令设置它,所以可以直接让 agent 为当前会话执行 `title set <文本>`。你自己输入的命令(包括 `!` 命令)没有这个变量,必须带 `--id`。终端沙箱(`agy --sandbox`)不允许写 `~/.config`,此时命令会报错且不保存任何内容(CLI 1.5.21、macOS 实测)。
 - `show_agent_state` 将 `agent_state` 显示为 `Idle`、`Working`、`Tool`、`Reviewing`、`Thinking`、`Initializing`、`Auth` 或红色 `Error`。
 - `show_cost` 读取 CLI 1.1.21+ 的 `cost.total_usd`,显示在首行或单行末尾。估算值带波浪号如 `~$0.02`,零值显示 `$0.00`,低于 `$0.001` 显示 `<$0.001`。字段缺失、为负数或非有限数值时自动隐藏。该数值不累加 `subagent_usd`,不计算订阅费用,也不作为账单依据。
 - `context_value` 在存在 token 总量时按 `total_input_tokens / context_window_size` 计算占比,避免单次很长的回复导致进度条大幅跳动。双窗口配额会分开显示各自的倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。

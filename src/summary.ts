@@ -57,6 +57,13 @@ export function resolveTranscriptPath(
   return base ? path.join(base, conversationId, ".system_generated", "logs", "transcript.jsonl") : null;
 }
 
+// The "content" string of a JSON line that was cut off: everything up to the last whole character or
+// escape, decoded as JSON.
+function decodeCutContent(line: string): string {
+  const match = /"content":\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/.exec(line);
+  return match ? (JSON.parse(`"${match[1]}"`) as string) : "";
+}
+
 // Reads only the leading bytes of the conversation transcript to locate the first USER_INPUT entry,
 // avoiding full-file scans on long sessions while staying well within the status-line time budget.
 export function readFirstUserPrompt(conversationId: unknown, opts: ReadFirstPromptOptions = {}): string {
@@ -79,24 +86,9 @@ export function readFirstUserPrompt(conversationId: unknown, opts: ReadFirstProm
           if (text !== "") return text;
         }
       } catch {
-        // A very large first prompt can cross the read buffer boundary; extract its prefix directly.
-        if (line.includes('"USER_INPUT"') && line.includes("<USER_REQUEST>")) {
-          const marker = "<USER_REQUEST>";
-          const start = line.indexOf(marker);
-          if (start >= 0) {
-            let raw = line.slice(start + marker.length);
-            const endTag = raw.indexOf("</USER_REQUEST>");
-            if (endTag >= 0) raw = raw.slice(0, endTag);
-            raw = raw
-              .replace(/\\n/g, " ")
-              .replace(/\\r/g, " ")
-              .replace(/\\t/g, " ")
-              .replace(/\\"/g, '"')
-              .replace(/\\\\/g, "\\");
-            const text = sanitizeTitleText(raw.replace(/https?:\/\/(?:www\.)?/gi, ""));
-            if (text !== "") return text;
-          }
-        }
+        // A very large first prompt can cross the read buffer boundary; decode the part that was read.
+        const text = line.includes('"USER_INPUT"') ? extractUserRequest(decodeCutContent(line)) : "";
+        if (text !== "") return text;
       }
     }
   } catch {
@@ -113,97 +105,95 @@ export function readFirstUserPrompt(conversationId: unknown, opts: ReadFirstProm
   return "";
 }
 
-export function titlesFilePath(
+// One text file per conversation. Saving a title never reads or rewrites another conversation's, so
+// windows that save at the same time need no lock, and one damaged file costs one title.
+export function titlesDir(
   env: NodeJS.ProcessEnv = process.env,
   homedir: string = os.homedir()
 ): string {
-  const explicit = env.AGY_HUD_TITLES;
+  const explicit = env.AGY_HUD_TITLES_DIR;
   if (explicit) {
     return explicit;
   }
   const xdg = env.XDG_CONFIG_HOME;
   if (xdg && path.isAbsolute(xdg)) {
-    return path.join(xdg, "agy-hud", "titles.json");
+    return path.join(xdg, "agy-hud", "titles");
   }
   if (!homedir) {
     return "";
   }
-  return path.join(homedir, ".config", "agy-hud", "titles.json");
+  return path.join(homedir, ".config", "agy-hud", "titles");
 }
 
-export function loadCustomTitles(filePath: string): Record<string, string> {
-  if (!filePath) return {};
-  try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(stripBom(raw)) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out: Record<string, string> = {};
-    for (const [id, val] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!safeConversationId.test(id)) continue;
-      const clean = sanitizeTitleText(val);
-      if (clean !== "") {
-        out[id] = clean;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
+const titleExt = ".txt";
 
-function writeCustomTitles(filePath: string, titles: Record<string, string>): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(titles, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
-}
-
-export function getCustomTitle(conversationId: unknown, filePath: string): string {
-  if (typeof conversationId !== "string" || !safeConversationId.test(conversationId)) {
-    return "";
-  }
-  const titles = loadCustomTitles(filePath);
-  return titles[conversationId] ?? "";
-}
-
-export function setCustomTitle(conversationId: string, title: string, filePath: string): string {
+function titlePath(conversationId: string, dir: string): string {
   if (!safeConversationId.test(conversationId)) {
     throw new Error("Invalid conversation ID.");
   }
-  if (!filePath) {
-    throw new Error("Could not determine custom titles file path.");
+  if (!dir) {
+    throw new Error("Could not determine the custom titles directory.");
   }
+  return path.join(dir, conversationId + titleExt);
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+// "" when no title is set; throws when there is one that cannot be read.
+export function getCustomTitle(conversationId: string, dir: string): string {
+  try {
+    return sanitizeTitleText(stripBom(fs.readFileSync(titlePath(conversationId, dir), "utf8")));
+  } catch (error) {
+    if (isMissing(error)) return "";
+    throw error;
+  }
+}
+
+export function setCustomTitle(conversationId: string, title: string, dir: string): string {
+  const filePath = titlePath(conversationId, dir);
   const clean = sanitizeTitleText(title);
   if (clean === "") {
     throw new Error("Summary text must not be empty.");
   }
-  const titles = loadCustomTitles(filePath);
-  titles[conversationId] = clean;
-  writeCustomTitles(filePath, titles);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = path.join(dir, `.${conversationId}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, `${clean}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    fs.rmSync(tmpPath, { force: true });
+    throw error;
+  }
   return clean;
 }
 
-export function clearCustomTitle(conversationId: string, filePath: string): boolean {
-  if (!safeConversationId.test(conversationId)) {
-    throw new Error("Invalid conversation ID.");
+export function clearCustomTitle(conversationId: string, dir: string): boolean {
+  try {
+    fs.unlinkSync(titlePath(conversationId, dir));
+    return true;
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
   }
-  if (!filePath) {
-    return false;
-  }
-  const titles = loadCustomTitles(filePath);
-  if (!Object.prototype.hasOwnProperty.call(titles, conversationId)) {
-    return false;
-  }
-  delete titles[conversationId];
-  writeCustomTitles(filePath, titles);
-  return true;
 }
 
-export function listCustomTitles(filePath: string): Array<[string, string]> {
-  return Object.entries(loadCustomTitles(filePath));
+export function listCustomTitles(dir: string): Array<[string, string]> {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+  return names
+    .filter(name => name.endsWith(titleExt))
+    .map(name => name.slice(0, -titleExt.length))
+    .filter(id => safeConversationId.test(id))
+    .sort()
+    .map((id): [string, string] => [id, getCustomTitle(id, dir)])
+    .filter(([, title]) => title !== "");
 }
 
 export interface ResolveTitleInput {

@@ -916,6 +916,10 @@ function resolveTranscriptPath(conversationId, homedir = import_node_os2.default
   const base = brainDir || (homedir ? import_node_path4.default.join(homedir, ".gemini", "antigravity-cli", "brain") : "");
   return base ? import_node_path4.default.join(base, conversationId, ".system_generated", "logs", "transcript.jsonl") : null;
 }
+function decodeCutContent(line) {
+  const match = /"content":\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/.exec(line);
+  return match ? JSON.parse(`"${match[1]}"`) : "";
+}
 function readFirstUserPrompt(conversationId, opts = {}) {
   const transcriptPath = resolveTranscriptPath(conversationId, opts.homedir, opts.brainDir);
   if (!transcriptPath) return "";
@@ -936,18 +940,8 @@ function readFirstUserPrompt(conversationId, opts = {}) {
           if (text !== "") return text;
         }
       } catch {
-        if (line.includes('"USER_INPUT"') && line.includes("<USER_REQUEST>")) {
-          const marker = "<USER_REQUEST>";
-          const start = line.indexOf(marker);
-          if (start >= 0) {
-            let raw = line.slice(start + marker.length);
-            const endTag = raw.indexOf("</USER_REQUEST>");
-            if (endTag >= 0) raw = raw.slice(0, endTag);
-            raw = raw.replace(/\\n/g, " ").replace(/\\r/g, " ").replace(/\\t/g, " ").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-            const text = sanitizeTitleText(raw.replace(/https?:\/\/(?:www\.)?/gi, ""));
-            if (text !== "") return text;
-          }
-        }
+        const text = line.includes('"USER_INPUT"') ? extractUserRequest(decodeCutContent(line)) : "";
+        if (text !== "") return text;
       }
     }
   } catch {
@@ -962,89 +956,77 @@ function readFirstUserPrompt(conversationId, opts = {}) {
   }
   return "";
 }
-function titlesFilePath(env = process.env, homedir = import_node_os2.default.homedir()) {
-  const explicit = env.AGY_HUD_TITLES;
+function titlesDir(env = process.env, homedir = import_node_os2.default.homedir()) {
+  const explicit = env.AGY_HUD_TITLES_DIR;
   if (explicit) {
     return explicit;
   }
   const xdg = env.XDG_CONFIG_HOME;
   if (xdg && import_node_path4.default.isAbsolute(xdg)) {
-    return import_node_path4.default.join(xdg, "agy-hud", "titles.json");
+    return import_node_path4.default.join(xdg, "agy-hud", "titles");
   }
   if (!homedir) {
     return "";
   }
-  return import_node_path4.default.join(homedir, ".config", "agy-hud", "titles.json");
+  return import_node_path4.default.join(homedir, ".config", "agy-hud", "titles");
 }
-function loadCustomTitles(filePath) {
-  if (!filePath) return {};
-  try {
-    const raw = import_node_fs6.default.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(stripBom(raw));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    const out = {};
-    for (const [id, val] of Object.entries(parsed)) {
-      if (!safeConversationId.test(id)) continue;
-      const clean = sanitizeTitleText(val);
-      if (clean !== "") {
-        out[id] = clean;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-function writeCustomTitles(filePath, titles) {
-  const dir = import_node_path4.default.dirname(filePath);
-  import_node_fs6.default.mkdirSync(dir, { recursive: true, mode: 448 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  import_node_fs6.default.writeFileSync(tmpPath, `${JSON.stringify(titles, null, 2)}
-`, { encoding: "utf8", mode: 384 });
-  import_node_fs6.default.renameSync(tmpPath, filePath);
-}
-function getCustomTitle(conversationId, filePath) {
-  if (typeof conversationId !== "string" || !safeConversationId.test(conversationId)) {
-    return "";
-  }
-  const titles = loadCustomTitles(filePath);
-  return titles[conversationId] ?? "";
-}
-function setCustomTitle(conversationId, title2, filePath) {
+var titleExt = ".txt";
+function titlePath(conversationId, dir) {
   if (!safeConversationId.test(conversationId)) {
     throw new Error("Invalid conversation ID.");
   }
-  if (!filePath) {
-    throw new Error("Could not determine custom titles file path.");
+  if (!dir) {
+    throw new Error("Could not determine the custom titles directory.");
   }
+  return import_node_path4.default.join(dir, conversationId + titleExt);
+}
+function isMissing(error) {
+  return error.code === "ENOENT";
+}
+function getCustomTitle(conversationId, dir) {
+  try {
+    return sanitizeTitleText(stripBom(import_node_fs6.default.readFileSync(titlePath(conversationId, dir), "utf8")));
+  } catch (error) {
+    if (isMissing(error)) return "";
+    throw error;
+  }
+}
+function setCustomTitle(conversationId, title2, dir) {
+  const filePath = titlePath(conversationId, dir);
   const clean = sanitizeTitleText(title2);
   if (clean === "") {
     throw new Error("Summary text must not be empty.");
   }
-  const titles = loadCustomTitles(filePath);
-  titles[conversationId] = clean;
-  writeCustomTitles(filePath, titles);
+  import_node_fs6.default.mkdirSync(dir, { recursive: true, mode: 448 });
+  const tmpPath = import_node_path4.default.join(dir, `.${conversationId}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    import_node_fs6.default.writeFileSync(tmpPath, `${clean}
+`, { encoding: "utf8", mode: 384 });
+    import_node_fs6.default.renameSync(tmpPath, filePath);
+  } catch (error) {
+    import_node_fs6.default.rmSync(tmpPath, { force: true });
+    throw error;
+  }
   return clean;
 }
-function clearCustomTitle(conversationId, filePath) {
-  if (!safeConversationId.test(conversationId)) {
-    throw new Error("Invalid conversation ID.");
+function clearCustomTitle(conversationId, dir) {
+  try {
+    import_node_fs6.default.unlinkSync(titlePath(conversationId, dir));
+    return true;
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
   }
-  if (!filePath) {
-    return false;
-  }
-  const titles = loadCustomTitles(filePath);
-  if (!Object.prototype.hasOwnProperty.call(titles, conversationId)) {
-    return false;
-  }
-  delete titles[conversationId];
-  writeCustomTitles(filePath, titles);
-  return true;
 }
-function listCustomTitles(filePath) {
-  return Object.entries(loadCustomTitles(filePath));
+function listCustomTitles(dir) {
+  let names;
+  try {
+    names = import_node_fs6.default.readdirSync(dir);
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+  return names.filter((name) => name.endsWith(titleExt)).map((name) => name.slice(0, -titleExt.length)).filter((id) => safeConversationId.test(id)).sort().map((id) => [id, getCustomTitle(id, dir)]).filter(([, title2]) => title2 !== "");
 }
 function resolveTitle(input) {
   const envText = sanitizeTitleText(input.envTitle);
@@ -1121,13 +1103,14 @@ function renderTitle(raw, config, maxColsOverride) {
   return colorize(prefix + clipped, highPriority ? colorTitleHighlight : colorMuted, config.color);
 }
 function fitTitleWithParts(baseParts, rawTitle, config, width, trailingParts, minCols) {
-  if (!config.showTitle || typeof rawTitle !== "string" || sanitizeTitleText(rawTitle) === "") return "";
+  const natural = visibleLen(renderTitle(rawTitle, config));
+  if (natural === 0) return "";
   const nonEmptyBase = baseParts.filter(Boolean);
   const nonEmptyTrailing = trailingParts.filter(Boolean);
   const withoutTitle = joinHeader(...nonEmptyBase, ...nonEmptyTrailing);
   const sepLen = withoutTitle ? 3 : 0;
   const avail = width - visibleLen(withoutTitle) - sepLen;
-  if (avail < minCols) return "";
+  if (avail < Math.min(minCols, natural)) return "";
   const cap = Math.min(config.titleMaxColumns ?? titleColumns, avail);
   const rendered = renderTitle(rawTitle, config, cap);
   if (!rendered) return "";
@@ -1283,20 +1266,25 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   if (config.showProgressBar) {
     bar = progressBar(ctxPct, 10, config.color);
   }
-  const levels = config.titlePriority === "high" && titleText !== "" ? [
-    [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, titleText, stateText, costText],
-    [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, titleText, stateText],
-    [coloredBadge, ctx, tokens, bar, usage2, tokText, titleText, stateText],
-    [coloredBadge, ctx, tokens, bar, usage2, titleText, stateText],
-    [coloredBadge, ctx, bar, usage2, titleText, stateText],
-    [coloredBadge, ctx, usage2, titleText, stateText],
-    [coloredBadge, ctx, titleText, stateText],
-    [coloredBadge, titleText, stateText],
-    [coloredBadge, ctx, stateText],
-    [ctx, stateText],
-    [`${formatInt(ctxPct)}%`, stateLabel]
-  ] : [
-    [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, titleText, stateText, costText],
+  if (config.titlePriority === "high" && titleText !== "") {
+    const natural = visibleLen(titleText);
+    const high = [
+      [natural, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText, costText]],
+      [18, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText]],
+      [18, [coloredBadge, ctx, tokens, bar, usage2, tokText], [stateText]],
+      [18, [coloredBadge, ctx, tokens, bar, usage2], [stateText]],
+      [18, [coloredBadge, ctx, bar, usage2], [stateText]],
+      [12, [coloredBadge, ctx, usage2], [stateText]]
+    ];
+    for (const [minCols, before, after] of high) {
+      const avail = width - visibleLen(join(...before, ...after)) - 2;
+      if (avail < Math.min(minCols, natural)) continue;
+      const line = join(...before, renderTitle(rawTitle, config, Math.min(config.titleMaxColumns, avail)), ...after);
+      if (visibleLen(line) <= width) return line;
+    }
+  }
+  const levels = [
+    [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, stateText, costText],
@@ -2415,8 +2403,14 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
   }
   let resolvedTitle;
   if (cfg.showTitle) {
-    const envTitle = summaryDeps.envTitle ?? process.env.AGY_HUD_TITLE ?? "";
-    const customTitle = envTitle === "" ? getCustomTitle(payload.conversation_id, summaryDeps.titlesPath ?? titlesFilePath()) : "";
+    const envTitle = sanitizeTitleText(summaryDeps.envTitle ?? process.env.AGY_HUD_TITLE ?? "");
+    let customTitle = "";
+    if (envTitle === "" && typeof payload.conversation_id === "string") {
+      try {
+        customTitle = getCustomTitle(payload.conversation_id, summaryDeps.titlesDir ?? titlesDir());
+      } catch {
+      }
+    }
     const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title";
     const firstPrompt = needsFirstPrompt ? readFirstUserPrompt(payload.conversation_id, {
       homedir: summaryDeps.homedir,
@@ -2672,7 +2666,7 @@ async function runCli(args, deps = {}) {
       }
     }
     stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics, {
-      titlesPath: deps.titlesPath,
+      titlesDir: deps.titlesDir,
       brainDir: deps.summaryBrainDir,
       homedir: deps.summaryHomedir
     })}
@@ -2680,7 +2674,7 @@ async function runCli(args, deps = {}) {
     return 0;
   }
   if (command === "title" || command === "summary") {
-    return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesPath ?? titlesFilePath());
+    return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesDir ?? titlesDir());
   }
   if (command === "quota") {
     if (args[1] === "refresh") {
@@ -2781,39 +2775,42 @@ function parseTitleFlags(args) {
   return { id, rest };
 }
 function resolveTargetConversationId(explicitId) {
-  if (explicitId !== void 0) {
-    return explicitId.trim();
-  }
-  return loadRefreshStateWithFallback(quotaCacheReadCandidates())?.conversationId ?? "";
+  return (explicitId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "").trim();
 }
-function runTitleCommand(args, stdout, stderr, filePath) {
+function runTitleCommand(args, stdout, stderr, dir) {
   const sub = args[0];
   if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
     titleUsage(stderr);
     return sub ? 0 : 2;
   }
+  try {
+    return runTitleSubcommand(sub, args.slice(1), stdout, stderr, dir);
+  } catch (error) {
+    stderr(`${error instanceof Error ? error.message : String(error)}
+`);
+    return 2;
+  }
+}
+function runTitleSubcommand(sub, args, stdout, stderr, dir) {
+  const parsed = parseTitleFlags(args);
+  const text = parsed.rest.join(" ").trim();
+  const wellFormed = sub === "list" ? args.length === 0 : sub === "set" ? text !== "" : (sub === "get" || sub === "clear") && parsed.rest.length === 0;
+  if (parsed.error || !wellFormed) {
+    if (parsed.error) stderr(`${parsed.error}
+`);
+    titleUsage(stderr);
+    return 2;
+  }
   if (sub === "list") {
-    if (args.length > 1) {
-      titleUsage(stderr);
-      return 2;
-    }
-    const entries = listCustomTitles(filePath);
-    for (const [id, title2] of entries) {
+    for (const [id, title2] of listCustomTitles(dir)) {
       stdout(`${id}	${title2}
 `);
     }
     return 0;
   }
-  const parsed = parseTitleFlags(args.slice(1));
-  if (parsed.error) {
-    stderr(`${parsed.error}
-`);
-    titleUsage(stderr);
-    return 2;
-  }
   const conversationId = resolveTargetConversationId(parsed.id);
   if (conversationId === "") {
-    stderr("No active conversation found; pass --id <conversation_id>.\n");
+    stderr("No conversation given: pass --id <conversation_id> (see `agy conversations list`), or have the agent run this command in the conversation.\n");
     return 2;
   }
   if (!safeConversationId.test(conversationId)) {
@@ -2821,11 +2818,7 @@ function runTitleCommand(args, stdout, stderr, filePath) {
     return 2;
   }
   if (sub === "get") {
-    if (parsed.rest.length > 0) {
-      titleUsage(stderr);
-      return 2;
-    }
-    const current = getCustomTitle(conversationId, filePath);
+    const current = getCustomTitle(conversationId, dir);
     if (current === "") {
       return 1;
     }
@@ -2834,41 +2827,15 @@ function runTitleCommand(args, stdout, stderr, filePath) {
     return 0;
   }
   if (sub === "clear") {
-    if (parsed.rest.length > 0) {
-      titleUsage(stderr);
-      return 2;
-    }
-    try {
-      const removed = clearCustomTitle(conversationId, filePath);
-      stdout(removed ? `Cleared custom summary for ${conversationId}.
+    const removed = clearCustomTitle(conversationId, dir);
+    stdout(removed ? `Cleared custom summary for ${conversationId}.
 ` : `No custom summary set for ${conversationId}.
 `);
-      return 0;
-    } catch (error) {
-      stderr(`${error instanceof Error ? error.message : String(error)}
-`);
-      return 2;
-    }
+    return 0;
   }
-  if (sub === "set") {
-    const text = parsed.rest.join(" ").trim();
-    if (text === "") {
-      titleUsage(stderr);
-      return 2;
-    }
-    try {
-      const saved = setCustomTitle(conversationId, text, filePath);
-      stdout(`${conversationId}	${saved}
+  stdout(`${conversationId}	${setCustomTitle(conversationId, text, dir)}
 `);
-      return 0;
-    } catch (error) {
-      stderr(`${error instanceof Error ? error.message : String(error)}
-`);
-      return 2;
-    }
-  }
-  titleUsage(stderr);
-  return 2;
+  return 0;
 }
 function readStdin(stdin, timeoutMs) {
   return new Promise((resolve) => {
