@@ -222,8 +222,10 @@ measurements behind it are in `docs/superpowers/specs/2026-09-25-usage-command-q
 
 Make each probe cheaper rather than rarer. Since 0.1.9, a credential-free `.server.json` hint can
 reuse a loopback port after a targeted `ps` check verifies the same PID, start time and executable.
-Hints expire after five minutes; failed or malformed replies fall back to `ps aux` / `lsof`
+Hints expire after five minutes; failed or malformed replies fall back to `ps auxww` / `lsof`
 discovery in the same refresh. Do not cache legacy CSRF tokens or relax this identity check.
+Discovery and hint validation skip `agy acp`, since an editor may run it under a different account.
+Only the first argument identifies the `acp` subcommand, since later arguments can contain prompt text such as `agy -i fix acp bug`.
 
 ## The Hook Finds Node Itself
 

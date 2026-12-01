@@ -25,6 +25,7 @@ export interface ProbeRuntime {
   mkdir(dirPath: string): void;
   readFile?(filePath: string): string;
   processIdentity?(pid: string): string | null;
+  processCommand?(pid: string): string;
   platform?: string;
 }
 
@@ -63,16 +64,16 @@ export function parseLanguageServerInfo(psOutput: string): LanguageServerInfo | 
   return null;
 }
 
+const agyCommand = /(?:^|\s)(?:\/\S+\/)?agy(?=\s|$)(?:\s+(\S+))?/;
+
 export function parseAgyServerInfos(psOutput: string): LanguageServerInfo[] {
   const infos: LanguageServerInfo[] = [];
   for (const line of psOutput.split(/\r?\n/)) {
-    if (!/(^|\s)(?:\/\S+\/)?agy(\s|$)/.test(line)) {
-      continue;
-    }
-    const parts = line.trim().split(/\s+/);
-    const pid = parts.length > 1 ? parts[1] : "";
-    if (pid !== "" && /^\d+$/.test(pid)) {
-      infos.push({ pid, csrfToken: "", kind: "agy" });
+    const row = line.match(/^\s*\S+\s+(\d+)\s+(.+)$/);
+    if (!row) continue;
+    const command = row[2].match(agyCommand);
+    if (command && command[1] !== "acp") {
+      infos.push({ pid: row[1], csrfToken: "", kind: "agy" });
     }
   }
   return infos;
@@ -250,7 +251,9 @@ function loadServerHint(cachePath: string, runtime: ProbeRuntime): ServerHint | 
       typeof hint.identity !== "string" || hint.identity === "" || typeof hint.discoveredAt !== "string") return null;
     const age = runtime.now().getTime() - Date.parse(hint.discoveredAt);
     if (!Number.isFinite(age) || age < 0 || age >= 5 * 60 * 1000) return null;
-    return processIdentity(runtime, hint.pid) === hint.identity ? hint : null;
+    if (processIdentity(runtime, hint.pid) !== hint.identity) return null;
+    const command = runtime.processCommand?.(hint.pid).trim().match(agyCommand);
+    return command?.index === 0 && command[1] !== "acp" ? hint : null;
   } catch {
     return null;
   }
@@ -282,7 +285,7 @@ async function tryRequest(runtime: ProbeRuntime, port: number, csrfToken: string
 
 function defaultRuntime(): ProbeRuntime {
   return {
-    ps: () => execFileSync("ps", ["aux"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
+    ps: () => execFileSync("ps", ["auxww"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
     lsof: (pid: string) =>
       execFileSync("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
     request: queryLanguageServer,
@@ -295,6 +298,9 @@ function defaultRuntime(): ProbeRuntime {
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
       return match && path.basename(match[1]) === "agy" ? identity : null;
     },
+    processCommand: pid => execFileSync("ps", ["-ww", "-p", pid, "-o", "args="], {
+      encoding: "utf8", timeout: discoveryCommandTimeoutMs
+    }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
     writeFile: (filePath: string, data: string) =>

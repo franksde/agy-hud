@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed the HUD showing another account's quota when an editor runs `agy acp` alongside the terminal session.
 - Bun can run the HUD in place of Node (1.4+ recommended): `/statusline` starts the same bundle with `bun --config=<plugin-root>/bunfig.toml`. The release archive now carries that `bunfig.toml`, which keeps a workspace's `.env` files and `bunfig.toml` preloads out of the HUD and its background refresh. Nothing changes for installs wired to the hook or to Node. Median start-up was 42 ms on Bun 1.4.0 and 62 ms on Node 24.22.1 (macOS, Antigravity CLI 1.5.20). On macOS, Bun 1.0.36, 1.1.45, 1.2.23, 1.3.14, 1.4.0 and 1.4.5 all rendered the HUD and left the conversation database untouched; before 1.4 there is no `node:sqlite`, so the token line is omitted, and before 1.3.3 the workspace's `.env` is still loaded. Not run on Windows, and CI does not run Bun.
 - `doctor` reports the Bun version it runs on (`bunVersion` in `--json`), recommends 1.4+ on an older one, and prints the Bun wiring command when Bun runs it.
 - `statuslineRunsInstalled` is decided by the bundle or hook the command runs. Any path under the installed root used to be enough, so a Bun command with the installed `bunfig.toml` and an old bundle would have passed as current.

@@ -26,16 +26,25 @@ test("parseLanguageServerInfo rejects non-numeric pid", () => {
   assert.equal(parseLanguageServerInfo(ps), null);
 });
 
-test("parseAgyServerInfos matches agy process with and without arguments", () => {
+test("parseAgyServerInfos skips only an exact first acp argument", () => {
   const ps = [
     "user 222 0.0 agy",
     "user 333 0.0 /opt/bin/agy --dangerously-skip-permissions",
-    "user 444 0.0 agy-helper --not-real"
+    "user 444 0.0 agy-helper --not-real",
+    "user 555 0.0 /opt/bin/agy acp --gemini-dir /other-account",
+    "user 666 0.0 agy acp",
+    "user 777 0.0 agy -i fix acp bug",
+    "user 888 0.0 agy --model x acp",
+    "user 999 0.0 agy acp-other",
+    "agy 1234 0.0 /opt/bin/agy acp"
   ].join("\n");
 
   assert.deepEqual(parseAgyServerInfos(ps), [
     { pid: "222", csrfToken: "", kind: "agy" },
-    { pid: "333", csrfToken: "", kind: "agy" }
+    { pid: "333", csrfToken: "", kind: "agy" },
+    { pid: "777", csrfToken: "", kind: "agy" },
+    { pid: "888", csrfToken: "", kind: "agy" },
+    { pid: "999", csrfToken: "", kind: "agy" }
   ]);
 });
 
@@ -288,6 +297,7 @@ function hintRuntime() {
     ps: () => { calls.ps++; return "user 222 0.0 /opt/bin/agy"; },
     lsof: (_pid: string) => { calls.lsof++; return "agy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)"; },
     processIdentity: (_pid: string): string | null => "Tue May 19 12:00:00 2026 /opt/bin/agy",
+    processCommand: (_pid: string): string => "/opt/bin/agy -i fix acp bug",
     request: async (port: number, csrfToken: string): Promise<unknown> => {
       calls.requests.push(port);
       assert.equal(csrfToken, "");
@@ -331,6 +341,21 @@ test("a dead or reused PID never receives a cached-port request", async () => {
     assert.equal(calls.ps, 2);
     assert.ok(files[cachePath]);
   }
+});
+
+test("a fresh hint pointing to agy acp falls back to discovery", async () => {
+  const { runtime, files, calls } = hintRuntime();
+  const cachePath = "/tmp/quota-acp-hint-test.json";
+  files[`${cachePath}.server.json`] = JSON.stringify({
+    pid: "111", port: 1111, identity: "Tue May 19 12:00:00 2026 /opt/bin/agy",
+    discoveredAt: "2026-05-20T03:59:00Z"
+  });
+  runtime.processCommand = pid => pid === "111" ? "/opt/bin/agy acp --gemini-dir /other-account" : "/opt/bin/agy";
+
+  assert.equal((await refreshQuota(cachePath, runtime)).ok, true);
+  assert.deepEqual(calls.requests, [2222]);
+  assert.equal(calls.ps, 1);
+  assert.equal(JSON.parse(files[`${cachePath}.server.json`]).port, 2222);
 });
 
 test("failed or malformed cached replies rediscover a working server in the same refresh", async () => {
@@ -412,6 +437,33 @@ test("reports an authentication rejection as its own cause", async () => {
   assert.match(result.message, /payload/);
   assert.equal(result.authRejected, true);
 });
+
+for (const hasTui of [true, false]) {
+  test(hasTui ? "agy acp does not mask the TUI authentication refusal" : "agy acp alone yields no quota server", async () => {
+    const { runtime, files, calls } = hintRuntime();
+    const pids: string[] = [];
+    runtime.ps = () => [
+      "user 111 0.0 /opt/bin/agy acp --gemini-dir /other-account --app-data-dir antigravity-acp",
+      ...(hasTui ? ["user 222 0.0 /opt/bin/agy -i fix acp bug"] : [])
+    ].join("\n");
+    runtime.lsof = pid => {
+      pids.push(pid);
+      return `agy ${pid} user 9u IPv4 0 TCP 127.0.0.1:${pid}0 (LISTEN)`;
+    };
+    runtime.request = async port => {
+      calls.requests.push(port);
+      return port === 2220 ? probeAuthRejected : sampleRawStatus("Gemini 3.8 Flash (High)", 0.3);
+    };
+
+    const result = await refreshQuota("/tmp/quota-acp-discovery-test.json", runtime);
+    assert.equal(result.authRejected, hasTui ? true : undefined);
+    assert.equal(result.ok, false);
+    if (!hasTui) assert.match(result.message, /No running .* quota server found/);
+    assert.deepEqual(pids, hasTui ? ["222"] : []);
+    assert.deepEqual(calls.requests, hasTui ? [2220] : []);
+    assert.deepEqual(files, {});
+  });
+}
 
 // Windows has neither ps nor lsof, so the loopback server cannot be found there; ps used to throw
 // ENOENT, which no caller reads as a refusal, so the /usage fallback never ran on Windows.

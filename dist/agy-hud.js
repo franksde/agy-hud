@@ -322,16 +322,15 @@ function parseLanguageServerInfo(psOutput) {
   }
   return null;
 }
+var agyCommand = /(?:^|\s)(?:\/\S+\/)?agy(?=\s|$)(?:\s+(\S+))?/;
 function parseAgyServerInfos(psOutput) {
   const infos = [];
   for (const line of psOutput.split(/\r?\n/)) {
-    if (!/(^|\s)(?:\/\S+\/)?agy(\s|$)/.test(line)) {
-      continue;
-    }
-    const parts = line.trim().split(/\s+/);
-    const pid = parts.length > 1 ? parts[1] : "";
-    if (pid !== "" && /^\d+$/.test(pid)) {
-      infos.push({ pid, csrfToken: "", kind: "agy" });
+    const row = line.match(/^\s*\S+\s+(\d+)\s+(.+)$/);
+    if (!row) continue;
+    const command = row[2].match(agyCommand);
+    if (command && command[1] !== "acp") {
+      infos.push({ pid: row[1], csrfToken: "", kind: "agy" });
     }
   }
   return infos;
@@ -491,7 +490,9 @@ function loadServerHint(cachePath, runtime) {
     if (!hint || typeof hint.pid !== "string" || !/^[1-9]\d{0,9}$/.test(hint.pid) || Number(hint.pid) > 2147483647 || !Number.isInteger(hint.port) || hint.port < 1 || hint.port > 65535 || typeof hint.identity !== "string" || hint.identity === "" || typeof hint.discoveredAt !== "string") return null;
     const age = runtime.now().getTime() - Date.parse(hint.discoveredAt);
     if (!Number.isFinite(age) || age < 0 || age >= 5 * 60 * 1e3) return null;
-    return processIdentity(runtime, hint.pid) === hint.identity ? hint : null;
+    if (processIdentity(runtime, hint.pid) !== hint.identity) return null;
+    const command = runtime.processCommand?.(hint.pid).trim().match(agyCommand);
+    return command?.index === 0 && command[1] !== "acp" ? hint : null;
   } catch {
     return null;
   }
@@ -519,7 +520,7 @@ async function tryRequest(runtime, port, csrfToken, signal) {
 }
 function defaultRuntime() {
   return {
-    ps: () => (0, import_node_child_process.execFileSync)("ps", ["aux"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
+    ps: () => (0, import_node_child_process.execFileSync)("ps", ["auxww"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
     lsof: (pid) => (0, import_node_child_process.execFileSync)("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
     request: queryLanguageServer,
     now: () => /* @__PURE__ */ new Date(),
@@ -533,6 +534,10 @@ function defaultRuntime() {
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
       return match && import_node_path.default.basename(match[1]) === "agy" ? identity : null;
     },
+    processCommand: (pid) => (0, import_node_child_process.execFileSync)("ps", ["-ww", "-p", pid, "-o", "args="], {
+      encoding: "utf8",
+      timeout: discoveryCommandTimeoutMs
+    }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
     writeFile: (filePath, data) => import_node_fs3.default.writeFileSync(filePath, data, { encoding: "utf8", mode: 384 }),
