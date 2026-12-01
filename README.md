@@ -116,7 +116,10 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `show_mode` | `true` | Shows the active `Shift+Tab` agent mode. |
 | `show_cwd` | `true` | Shows the current working directory name. |
 | `show_git_branch` | `true` | Shows the current git branch. |
-| `show_title` | `false` | Shows the conversation title on the top line. |
+| `show_title` | `false` | Shows the conversation summary/title on the top line. |
+| `title_source` | `"title"` | Sets summary source: `title`, `auto`, `first_prompt`, or `both`. |
+| `title_max_columns` | `24` | Max display width (8–200 columns) for the conversation summary. |
+| `title_priority` | `"low"` | `low` drops summary first; `high` highlights it and retains it on narrow terminals. |
 | `show_agent_state` | `true` | Shows the current agent state. |
 | `show_cost` | `true` | Shows the estimated session cost on the top line. |
 | `show_icons` | `true` | Shows Nerd Font icons instead of plain text. |
@@ -158,6 +161,10 @@ Installing the plugin does not add `agy-hud` to `PATH`. Run the bundle with `nod
 ```sh
 node <plugin-root>/dist/agy-hud.js statusline < statusline_payload.json  # render HUD from stdin
 node <plugin-root>/dist/agy-hud.js quota refresh                         # refresh local quota cache (non-zero if unreachable)
+node <plugin-root>/dist/agy-hud.js title set [--id <id>] <text>          # set custom summary (defaults to active conversation)
+node <plugin-root>/dist/agy-hud.js title get [--id <id>]                 # print custom summary for a conversation
+node <plugin-root>/dist/agy-hud.js title clear [--id <id>]               # remove custom summary and revert to title_source
+node <plugin-root>/dist/agy-hud.js title list                            # list saved custom summaries
 node <plugin-root>/dist/agy-hud.js doctor                                # read-only check + icon probe
 node <plugin-root>/dist/agy-hud.js doctor --json                         # machine-readable report
 node <plugin-root>/dist/agy-hud.js version                               # print bundle version
@@ -356,7 +363,7 @@ Loopback cache JSON shape:
 
 - `show_model` prints the model name and plan badge: `Pro`, `Ultra`, `Free`, `Google AI` prefixes, or `Plan ?` when unknown.
 - `show_mode` requires CLI 1.3.5+ and appears between model and folder: `Plan` in cyan, `Accept Edits` in yellow, and `Auto` in orange. `default` is hidden. Since CLI 1.5.7, sessions with Auto available start in `auto`, so `Auto` stays visible until you switch to `default`.
-- `show_title` reads CLI 1.1.27+ `conversation_title` and places it between branch and agent state. It renders as one plain line with control characters stripped, capped at 24 columns, and drops first on narrow terminals.
+- `show_title` places the conversation summary between branch and agent state, stripped to one plain line. `title_source` selects the source: `title` (default, reads CLI 1.1.27+ `conversation_title`), `first_prompt` (reads the first user `<USER_REQUEST>` from `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`, falling back to `conversation_title`), `auto` (`conversation_title` with `first_prompt` fallback), or `both`. Per-conversation custom overrides saved via `title set` (stored in `~/.config/agy-hud/titles.json`, or `AGY_HUD_TITLES`) and the `AGY_HUD_TITLE` environment variable take precedence over `title_source`. `title_max_columns` sets the width cap (default `24`, range `8`–`200`). `title_priority: "high"` highlights the summary and keeps it visible on narrow terminals by dropping cost and folder before the summary.
 - `show_agent_state` renders `agent_state` as `Idle`, `Working`, `Tool`, `Reviewing`, `Thinking`, `Initializing`, `Auth`, or red `Error`.
 - `show_cost` reads CLI 1.1.21+ `cost.total_usd` and places it at the end of the top or single line. Estimated values carry a tilde like `~$0.02`, zero renders as `$0.00`, and values below `$0.001` render as `<$0.001`. Missing, negative, or non-finite values are hidden. It does not add `subagent_usd`, does not compute subscription charges, and is not an invoice.
 - `context_value` uses `total_input_tokens / context_window_size` when token totals exist so a large latest reply does not cause the bar to jump. Dual-window quota shows both reset durations separately, for example `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`.

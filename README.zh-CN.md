@@ -116,7 +116,10 @@ node <插件根目录>/dist/agy-hud.js version
 | `show_mode` | `true` | 显示当前的 `Shift+Tab` agent 模式。 |
 | `show_cwd` | `true` | 显示当前工作目录名。 |
 | `show_git_branch` | `true` | 显示当前 git 分支。 |
-| `show_title` | `false` | 在首行显示会话标题。 |
+| `show_title` | `false` | 在首行显示会话摘要/标题。 |
+| `title_source` | `"title"` | 摘要来源：`title`、`auto`、`first_prompt` 或 `both`。 |
+| `title_max_columns` | `24` | 会话摘要的最大显示宽度（8–200 列）。 |
+| `title_priority` | `"low"` | `low` 窄终端优先省略摘要；`high` 高亮显示并在窄终端优先保留。 |
 | `show_agent_state` | `true` | 显示当前 agent 状态。 |
 | `show_cost` | `true` | 在首行末尾显示估算的会话费用。 |
 | `show_icons` | `true` | 显示 Nerd Font 图标而非纯文本标签。 |
@@ -158,6 +161,10 @@ node <插件根目录>/dist/agy-hud.js version
 ```sh
 node <插件根目录>/dist/agy-hud.js statusline < statusline_payload.json  # 从 stdin 渲染 HUD
 node <插件根目录>/dist/agy-hud.js quota refresh                         # 刷新本地配额缓存(不可达时非零退出)
+node <插件根目录>/dist/agy-hud.js title set [--id <id>] <文本>          # 自定义当前(或指定)会话摘要
+node <插件根目录>/dist/agy-hud.js title get [--id <id>]                 # 查看会话的自定义摘要
+node <插件根目录>/dist/agy-hud.js title clear [--id <id>]               # 清除自定义摘要并恢复 title_source
+node <插件根目录>/dist/agy-hud.js title list                            # 列出所有自定义摘要
 node <插件根目录>/dist/agy-hud.js doctor                                # 只读自检与图标探针
 node <插件根目录>/dist/agy-hud.js doctor --json                         # 机器可读报告
 node <插件根目录>/dist/agy-hud.js version                               # 输出 bundle 版本
@@ -356,7 +363,7 @@ Loopback 缓存 JSON 结构:
 
 - `show_model` 显示模型名与套餐徽标,包括 `Pro`、`Ultra`、`Free`、`Google AI` 前缀,未知时显示 `Plan ?`。
 - `show_mode` 需要 CLI 1.3.5+,显示在模型与目录之间:`Plan` 为青色、`Accept Edits` 为黄色、`Auto` 为橙色,`default` 隐藏。从 CLI 1.5.7 起,支持 Auto 的会话默认以 `auto` 启动,因此在切换到 `default` 之前会一直显示 `Auto`。
-- `show_title` 读取 CLI 1.1.27+ 的 `conversation_title`,显示在分支与状态之间。它会去掉控制字符并压成单行纯文本,长度上限为 24 列,窄终端下最先被省略。
+- `show_title` 在分支与状态之间以单行纯文本显示会话摘要（去掉控制字符）。`title_source` 控制摘要来源：`title`（默认，读取 CLI 1.1.27+ 的 `conversation_title`）、`first_prompt`（只读 `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` 提取首条 `<USER_REQUEST>`，缺失时回退到 `conversation_title`）、`auto`（优先 `conversation_title`，缺失时回退首问）或 `both`（同时展示）。通过 `title set` 保存的自定义摘要（存放在 `~/.config/agy-hud/titles.json`，可用 `AGY_HUD_TITLES` 覆盖路径）以及 `AGY_HUD_TITLE` 环境变量优先级高于 `title_source`。`title_max_columns` 设置长度上限（默认 `24`，范围 `8`–`200`）；`title_priority: "high"` 会高亮显示并在窄终端下优先丢弃费用与目录，尽量保留摘要。
 - `show_agent_state` 将 `agent_state` 显示为 `Idle`、`Working`、`Tool`、`Reviewing`、`Thinking`、`Initializing`、`Auth` 或红色 `Error`。
 - `show_cost` 读取 CLI 1.1.21+ 的 `cost.total_usd`,显示在首行或单行末尾。估算值带波浪号如 `~$0.02`,零值显示 `$0.00`,低于 `$0.001` 显示 `<$0.001`。字段缺失、为负数或非有限数值时自动隐藏。该数值不累加 `subagent_usd`,不计算订阅费用,也不作为账单依据。
 - `context_value` 在存在 token 总量时按 `total_input_tokens / context_window_size` 计算占比,避免单次很长的回复导致进度条大幅跳动。双窗口配额会分开显示各自的倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。

@@ -1,6 +1,7 @@
 import { Config } from "./config";
 import { truncateColumns, visibleLen } from "./ansi";
 import { Cache, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent } from "./quota";
+import { sanitizeTitleText } from "./summary";
 import type { TokenMetrics } from "./tokenMetrics";
 import path from "node:path";
 
@@ -13,6 +14,7 @@ const colorMagenta = "\x1b[35m";
 const colorRed = "\x1b[31m";
 const colorOrange = "\x1b[38;5;208m";
 const colorMuted = "\x1b[90m";
+const colorTitleHighlight = "\x1b[1;97m";
 
 export interface Payload {
   cwd?: string;
@@ -80,6 +82,7 @@ export interface RenderOptions {
   quota?: Cache | null;
   tokenMetrics?: TokenMetrics | null;
   gitBranch?: string;
+  resolvedTitle?: string;
   now?: Date;
 }
 
@@ -113,17 +116,39 @@ export function formatCost(usd: number): string {
 
 const titleColumns = 24;
 
-// The title is free text the user or the model chose, so it is reduced to one plain line: control
-// characters (newlines, ESC/OSC sequences, BEL) would otherwise break the HUD layout or reach the
-// terminal as commands. Format characters (bidi overrides, zero-width spaces) are dropped, so an
-// invisible title cannot take up columns or reorder the line. ZWNJ, ZWJ and tag characters stay: they
-// shape visible text (word breaks, ZWJ emoji, subdivision flags) and cost no columns of their own.
-function renderTitle(raw: unknown, config: Config): string {
+function renderTitle(raw: unknown, config: Config, maxColsOverride?: number): string {
   if (!config.showTitle || typeof raw !== "string") return "";
-  const text = raw.replace(/\p{Cc}/gu, " ").replace(/(?![\u200C\u200D\u{E0020}-\u{E007F}])\p{Cf}/gu, "").trim().split(/\s+/).filter(Boolean).join(" ");
+  const text = sanitizeTitleText(raw);
   if (visibleLen(text) === 0) return "";
-  const clipped = visibleLen(text) > titleColumns ? `${truncateColumns(text, titleColumns - 1)}…` : text;
-  return colorize(clipped, colorMuted, config.color);
+  const highPriority = config.titlePriority === "high";
+  const prefix = highPriority ? withIcon(config, " ", "") : "";
+  const prefixLen = visibleLen(prefix);
+  const maxCols = maxColsOverride ?? config.titleMaxColumns ?? titleColumns;
+  const limit = Math.max(2, maxCols - prefixLen);
+  const clipped = visibleLen(text) > limit ? `${truncateColumns(text, Math.max(1, limit - 1))}…` : text;
+  return colorize(prefix + clipped, highPriority ? colorTitleHighlight : colorMuted, config.color);
+}
+
+function fitTitleWithParts(
+  baseParts: string[],
+  rawTitle: unknown,
+  config: Config,
+  width: number,
+  trailingParts: string[],
+  minCols: number
+): string {
+  if (!config.showTitle || typeof rawTitle !== "string" || sanitizeTitleText(rawTitle) === "") return "";
+  const nonEmptyBase = baseParts.filter(Boolean);
+  const nonEmptyTrailing = trailingParts.filter(Boolean);
+  const withoutTitle = joinHeader(...nonEmptyBase, ...nonEmptyTrailing);
+  const sepLen = withoutTitle ? 3 : 0;
+  const avail = width - visibleLen(withoutTitle) - sepLen;
+  if (avail < minCols) return "";
+  const cap = Math.min(config.titleMaxColumns ?? titleColumns, avail);
+  const rendered = renderTitle(rawTitle, config, cap);
+  if (!rendered) return "";
+  const candidate = joinHeader(...nonEmptyBase, rendered, ...nonEmptyTrailing);
+  return visibleLen(candidate) <= width ? candidate : "";
 }
 
 function renderCost(cost: Payload["cost"], config: Config): string {
@@ -140,41 +165,69 @@ export function render(payload: Payload, opts: RenderOptions): string {
   const ctxPct = contextPercent(payload.context_window);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? new Date());
+  const rawTitle = opts.resolvedTitle !== undefined ? opts.resolvedTitle : payload.conversation_title;
   if (config.multiline) {
-    return renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null);
+    return renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle);
   }
-  return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null);
+  return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
 }
 
-function renderMultiline(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, branch: string, stateLabel: string, tokenMetrics: TokenMetrics | null): string {
-  const line1Parts = [colorize(modelSegment, colorBlue, config.color)];
-  if (config.showCWD && payload.cwd) {
-    line1Parts.push(colorize(withIcon(config, " ", "") + path.basename(payload.cwd), colorYellow, config.color));
-  }
-  if (config.showGitBranch && branch !== "") {
-    line1Parts.push(colorize(renderGitSegment(branch, config), colorMagenta, config.color));
-  }
+function renderMultiline(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, branch: string, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
+  const modelPart = colorize(modelSegment, colorBlue, config.color);
+  const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, " ", "") + path.basename(payload.cwd), colorYellow, config.color) : "";
+  const gitPart = config.showGitBranch && branch !== "" ? colorize(renderGitSegment(branch, config), colorMagenta, config.color) : "";
+  const line1Parts = [modelPart, cwdPart, gitPart].filter(Boolean);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
-  const titleText = renderTitle(payload.conversation_title, config);
+  const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
-  // The title is the first thing given up, then cost, then the rest in their existing order.
   let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
-  line1Parts.push(stateText);
-  if (visibleLen(line1) > width) {
-    line1 = joinHeader(...line1Parts, costText);
-  }
-  if (visibleLen(line1) > width) {
-    line1 = joinHeader(...line1Parts);
-  }
-  if (visibleLen(line1) > width) {
-    const git = config.showGitBranch && branch !== "" ? colorize(renderGitSegment(branch, config), colorMagenta, config.color) : "";
-    line1 = joinHeader(colorize(modelSegment, colorBlue, config.color), git, stateText);
-  }
-  if (visibleLen(line1) > width) {
-    line1 = joinHeader(colorize(modelSegment, colorBlue, config.color), stateText);
-  }
-  if (visibleLen(line1) > width) {
-    line1 = colorize(modelSegment, colorBlue, config.color);
+  if (config.titlePriority === "high" && titleText !== "") {
+    // High-priority summaries stay visible across narrow windows: drop cost first, then shrink the
+    // summary dynamically, then give up cwd and branch before ever dropping the summary itself.
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, titleText, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText], 18);
+      if (fitted) line1 = fitted;
+    }
+    if (visibleLen(line1) > width) {
+      const noCwd = [modelPart, gitPart].filter(Boolean);
+      const fullNoCwd = joinHeader(...noCwd, titleText, stateText);
+      line1 = visibleLen(fullNoCwd) <= width ? fullNoCwd : (fitTitleWithParts(noCwd, rawTitle, config, width, [stateText], 12) || line1);
+    }
+    if (visibleLen(line1) > width) {
+      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [stateText], 12);
+      if (fitted) line1 = fitted;
+    }
+    if (visibleLen(line1) > width) {
+      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [], 12);
+      if (fitted) line1 = fitted;
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(modelPart, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = modelPart;
+    }
+  } else {
+    // The title is the first thing given up, then cost, then the rest in their existing order.
+    line1Parts.push(stateText);
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, costText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(modelPart, gitPart, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(modelPart, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = modelPart;
+    }
   }
   line1 = fit(line1, width);
 
@@ -227,7 +280,7 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   return line3 !== "" ? `${line1}\n${line2}\n${line3}` : `${line1}\n${line2}`;
 }
 
-function renderSingleLine(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, stateLabel: string, tokenMetrics: TokenMetrics | null): string {
+function renderSingleLine(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
   const coloredBadge = colorize(modelSegment, colorBlue, config.color);
   const ctx = `Ctx ${contextValue(config, payload.context_window, ctxPct)}`;
   let tokens = tokenDetail(payload.context_window);
@@ -246,24 +299,38 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
   }
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
-  const titleText = renderTitle(payload.conversation_title, config);
+  const titleText = renderTitle(rawTitle, config);
   const { single: tokText, speed: speedText } = tokenParts(tokenMetrics, config);
   let bar = "";
   if (config.showProgressBar) {
     bar = progressBar(ctxPct, 10, config.color);
   }
-  const levels = [
-    [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, titleText, stateText, costText],
-    [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, stateText, costText],
-    [coloredBadge, ctx, tokens, bar, usage, tokText, stateText, costText],
-    [coloredBadge, ctx, tokens, bar, usage, stateText, costText],
-    [coloredBadge, ctx, tokens, bar, usage, stateText],
-    [coloredBadge, ctx, bar, usage, stateText],
-    [coloredBadge, ctx, usage, stateText],
-    [coloredBadge, ctx, stateText],
-    [ctx, stateText],
-    [`${formatInt(ctxPct)}%`, stateLabel]
-  ];
+  const levels = config.titlePriority === "high" && titleText !== ""
+    ? [
+        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, titleText, stateText, costText],
+        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, titleText, stateText],
+        [coloredBadge, ctx, tokens, bar, usage, tokText, titleText, stateText],
+        [coloredBadge, ctx, tokens, bar, usage, titleText, stateText],
+        [coloredBadge, ctx, bar, usage, titleText, stateText],
+        [coloredBadge, ctx, usage, titleText, stateText],
+        [coloredBadge, ctx, titleText, stateText],
+        [coloredBadge, titleText, stateText],
+        [coloredBadge, ctx, stateText],
+        [ctx, stateText],
+        [`${formatInt(ctxPct)}%`, stateLabel]
+      ]
+    : [
+        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, titleText, stateText, costText],
+        [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, stateText, costText],
+        [coloredBadge, ctx, tokens, bar, usage, tokText, stateText, costText],
+        [coloredBadge, ctx, tokens, bar, usage, stateText, costText],
+        [coloredBadge, ctx, tokens, bar, usage, stateText],
+        [coloredBadge, ctx, bar, usage, stateText],
+        [coloredBadge, ctx, usage, stateText],
+        [coloredBadge, ctx, stateText],
+        [ctx, stateText],
+        [`${formatInt(ctxPct)}%`, stateLabel]
+      ];
   for (const parts of levels) {
     const line = join(...parts);
     if (visibleLen(line) <= width) {

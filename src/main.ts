@@ -9,6 +9,16 @@ import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
 import { branch as gitBranch } from "./gitinfo";
 import { Payload, render } from "./statusline";
+import {
+  clearCustomTitle,
+  getCustomTitle,
+  listCustomTitles,
+  readFirstUserPrompt,
+  resolveTitle,
+  safeConversationId,
+  setCustomTitle,
+  titlesFilePath
+} from "./summary";
 import { collectTokenMetrics, SqliteModule, TokenMetrics } from "./tokenMetrics";
 import { DoctorDeps, collectDoctorReport, formatDoctorReport } from "./doctor";
 
@@ -29,11 +39,19 @@ interface StatuslineRefreshState {
   lastActivityAt?: string;
 }
 
+export interface SummaryRenderDeps {
+  titlesPath?: string;
+  brainDir?: string;
+  homedir?: string;
+  envTitle?: string;
+}
+
 export function renderStatusline(
   input: string,
   cfg: Config = defaultConfig(),
   cache: Cache | null = null,
-  tokenMetrics: TokenMetrics | null = null
+  tokenMetrics: TokenMetrics | null = null,
+  summaryDeps: SummaryRenderDeps = {}
 ): string {
   if (input.trim() === "") {
     return "agy-hud";
@@ -57,12 +75,34 @@ export function renderStatusline(
       branch = sanitizedBranch(process.env.AGY_HUD_GIT_BRANCH ?? "");
     }
   }
+  let resolvedTitle: string | undefined;
+  if (cfg.showTitle) {
+    const envTitle = summaryDeps.envTitle ?? process.env.AGY_HUD_TITLE ?? "";
+    const customTitle = envTitle === ""
+      ? getCustomTitle(payload.conversation_id, summaryDeps.titlesPath ?? titlesFilePath())
+      : "";
+    const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title";
+    const firstPrompt = needsFirstPrompt
+      ? readFirstUserPrompt(payload.conversation_id, {
+          homedir: summaryDeps.homedir,
+          brainDir: summaryDeps.brainDir
+        })
+      : "";
+    resolvedTitle = resolveTitle({
+      conversationTitle: payload.conversation_title,
+      firstPrompt,
+      customTitle,
+      envTitle,
+      source: cfg.titleSource
+    });
+  }
   try {
     return render(payload, {
       config: cfg,
       quota: cache,
       tokenMetrics,
-      gitBranch: branch
+      gitBranch: branch,
+      resolvedTitle
     });
   } catch {
     return "agy-hud";
@@ -235,10 +275,13 @@ interface CliDeps {
   tokenMetricsHomedir?: string;
   tokenMetricsConversationsDir?: string;
   loadSqlite?: () => SqliteModule | null;
+  titlesPath?: string;
+  summaryBrainDir?: string;
+  summaryHomedir?: string;
 }
 
 function usage(write: WriteFn): void {
-  write("usage: agy-hud [statusline|quota refresh|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 
 // Font discovery is the only part of doctor that shells out, and only on Linux. A missing or
@@ -361,8 +404,16 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         tokenMetrics = null;
       }
     }
-    stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics)}\n`);
+    stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics, {
+      titlesPath: deps.titlesPath,
+      brainDir: deps.summaryBrainDir,
+      homedir: deps.summaryHomedir
+    })}\n`);
     return 0;
+  }
+
+  if (command === "title" || command === "summary") {
+    return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesPath ?? titlesFilePath());
   }
 
   if (command === "quota") {
@@ -441,6 +492,133 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
   }
 
   usage(stderr);
+  return 2;
+}
+
+function titleUsage(write: WriteFn): void {
+  write(
+    "usage: agy-hud title set [--id <conversation_id>] <text>\n" +
+    "       agy-hud title get [--id <conversation_id>]\n" +
+    "       agy-hud title clear [--id <conversation_id>]\n" +
+    "       agy-hud title list\n"
+  );
+}
+
+function parseTitleFlags(args: string[]): { id?: string; rest: string[]; error?: string } {
+  let id: string | undefined;
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      rest.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === "--id") {
+      const next = args[i + 1];
+      if (!next) return { rest, error: "Missing value for --id." };
+      id = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--id=")) {
+      const value = arg.slice("--id=".length);
+      if (!value) return { rest, error: "Missing value for --id." };
+      id = value;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { id, rest };
+}
+
+function resolveTargetConversationId(explicitId?: string): string {
+  if (explicitId !== undefined) {
+    return explicitId.trim();
+  }
+  return loadRefreshStateWithFallback(quotaCacheReadCandidates())?.conversationId ?? "";
+}
+
+function runTitleCommand(args: string[], stdout: WriteFn, stderr: WriteFn, filePath: string): number {
+  const sub = args[0];
+  if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
+    titleUsage(stderr);
+    return sub ? 0 : 2;
+  }
+
+  if (sub === "list") {
+    if (args.length > 1) {
+      titleUsage(stderr);
+      return 2;
+    }
+    const entries = listCustomTitles(filePath);
+    for (const [id, title] of entries) {
+      stdout(`${id}\t${title}\n`);
+    }
+    return 0;
+  }
+
+  const parsed = parseTitleFlags(args.slice(1));
+  if (parsed.error) {
+    stderr(`${parsed.error}\n`);
+    titleUsage(stderr);
+    return 2;
+  }
+
+  const conversationId = resolveTargetConversationId(parsed.id);
+  if (conversationId === "") {
+    stderr("No active conversation found; pass --id <conversation_id>.\n");
+    return 2;
+  }
+  if (!safeConversationId.test(conversationId)) {
+    stderr("Invalid conversation ID.\n");
+    return 2;
+  }
+
+  if (sub === "get") {
+    if (parsed.rest.length > 0) {
+      titleUsage(stderr);
+      return 2;
+    }
+    const current = getCustomTitle(conversationId, filePath);
+    if (current === "") {
+      return 1;
+    }
+    stdout(`${current}\n`);
+    return 0;
+  }
+
+  if (sub === "clear") {
+    if (parsed.rest.length > 0) {
+      titleUsage(stderr);
+      return 2;
+    }
+    try {
+      const removed = clearCustomTitle(conversationId, filePath);
+      stdout(removed ? `Cleared custom summary for ${conversationId}.\n` : `No custom summary set for ${conversationId}.\n`);
+      return 0;
+    } catch (error) {
+      stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+  }
+
+  if (sub === "set") {
+    const text = parsed.rest.join(" ").trim();
+    if (text === "") {
+      titleUsage(stderr);
+      return 2;
+    }
+    try {
+      const saved = setCustomTitle(conversationId, text, filePath);
+      stdout(`${conversationId}\t${saved}\n`);
+      return 0;
+    } catch (error) {
+      stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+  }
+
+  titleUsage(stderr);
   return 2;
 }
 

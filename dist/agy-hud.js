@@ -164,9 +164,9 @@ __export(main_exports, {
   version: () => version
 });
 module.exports = __toCommonJS(main_exports);
-var import_node_fs7 = __toESM(require("node:fs"));
-var import_node_os3 = __toESM(require("node:os"));
-var import_node_path6 = __toESM(require("node:path"));
+var import_node_fs8 = __toESM(require("node:fs"));
+var import_node_os4 = __toESM(require("node:os"));
+var import_node_path7 = __toESM(require("node:path"));
 var import_node_child_process3 = require("node:child_process");
 var import_node_crypto = require("node:crypto");
 
@@ -183,6 +183,9 @@ function defaultConfig() {
     showAgentState: true,
     showCost: true,
     showTitle: false,
+    titleSource: "title",
+    titleMaxColumns: 24,
+    titlePriority: "low",
     showMode: true,
     showIcons: true,
     showTokens: false,
@@ -224,6 +227,15 @@ function merge(base, patch) {
   if (typeof patch.show_agent_state === "boolean") base.showAgentState = patch.show_agent_state;
   if (typeof patch.show_cost === "boolean") base.showCost = patch.show_cost;
   if (typeof patch.show_title === "boolean") base.showTitle = patch.show_title;
+  if (patch.title_source === "title" || patch.title_source === "auto" || patch.title_source === "first_prompt" || patch.title_source === "both") {
+    base.titleSource = patch.title_source;
+  }
+  if (typeof patch.title_max_columns === "number" && Number.isFinite(patch.title_max_columns) && patch.title_max_columns >= 8) {
+    base.titleMaxColumns = Math.min(200, Math.trunc(patch.title_max_columns));
+  }
+  if (patch.title_priority === "low" || patch.title_priority === "high") {
+    base.titlePriority = patch.title_priority;
+  }
   if (typeof patch.show_mode === "boolean") base.showMode = patch.show_mode;
   if (typeof patch.show_icons === "boolean") base.showIcons = patch.show_icons;
   if (typeof patch.show_tokens === "boolean") base.showTokens = patch.show_tokens;
@@ -873,8 +885,192 @@ function truncateColumns(input, width) {
   return result;
 }
 
-// src/statusline.ts
+// src/summary.ts
+var import_node_fs6 = __toESM(require("node:fs"));
+var import_node_os2 = __toESM(require("node:os"));
 var import_node_path4 = __toESM(require("node:path"));
+var safeConversationId = /^[0-9A-Za-z_-]{1,128}$/;
+function sanitizeTitleText(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(new RegExp("\\p{Cc}", "gu"), " ").replace(new RegExp("(?![\\u200C\\u200D\\u{E0020}-\\u{E007F}])\\p{Cf}", "gu"), "").trim().split(/\s+/).filter(Boolean).join(" ");
+}
+function extractUserRequest(content) {
+  const reqMatch = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  let body;
+  if (reqMatch && reqMatch[1]) {
+    body = reqMatch[1];
+  } else {
+    const openIdx = content.indexOf("<USER_REQUEST>");
+    if (openIdx >= 0) {
+      body = content.slice(openIdx + "<USER_REQUEST>".length);
+    } else {
+      body = content.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, " ").replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, " ");
+    }
+  }
+  return sanitizeTitleText(body.replace(/https?:\/\/(?:www\.)?/gi, ""));
+}
+function resolveTranscriptPath(conversationId, homedir = import_node_os2.default.homedir(), brainDir) {
+  if (typeof conversationId !== "string" || !safeConversationId.test(conversationId)) {
+    return null;
+  }
+  const base = brainDir || (homedir ? import_node_path4.default.join(homedir, ".gemini", "antigravity-cli", "brain") : "");
+  return base ? import_node_path4.default.join(base, conversationId, ".system_generated", "logs", "transcript.jsonl") : null;
+}
+function readFirstUserPrompt(conversationId, opts = {}) {
+  const transcriptPath = resolveTranscriptPath(conversationId, opts.homedir, opts.brainDir);
+  if (!transcriptPath) return "";
+  const maxBytes = opts.maxBytes ?? 16384;
+  let fd;
+  try {
+    fd = import_node_fs6.default.openSync(transcriptPath, "r");
+    const buf = Buffer.alloc(maxBytes);
+    const bytesRead = import_node_fs6.default.readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead <= 0) return "";
+    const chunk = buf.toString("utf8", 0, bytesRead);
+    for (const line of chunk.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line);
+        if (entry && entry.type === "USER_INPUT" && typeof entry.content === "string") {
+          const text = extractUserRequest(entry.content);
+          if (text !== "") return text;
+        }
+      } catch {
+        if (line.includes('"USER_INPUT"') && line.includes("<USER_REQUEST>")) {
+          const marker = "<USER_REQUEST>";
+          const start = line.indexOf(marker);
+          if (start >= 0) {
+            let raw = line.slice(start + marker.length);
+            const endTag = raw.indexOf("</USER_REQUEST>");
+            if (endTag >= 0) raw = raw.slice(0, endTag);
+            raw = raw.replace(/\\n/g, " ").replace(/\\r/g, " ").replace(/\\t/g, " ").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+            const text = sanitizeTitleText(raw.replace(/https?:\/\/(?:www\.)?/gi, ""));
+            if (text !== "") return text;
+          }
+        }
+      }
+    }
+  } catch {
+    return "";
+  } finally {
+    if (fd !== void 0) {
+      try {
+        import_node_fs6.default.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+  return "";
+}
+function titlesFilePath(env = process.env, homedir = import_node_os2.default.homedir()) {
+  const explicit = env.AGY_HUD_TITLES;
+  if (explicit) {
+    return explicit;
+  }
+  const xdg = env.XDG_CONFIG_HOME;
+  if (xdg && import_node_path4.default.isAbsolute(xdg)) {
+    return import_node_path4.default.join(xdg, "agy-hud", "titles.json");
+  }
+  if (!homedir) {
+    return "";
+  }
+  return import_node_path4.default.join(homedir, ".config", "agy-hud", "titles.json");
+}
+function loadCustomTitles(filePath) {
+  if (!filePath) return {};
+  try {
+    const raw = import_node_fs6.default.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(stripBom(raw));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out = {};
+    for (const [id, val] of Object.entries(parsed)) {
+      if (!safeConversationId.test(id)) continue;
+      const clean = sanitizeTitleText(val);
+      if (clean !== "") {
+        out[id] = clean;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+function writeCustomTitles(filePath, titles) {
+  const dir = import_node_path4.default.dirname(filePath);
+  import_node_fs6.default.mkdirSync(dir, { recursive: true, mode: 448 });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  import_node_fs6.default.writeFileSync(tmpPath, `${JSON.stringify(titles, null, 2)}
+`, { encoding: "utf8", mode: 384 });
+  import_node_fs6.default.renameSync(tmpPath, filePath);
+}
+function getCustomTitle(conversationId, filePath) {
+  if (typeof conversationId !== "string" || !safeConversationId.test(conversationId)) {
+    return "";
+  }
+  const titles = loadCustomTitles(filePath);
+  return titles[conversationId] ?? "";
+}
+function setCustomTitle(conversationId, title2, filePath) {
+  if (!safeConversationId.test(conversationId)) {
+    throw new Error("Invalid conversation ID.");
+  }
+  if (!filePath) {
+    throw new Error("Could not determine custom titles file path.");
+  }
+  const clean = sanitizeTitleText(title2);
+  if (clean === "") {
+    throw new Error("Summary text must not be empty.");
+  }
+  const titles = loadCustomTitles(filePath);
+  titles[conversationId] = clean;
+  writeCustomTitles(filePath, titles);
+  return clean;
+}
+function clearCustomTitle(conversationId, filePath) {
+  if (!safeConversationId.test(conversationId)) {
+    throw new Error("Invalid conversation ID.");
+  }
+  if (!filePath) {
+    return false;
+  }
+  const titles = loadCustomTitles(filePath);
+  if (!Object.prototype.hasOwnProperty.call(titles, conversationId)) {
+    return false;
+  }
+  delete titles[conversationId];
+  writeCustomTitles(filePath, titles);
+  return true;
+}
+function listCustomTitles(filePath) {
+  return Object.entries(loadCustomTitles(filePath));
+}
+function resolveTitle(input) {
+  const envText = sanitizeTitleText(input.envTitle);
+  if (envText !== "") return envText;
+  const customText = sanitizeTitleText(input.customTitle);
+  if (customText !== "") return customText;
+  const title2 = sanitizeTitleText(input.conversationTitle);
+  const prompt = sanitizeTitleText(input.firstPrompt);
+  const source = input.source ?? "title";
+  if (source === "first_prompt") {
+    return prompt || title2;
+  }
+  if (source === "auto") {
+    return title2 || prompt;
+  }
+  if (source === "both") {
+    if (title2 !== "" && prompt !== "" && title2 !== prompt) {
+      return `${title2} \xB7 ${prompt}`;
+    }
+    return title2 || prompt;
+  }
+  return title2;
+}
+
+// src/statusline.ts
+var import_node_path5 = __toESM(require("node:path"));
 var colorReset = "\x1B[0m";
 var colorBlue = "\x1B[34m";
 var colorGreen = "\x1B[32m";
@@ -884,6 +1080,7 @@ var colorMagenta = "\x1B[35m";
 var colorRed = "\x1B[31m";
 var colorOrange = "\x1B[38;5;208m";
 var colorMuted = "\x1B[90m";
+var colorTitleHighlight = "\x1B[1;97m";
 function shortModelName(display) {
   let short = display.split("Gemini").join("");
   short = short.split("Claude").join("");
@@ -911,12 +1108,31 @@ function formatCost(usd) {
   return "<$0.001";
 }
 var titleColumns = 24;
-function renderTitle(raw, config) {
+function renderTitle(raw, config, maxColsOverride) {
   if (!config.showTitle || typeof raw !== "string") return "";
-  const text = raw.replace(new RegExp("\\p{Cc}", "gu"), " ").replace(new RegExp("(?![\\u200C\\u200D\\u{E0020}-\\u{E007F}])\\p{Cf}", "gu"), "").trim().split(/\s+/).filter(Boolean).join(" ");
+  const text = sanitizeTitleText(raw);
   if (visibleLen(text) === 0) return "";
-  const clipped = visibleLen(text) > titleColumns ? `${truncateColumns(text, titleColumns - 1)}\u2026` : text;
-  return colorize(clipped, colorMuted, config.color);
+  const highPriority = config.titlePriority === "high";
+  const prefix = highPriority ? withIcon(config, "\uF075 ", "") : "";
+  const prefixLen = visibleLen(prefix);
+  const maxCols = maxColsOverride ?? config.titleMaxColumns ?? titleColumns;
+  const limit = Math.max(2, maxCols - prefixLen);
+  const clipped = visibleLen(text) > limit ? `${truncateColumns(text, Math.max(1, limit - 1))}\u2026` : text;
+  return colorize(prefix + clipped, highPriority ? colorTitleHighlight : colorMuted, config.color);
+}
+function fitTitleWithParts(baseParts, rawTitle, config, width, trailingParts, minCols) {
+  if (!config.showTitle || typeof rawTitle !== "string" || sanitizeTitleText(rawTitle) === "") return "";
+  const nonEmptyBase = baseParts.filter(Boolean);
+  const nonEmptyTrailing = trailingParts.filter(Boolean);
+  const withoutTitle = joinHeader(...nonEmptyBase, ...nonEmptyTrailing);
+  const sepLen = withoutTitle ? 3 : 0;
+  const avail = width - visibleLen(withoutTitle) - sepLen;
+  if (avail < minCols) return "";
+  const cap = Math.min(config.titleMaxColumns ?? titleColumns, avail);
+  const rendered = renderTitle(rawTitle, config, cap);
+  if (!rendered) return "";
+  const candidate = joinHeader(...nonEmptyBase, rendered, ...nonEmptyTrailing);
+  return visibleLen(candidate) <= width ? candidate : "";
 }
 function renderCost(cost, config) {
   const usd = cost?.total_usd;
@@ -931,39 +1147,65 @@ function render(payload, opts) {
   const ctxPct = contextPercent(payload.context_window);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
+  const rawTitle = opts.resolvedTitle !== void 0 ? opts.resolvedTitle : payload.conversation_title;
   if (config.multiline) {
-    return renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null);
+    return renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle);
   }
-  return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null);
+  return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
 }
-function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics) {
-  const line1Parts = [colorize(modelSegment, colorBlue, config.color)];
-  if (config.showCWD && payload.cwd) {
-    line1Parts.push(colorize(withIcon(config, "\uF07C ", "") + import_node_path4.default.basename(payload.cwd), colorYellow, config.color));
-  }
-  if (config.showGitBranch && branch2 !== "") {
-    line1Parts.push(colorize(renderGitSegment(branch2, config), colorMagenta, config.color));
-  }
+function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics, rawTitle) {
+  const modelPart = colorize(modelSegment, colorBlue, config.color);
+  const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, "\uF07C ", "") + import_node_path5.default.basename(payload.cwd), colorYellow, config.color) : "";
+  const gitPart = config.showGitBranch && branch2 !== "" ? colorize(renderGitSegment(branch2, config), colorMagenta, config.color) : "";
+  const line1Parts = [modelPart, cwdPart, gitPart].filter(Boolean);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
-  const titleText = renderTitle(payload.conversation_title, config);
+  const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
   let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
-  line1Parts.push(stateText);
-  if (visibleLen(line1) > width) {
-    line1 = joinHeader(...line1Parts, costText);
-  }
-  if (visibleLen(line1) > width) {
-    line1 = joinHeader(...line1Parts);
-  }
-  if (visibleLen(line1) > width) {
-    const git = config.showGitBranch && branch2 !== "" ? colorize(renderGitSegment(branch2, config), colorMagenta, config.color) : "";
-    line1 = joinHeader(colorize(modelSegment, colorBlue, config.color), git, stateText);
-  }
-  if (visibleLen(line1) > width) {
-    line1 = joinHeader(colorize(modelSegment, colorBlue, config.color), stateText);
-  }
-  if (visibleLen(line1) > width) {
-    line1 = colorize(modelSegment, colorBlue, config.color);
+  if (config.titlePriority === "high" && titleText !== "") {
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, titleText, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText], 18);
+      if (fitted) line1 = fitted;
+    }
+    if (visibleLen(line1) > width) {
+      const noCwd = [modelPart, gitPart].filter(Boolean);
+      const fullNoCwd = joinHeader(...noCwd, titleText, stateText);
+      line1 = visibleLen(fullNoCwd) <= width ? fullNoCwd : fitTitleWithParts(noCwd, rawTitle, config, width, [stateText], 12) || line1;
+    }
+    if (visibleLen(line1) > width) {
+      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [stateText], 12);
+      if (fitted) line1 = fitted;
+    }
+    if (visibleLen(line1) > width) {
+      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [], 12);
+      if (fitted) line1 = fitted;
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(modelPart, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = modelPart;
+    }
+  } else {
+    line1Parts.push(stateText);
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, costText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(modelPart, gitPart, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(modelPart, stateText);
+    }
+    if (visibleLen(line1) > width) {
+      line1 = modelPart;
+    }
   }
   line1 = fit(line1, width);
   let ctx = "Context ";
@@ -1016,7 +1258,7 @@ ${line2}
 ${line3}` : `${line1}
 ${line2}`;
 }
-function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, tokenMetrics) {
+function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, tokenMetrics, rawTitle) {
   const coloredBadge = colorize(modelSegment, colorBlue, config.color);
   const ctx = `Ctx ${contextValue(config, payload.context_window, ctxPct)}`;
   let tokens = tokenDetail(payload.context_window);
@@ -1035,13 +1277,25 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   }
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
-  const titleText = renderTitle(payload.conversation_title, config);
+  const titleText = renderTitle(rawTitle, config);
   const { single: tokText, speed: speedText } = tokenParts(tokenMetrics, config);
   let bar = "";
   if (config.showProgressBar) {
     bar = progressBar(ctxPct, 10, config.color);
   }
-  const levels = [
+  const levels = config.titlePriority === "high" && titleText !== "" ? [
+    [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, titleText, stateText, costText],
+    [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, titleText, stateText],
+    [coloredBadge, ctx, tokens, bar, usage2, tokText, titleText, stateText],
+    [coloredBadge, ctx, tokens, bar, usage2, titleText, stateText],
+    [coloredBadge, ctx, bar, usage2, titleText, stateText],
+    [coloredBadge, ctx, usage2, titleText, stateText],
+    [coloredBadge, ctx, titleText, stateText],
+    [coloredBadge, titleText, stateText],
+    [coloredBadge, ctx, stateText],
+    [ctx, stateText],
+    [`${formatInt(ctxPct)}%`, stateLabel]
+  ] : [
     [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, titleText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, stateText, costText],
@@ -1563,11 +1817,11 @@ function title(raw) {
 }
 
 // src/tokenMetrics.ts
-var import_node_fs6 = __toESM(require("node:fs"));
-var import_node_os2 = __toESM(require("node:os"));
-var import_node_path5 = __toESM(require("node:path"));
+var import_node_fs7 = __toESM(require("node:fs"));
+var import_node_os3 = __toESM(require("node:os"));
+var import_node_path6 = __toESM(require("node:path"));
 var import_node_url = require("node:url");
-var safeConversationId = /^[0-9A-Za-z_-]{1,128}$/;
+var safeConversationId2 = /^[0-9A-Za-z_-]{1,128}$/;
 var cachedSqlite;
 function sqliteSupported(version2 = process.versions.node) {
   const [major, minor] = version2.split(".").map(Number);
@@ -1591,10 +1845,10 @@ function defaultLoadSqlite() {
   }
   return cachedSqlite;
 }
-function resolveConversationDbPath(id, homedir = import_node_os2.default.homedir(), conversationsDir) {
-  if (typeof id !== "string" || !safeConversationId.test(id)) return null;
-  const dir = conversationsDir || (homedir ? import_node_path5.default.join(homedir, ".gemini", "antigravity-cli", "conversations") : "");
-  return dir ? import_node_path5.default.join(dir, `${id}.db`) : null;
+function resolveConversationDbPath(id, homedir = import_node_os3.default.homedir(), conversationsDir) {
+  if (typeof id !== "string" || !safeConversationId2.test(id)) return null;
+  const dir = conversationsDir || (homedir ? import_node_path6.default.join(homedir, ".gemini", "antigravity-cli", "conversations") : "");
+  return dir ? import_node_path6.default.join(dir, `${id}.db`) : null;
 }
 function collectTokenMetrics(payload, opts) {
   if (!payload || !opts.includeCounts && !opts.includeSpeed) return null;
@@ -1654,7 +1908,7 @@ function immutableUri(href) {
 }
 function readRows(sqlite, dbPath) {
   const stamp = () => {
-    const { size, mtimeNs, ino } = import_node_fs6.default.statSync(dbPath, { bigint: true });
+    const { size, mtimeNs, ino } = import_node_fs7.default.statSync(dbPath, { bigint: true });
     return [size, mtimeNs, ino].join();
   };
   const before = stamp();
@@ -1762,7 +2016,7 @@ function readVarint(bytes, off) {
 }
 function isFile(p) {
   try {
-    return import_node_fs6.default.statSync(p).isFile();
+    return import_node_fs7.default.statSync(p).isFile();
   } catch {
     return false;
   }
@@ -2136,7 +2390,7 @@ var sameFrameRefreshBudgetMs = 2e3;
 var stdinTimeoutMs = 1e3;
 var consumedQuotaRefreshMs = 15 * 1e3;
 var untouchedQuotaRefreshMs = 30 * 1e3;
-function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetrics = null) {
+function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetrics = null, summaryDeps = {}) {
   if (input.trim() === "") {
     return "agy-hud";
   }
@@ -2159,12 +2413,30 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
       branch2 = sanitizedBranch(process.env.AGY_HUD_GIT_BRANCH ?? "");
     }
   }
+  let resolvedTitle;
+  if (cfg.showTitle) {
+    const envTitle = summaryDeps.envTitle ?? process.env.AGY_HUD_TITLE ?? "";
+    const customTitle = envTitle === "" ? getCustomTitle(payload.conversation_id, summaryDeps.titlesPath ?? titlesFilePath()) : "";
+    const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title";
+    const firstPrompt = needsFirstPrompt ? readFirstUserPrompt(payload.conversation_id, {
+      homedir: summaryDeps.homedir,
+      brainDir: summaryDeps.brainDir
+    }) : "";
+    resolvedTitle = resolveTitle({
+      conversationTitle: payload.conversation_title,
+      firstPrompt,
+      customTitle,
+      envTitle,
+      source: cfg.titleSource
+    });
+  }
   try {
     return render(payload, {
       config: cfg,
       quota: cache,
       tokenMetrics,
-      gitBranch: branch2
+      gitBranch: branch2,
+      resolvedTitle
     });
   } catch {
     return "agy-hud";
@@ -2179,26 +2451,26 @@ function configPaths() {
   paths.push(...pluginConfigPaths());
   const xdg = process.env.XDG_CONFIG_HOME;
   if (xdg) {
-    paths.push(import_node_path6.default.join(xdg, "agy-hud", "config.json"));
+    paths.push(import_node_path7.default.join(xdg, "agy-hud", "config.json"));
   }
-  const home = import_node_os3.default.homedir();
+  const home = import_node_os4.default.homedir();
   if (home) {
-    paths.push(import_node_path6.default.join(home, ".config", "agy-hud", "config.json"));
+    paths.push(import_node_path7.default.join(home, ".config", "agy-hud", "config.json"));
   }
   return paths;
 }
 function pluginConfigPaths() {
-  const dir = import_node_path6.default.dirname(__filename);
-  return [import_node_path6.default.join(dir, "config.json"), import_node_path6.default.join(dir, "..", "config.json")];
+  const dir = import_node_path7.default.dirname(__filename);
+  return [import_node_path7.default.join(dir, "config.json"), import_node_path7.default.join(dir, "..", "config.json")];
 }
 function userConfigPath() {
   const xdg = process.env.XDG_CONFIG_HOME;
   if (xdg) {
-    return import_node_path6.default.join(xdg, "agy-hud", "config.json");
+    return import_node_path7.default.join(xdg, "agy-hud", "config.json");
   }
-  const home = import_node_os3.default.homedir();
+  const home = import_node_os4.default.homedir();
   if (home) {
-    return import_node_path6.default.join(home, ".config", "agy-hud", "config.json");
+    return import_node_path7.default.join(home, ".config", "agy-hud", "config.json");
   }
   return "";
 }
@@ -2208,21 +2480,21 @@ function quotaCacheWritePath() {
     return explicit;
   }
   const xdg = process.env.XDG_CACHE_HOME;
-  if (xdg && import_node_path6.default.isAbsolute(xdg)) {
-    return import_node_path6.default.join(xdg, "agy-hud", "quota_cache.json");
+  if (xdg && import_node_path7.default.isAbsolute(xdg)) {
+    return import_node_path7.default.join(xdg, "agy-hud", "quota_cache.json");
   }
-  const home = import_node_os3.default.homedir();
+  const home = import_node_os4.default.homedir();
   if (!home) {
     return "";
   }
-  return import_node_path6.default.join(home, ".cache", "agy-hud", "quota_cache.json");
+  return import_node_path7.default.join(home, ".cache", "agy-hud", "quota_cache.json");
 }
 function legacyQuotaCachePath() {
-  const home = import_node_os3.default.homedir();
+  const home = import_node_os4.default.homedir();
   if (!home) {
     return "";
   }
-  return import_node_path6.default.join(home, ".gemini", "antigravity-cli", "scratch", "agy-hud", "quota_cache.json");
+  return import_node_path7.default.join(home, ".gemini", "antigravity-cli", "scratch", "agy-hud", "quota_cache.json");
 }
 function quotaCacheReadCandidates() {
   if (process.env.AGY_HUD_QUOTA_CACHE) {
@@ -2239,7 +2511,7 @@ function loadQuotaFromCandidates(candidates) {
     if (ok) {
       return [cache, true, primaryUnloadable];
     }
-    if (index === 0 && import_node_fs7.default.existsSync(candidate)) {
+    if (index === 0 && import_node_fs8.default.existsSync(candidate)) {
       primaryUnloadable = true;
     }
   }
@@ -2267,7 +2539,7 @@ function shouldUseProcessCWD(payloadCWD) {
   if (payloadCWD.trim() === "") {
     return true;
   }
-  return import_node_path6.default.basename(process.cwd()) === import_node_path6.default.basename(payloadCWD);
+  return import_node_path7.default.basename(process.cwd()) === import_node_path7.default.basename(payloadCWD);
 }
 function validGitCandidatePath(candidate) {
   const trimmed = candidate.trim();
@@ -2275,7 +2547,7 @@ function validGitCandidatePath(candidate) {
     return false;
   }
   try {
-    return import_node_fs7.default.statSync(trimmed).isDirectory();
+    return import_node_fs8.default.statSync(trimmed).isDirectory();
   } catch {
     return false;
   }
@@ -2294,7 +2566,7 @@ function sanitizedBranch(raw) {
   return raw;
 }
 function usage(write) {
-  write("usage: agy-hud [statusline|quota refresh|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 function fcList() {
   try {
@@ -2311,7 +2583,7 @@ function fcList() {
 function agyPluginList() {
   try {
     return (0, import_node_child_process3.execFileSync)("agy", ["plugin", "list", "--json"], {
-      cwd: import_node_os3.default.tmpdir(),
+      cwd: import_node_os4.default.tmpdir(),
       windowsHide: true,
       encoding: "utf8",
       timeout: 5e3,
@@ -2328,20 +2600,20 @@ function doctorDepsFromEnv() {
     nodeVersion: process.version,
     platform: process.platform,
     env: process.env,
-    homedir: import_node_os3.default.homedir(),
+    homedir: import_node_os4.default.homedir(),
     configPaths: configPaths(),
     userConfigPath: userConfigPath(),
     pluginConfigPaths: pluginConfigPaths(),
     readFile: (filePath) => {
       try {
-        return import_node_fs7.default.readFileSync(filePath, "utf8");
+        return import_node_fs8.default.readFileSync(filePath, "utf8");
       } catch {
         return null;
       }
     },
     listDir: (dirPath) => {
       try {
-        return import_node_fs7.default.readdirSync(dirPath);
+        return import_node_fs8.default.readdirSync(dirPath);
       } catch {
         return [];
       }
@@ -2399,9 +2671,16 @@ async function runCli(args, deps = {}) {
         tokenMetrics = null;
       }
     }
-    stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics)}
+    stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics, {
+      titlesPath: deps.titlesPath,
+      brainDir: deps.summaryBrainDir,
+      homedir: deps.summaryHomedir
+    })}
 `);
     return 0;
+  }
+  if (command === "title" || command === "summary") {
+    return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesPath ?? titlesFilePath());
   }
   if (command === "quota") {
     if (args[1] === "refresh") {
@@ -2441,8 +2720,8 @@ async function runCli(args, deps = {}) {
         return 2;
       } finally {
         try {
-          if (flags.lockToken !== "" && import_node_fs7.default.readFileSync(lockPath, "utf8") === flags.lockToken) {
-            import_node_fs7.default.unlinkSync(lockPath);
+          if (flags.lockToken !== "" && import_node_fs8.default.readFileSync(lockPath, "utf8") === flags.lockToken) {
+            import_node_fs8.default.unlinkSync(lockPath);
           }
         } catch {
         }
@@ -2468,6 +2747,127 @@ async function runCli(args, deps = {}) {
     return 0;
   }
   usage(stderr);
+  return 2;
+}
+function titleUsage(write) {
+  write(
+    "usage: agy-hud title set [--id <conversation_id>] <text>\n       agy-hud title get [--id <conversation_id>]\n       agy-hud title clear [--id <conversation_id>]\n       agy-hud title list\n"
+  );
+}
+function parseTitleFlags(args) {
+  let id;
+  const rest = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      rest.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === "--id") {
+      const next = args[i + 1];
+      if (!next) return { rest, error: "Missing value for --id." };
+      id = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--id=")) {
+      const value = arg.slice("--id=".length);
+      if (!value) return { rest, error: "Missing value for --id." };
+      id = value;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { id, rest };
+}
+function resolveTargetConversationId(explicitId) {
+  if (explicitId !== void 0) {
+    return explicitId.trim();
+  }
+  return loadRefreshStateWithFallback(quotaCacheReadCandidates())?.conversationId ?? "";
+}
+function runTitleCommand(args, stdout, stderr, filePath) {
+  const sub = args[0];
+  if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
+    titleUsage(stderr);
+    return sub ? 0 : 2;
+  }
+  if (sub === "list") {
+    if (args.length > 1) {
+      titleUsage(stderr);
+      return 2;
+    }
+    const entries = listCustomTitles(filePath);
+    for (const [id, title2] of entries) {
+      stdout(`${id}	${title2}
+`);
+    }
+    return 0;
+  }
+  const parsed = parseTitleFlags(args.slice(1));
+  if (parsed.error) {
+    stderr(`${parsed.error}
+`);
+    titleUsage(stderr);
+    return 2;
+  }
+  const conversationId = resolveTargetConversationId(parsed.id);
+  if (conversationId === "") {
+    stderr("No active conversation found; pass --id <conversation_id>.\n");
+    return 2;
+  }
+  if (!safeConversationId.test(conversationId)) {
+    stderr("Invalid conversation ID.\n");
+    return 2;
+  }
+  if (sub === "get") {
+    if (parsed.rest.length > 0) {
+      titleUsage(stderr);
+      return 2;
+    }
+    const current = getCustomTitle(conversationId, filePath);
+    if (current === "") {
+      return 1;
+    }
+    stdout(`${current}
+`);
+    return 0;
+  }
+  if (sub === "clear") {
+    if (parsed.rest.length > 0) {
+      titleUsage(stderr);
+      return 2;
+    }
+    try {
+      const removed = clearCustomTitle(conversationId, filePath);
+      stdout(removed ? `Cleared custom summary for ${conversationId}.
+` : `No custom summary set for ${conversationId}.
+`);
+      return 0;
+    } catch (error) {
+      stderr(`${error instanceof Error ? error.message : String(error)}
+`);
+      return 2;
+    }
+  }
+  if (sub === "set") {
+    const text = parsed.rest.join(" ").trim();
+    if (text === "") {
+      titleUsage(stderr);
+      return 2;
+    }
+    try {
+      const saved = setCustomTitle(conversationId, text, filePath);
+      stdout(`${conversationId}	${saved}
+`);
+      return 0;
+    } catch (error) {
+      stderr(`${error instanceof Error ? error.message : String(error)}
+`);
+      return 2;
+    }
+  }
+  titleUsage(stderr);
   return 2;
 }
 function readStdin(stdin, timeoutMs) {
@@ -2587,14 +2987,14 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
     return;
   }
   try {
-    if (import_node_fs7.default.existsSync(lockPath)) {
-      const stat = import_node_fs7.default.statSync(lockPath);
+    if (import_node_fs8.default.existsSync(lockPath)) {
+      const stat = import_node_fs8.default.statSync(lockPath);
       const minLockMs = activityRefresh ? 5 * 1e3 : 30 * 1e3;
       if (now.getTime() - stat.mtimeMs < minLockMs) {
         return;
       }
     }
-    import_node_fs7.default.writeFileSync(lockPath, lockToken, { encoding: "utf8", mode: 384 });
+    import_node_fs8.default.writeFileSync(lockPath, lockToken, { encoding: "utf8", mode: 384 });
     spawnQuotaRefresh(cliVersion, lockToken);
   } catch {
   }
@@ -2641,7 +3041,7 @@ function refreshFlags(args) {
 function usageSkipReason(cachePath, lockPath, lockToken, now) {
   let owner = "";
   try {
-    owner = import_node_fs7.default.readFileSync(lockPath, "utf8");
+    owner = import_node_fs8.default.readFileSync(lockPath, "utf8");
   } catch {
   }
   if (lockToken === "" || owner !== lockToken) {
@@ -2673,25 +3073,25 @@ function usageRefreshDue(cache, payload, prevState, marker, now) {
 }
 function takeUsageLock(lockPath, token, now) {
   try {
-    import_node_fs7.default.mkdirSync(import_node_path6.default.dirname(lockPath), { recursive: true, mode: 448 });
+    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(lockPath), { recursive: true, mode: 448 });
   } catch {
     return false;
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      import_node_fs7.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
+      import_node_fs8.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
       return true;
     } catch (error) {
       if (error.code !== "EEXIST") {
         return false;
       }
       try {
-        if (now.getTime() - import_node_fs7.default.statSync(lockPath).mtimeMs <= usageLockStaleMs) {
+        if (now.getTime() - import_node_fs8.default.statSync(lockPath).mtimeMs <= usageLockStaleMs) {
           return false;
         }
         const aside = `${lockPath}.stale-${token}`;
-        import_node_fs7.default.renameSync(lockPath, aside);
-        import_node_fs7.default.rmSync(aside, { force: true });
+        import_node_fs8.default.renameSync(lockPath, aside);
+        import_node_fs8.default.rmSync(aside, { force: true });
       } catch (takeoverError) {
         if (takeoverError.code !== "ENOENT") {
           return false;
@@ -2703,11 +3103,11 @@ function takeUsageLock(lockPath, token, now) {
 }
 function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()) {
   try {
-    import_node_fs7.default.mkdirSync(import_node_path6.default.dirname(cachePath), { recursive: true, mode: 448 });
+    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(cachePath), { recursive: true, mode: 448 });
     const cache = { timestamp: timestamp.toISOString(), source: "usage", models: {}, quota };
-    import_node_fs7.default.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}
+    import_node_fs8.default.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}
 `, { encoding: "utf8", mode: 384 });
-    import_node_fs7.default.chmodSync(cachePath, 384);
+    import_node_fs8.default.chmodSync(cachePath, 384);
   } catch (error) {
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -2751,7 +3151,7 @@ function readRejectionMarker(cachePath) {
     return null;
   }
   try {
-    const marker = JSON.parse(import_node_fs7.default.readFileSync(markerPath, "utf8"));
+    const marker = JSON.parse(import_node_fs8.default.readFileSync(markerPath, "utf8"));
     if (typeof marker.cliVersion !== "string") {
       return null;
     }
@@ -2767,8 +3167,8 @@ function readRejectionMarker(cachePath) {
 }
 function writeRejectionMarker(cachePath, marker) {
   const markerPath = authRejectedPath(cachePath);
-  import_node_fs7.default.mkdirSync(import_node_path6.default.dirname(markerPath), { recursive: true, mode: 448 });
-  import_node_fs7.default.writeFileSync(markerPath, `${JSON.stringify(marker)}
+  import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(markerPath), { recursive: true, mode: 448 });
+  import_node_fs8.default.writeFileSync(markerPath, `${JSON.stringify(marker)}
 `, { encoding: "utf8", mode: 384 });
 }
 function authRejectedFor(cachePath, cliVersion) {
@@ -2780,7 +3180,7 @@ function recordAuthRejection(cachePath, result, cliVersion) {
   }
   try {
     if (result.ok) {
-      import_node_fs7.default.rmSync(authRejectedPath(cachePath), { force: true });
+      import_node_fs8.default.rmSync(authRejectedPath(cachePath), { force: true });
     } else if (result.authRejected && cliVersion !== "" && !authRejectedFor(cachePath, cliVersion)) {
       writeRejectionMarker(cachePath, { cliVersion, rejectedAt: (/* @__PURE__ */ new Date()).toISOString() });
     }
@@ -2815,7 +3215,7 @@ function loadRefreshStateWithFallback(candidates) {
     if (statePath === "") {
       continue;
     }
-    if (import_node_fs7.default.existsSync(statePath)) {
+    if (import_node_fs8.default.existsSync(statePath)) {
       return loadStatuslineRefreshState(statePath);
     }
   }
@@ -2826,7 +3226,7 @@ function loadStatuslineRefreshState(statePath) {
     return null;
   }
   try {
-    const raw = import_node_fs7.default.readFileSync(statePath, "utf8");
+    const raw = import_node_fs8.default.readFileSync(statePath, "utf8");
     const parsed = JSON.parse(raw);
     return {
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId : "",
@@ -2842,8 +3242,8 @@ function saveStatuslineRefreshState(statePath, state2) {
     return;
   }
   try {
-    import_node_fs7.default.mkdirSync(import_node_path6.default.dirname(statePath), { recursive: true, mode: 448 });
-    import_node_fs7.default.writeFileSync(statePath, `${JSON.stringify(state2, null, 2)}
+    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(statePath), { recursive: true, mode: 448 });
+    import_node_fs8.default.writeFileSync(statePath, `${JSON.stringify(state2, null, 2)}
 `, { encoding: "utf8", mode: 384 });
   } catch {
   }
