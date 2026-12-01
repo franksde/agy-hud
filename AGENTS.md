@@ -43,6 +43,8 @@ The command points either at `<plugin-root>/hooks/status-line.sh` (`hooks\status
 
 ```sh
 cp dist/agy-hud.js <plugin-root>/dist/agy-hud.js
+# Required for Bun wiring.
+cp bunfig.toml <plugin-root>/bunfig.toml
 node <plugin-root>/dist/agy-hud.js version    # must report the version you just built
 node <plugin-root>/dist/agy-hud.js statusline < testdata/statusline_payload.json
 ```
@@ -191,7 +193,7 @@ quota moving in the HUD during a long task. Lengthening its TTL trades away exac
 pauses screen refreshes while nothing on screen changes, and an idle session measured no status-line
 call at all over 90 s.
 
-From Antigravity CLI 1.2.2 on (verified on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5 and 1.5.14), the `agy` loopback server answers `GetUserStatus`
+From Antigravity CLI 1.2.2 on (verified on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5 and 1.5.14), the interactive `agy` loopback server answers `GetUserStatus`
 with `401 missing CSRF token`, and nothing the CLI hands a plugin carries that token: not the
 status-line environment, not hook environments or hook stdin (both measured 2026-09-25). The refusal
 is recorded per CLI version in `<cache>.auth-rejected.json`, and refreshes for that version run the
@@ -228,7 +230,7 @@ Make each probe cheaper rather than rarer. Since 0.1.9, a credential-free `.serv
 reuse a loopback port after a targeted `ps` check verifies the same PID, start time and executable.
 Hints expire after five minutes; failed or malformed replies fall back to `ps auxww` / `lsof`
 discovery in the same refresh. Do not cache legacy CSRF tokens or relax this identity check.
-Discovery and hint validation skip `agy acp`, since an editor may run it under a different account.
+Discovery and hint validation skip `agy acp`, which can answer without a token and may run under a different account.
 Only the first argument identifies the `acp` subcommand, since later arguments can contain prompt text such as `agy -i fix acp bug`.
 
 ## The Hook Finds Node Itself

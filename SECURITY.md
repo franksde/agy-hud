@@ -4,17 +4,19 @@ Please do not report secrets, raw Antigravity probe payloads, cookies, CSRF toke
 
 For sensitive reports, use a private disclosure channel provided by the project maintainers.
 
-`agy-hud statusline` renders only sanitized HUD fields from stdin plus local config/cache files. If the quota cache is stale or missing, it may start a detached background refresh that contacts only the local Antigravity loopback server. On Antigravity CLI 1.2.2+, which refuses that request, the refresh instead runs the official read-only `agy -p /usage` command: agy then talks to Google with your own sign-in, as it always does, and agy-hud itself makes no network request. Its output is parsed for quota buckets only, and its error text is never printed.
+`agy-hud statusline` renders only sanitized HUD fields from stdin plus local config/cache files. If the quota cache is stale or missing, it may start a detached background refresh that contacts only the local Antigravity loopback server. When the interactive loopback server refuses the request (Antigravity CLI 1.2.2+), the refresh instead runs the official read-only `agy -p /usage` command: agy then talks to Google with your own sign-in, as it always does, and agy-hud itself makes no network request. Its output is parsed for quota buckets only, and its error text is never printed. Discovery and hint reuse skip `agy acp` servers, which can answer without a token and may belong to another account.
 
 `hooks/status-line.sh` starts that renderer with `node`. When `node` is not on `PATH`, the hook reads directory names under the usual version-manager locations in your home directory and the Homebrew prefix, plus nvm's alias files and nodenv's `version` file, to find one. It uses shell builtins only, writes nothing, and runs no program other than the Node it finds. Inside the `agy -p /usage` run that a quota refresh starts (`AGY_HUD_NESTED=1`, for CLI 1.2.2–1.4.6 where `-p` still invokes custom status-line commands; CLI 1.4.7+ no longer runs them in print mode), it reads and discards its input and exits without starting Node. On Windows, `hooks/status-line.cmd` does the same for the nested run, and otherwise looks up `node.exe` in the `PATH` directories alone and starts it. It names every other program by its full path, so unlike a bare command in `cmd.exe` it does not run a program from the current directory, which is your workspace, unless `PATH` itself lists that directory as `.` or another relative entry.
 
-`agy-hud doctor` reads local files and runs one program, `agy plugin list --json`, to find the installed copy of the plugin. Neither is sent anywhere.
+The optional token line reads counts, timings and the model name from the conversation database in read-only mode. SQLite may update an existing `-shm` shared index while the conversation database is open. agy-hud saves no token data.
+
+`agy-hud doctor` reads local files and runs `agy plugin list --json` to find the installed copy of the plugin. On Linux it also runs `fc-list` for font discovery. Doctor sends no data.
 
 ## Local Files
 
 `agy-hud` writes local files under its cache directory (`$XDG_CACHE_HOME/agy-hud/`, or `$HOME/.cache/agy-hud/`):
 
-- `quota_cache.json` holds a masked email, the plan name, and per-model quota; after a `/usage` refresh it holds only the quota buckets (remaining fraction and reset time per window) and a timestamp.
+- `quota_cache.json` holds a masked email, the plan name, and per-model quota; after a `/usage` refresh it holds only the quota buckets (remaining fraction or absolute amount with reset time, or disabled status per window) and a timestamp.
 - `quota_cache.json.statusline.json` holds the current conversation id and agent state, used to debounce refreshes.
 - `quota_cache.json.server.json` is an optional discovery hint containing only a PID, loopback port, process start time/executable path and discovery timestamp. No CSRF token or credential is cached; reuse requires the same live `agy` process identity and a hint younger than five minutes.
 - `quota_cache.json.auth-rejected.json` records that the loopback server refused the probe for a CLI version, plus the `/usage` failure backoff. It holds a version string and timestamps only.

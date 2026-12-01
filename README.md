@@ -150,7 +150,7 @@ For field formatting, CLI version minimums, token line behavior, and Antigravity
 
 On each redraw, `statusline` reads the JSON payload from Antigravity CLI on stdin, combines it with local config and cache files, and prints the HUD.
 
-On CLI 1.0.8 and newer, `agy-hud` reads the official 5-hour and weekly quota fields from the payload first and shows live reset countdowns. When a payload bucket lags behind recent usage, a fresh local cache supplies the newer reading. On CLI 1.1.x and earlier, quota refreshes query the local loopback server directly. On CLI 1.2.2 and newer the loopback server refuses requests without a CSRF token, and on Windows agy-hud does not probe it. In both cases refreshes run `agy -p /usage --output-format json` in the background instead. See [Quota cache](#quota-cache) for bucket and merge rules.
+On CLI 1.0.8 and newer, `agy-hud` reads the official 5-hour and weekly quota fields from the payload first and shows live reset countdowns. When a payload bucket lags behind recent usage, a fresh local cache supplies the newer reading. On CLI 1.1.x and earlier, quota refreshes query the local loopback server directly. On CLI 1.2.2 and newer the interactive CLI’s loopback server refuses requests without a CSRF token, and on Windows agy-hud does not probe it. In both cases refreshes run `agy -p /usage --output-format json` in the background instead. See [Quota cache](#quota-cache) for bucket and merge rules.
 
 Background refreshes only fire when Antigravity CLI redraws the status line, never while a session is genuinely idle. The `/usage` fallback runs at most once every 60 seconds while active or just settled, and once every 5 minutes when idle, protected by a global lock and exponential backoff on failures.
 
@@ -162,7 +162,7 @@ Background refreshes only fire when Antigravity CLI redraws the status line, nev
 - Quota refreshes contact only local loopback services or run the official `agy -p /usage` command, which uses your existing `agy` sign-in. `agy-hud` makes no network requests of its own, never stores loopback CSRF tokens, and never prints tokens, cookies, raw probe replies, or `/usage` error text.
 - The renderer never prints emails, session IDs, conversation IDs, transcript paths, tokens, CSRF values, cookies, keys, or full workspace paths. Git branch detection reads `.git/HEAD` directly without running `git`.
 - When `node` is not on `PATH`, `hooks/status-line.sh` reads only version-manager directory names, nvm aliases, and the nodenv `version` file. It writes nothing and launches only that Node binary.
-- `doctor` reads local files and runs only `agy plugin list --json`. It writes and sends nothing. Plain `doctor` output abbreviates home paths to `~/…` so you can paste it in issues, while `doctor --json` keeps absolute paths for local agents and should be reviewed before sharing.
+- `doctor` reads local files and runs `agy plugin list --json` and, on Linux, `fc-list` for font discovery. It writes and sends nothing. Plain `doctor` output abbreviates home paths to `~/…` so you can paste it in issues, while `doctor --json` keeps absolute paths for local agents and should be reviewed before sharing.
 - `show_tokens` and `show_token_speed` open `~/.gemini/antigravity-cli/conversations/<id>.db` read-only, using Bun or a Node version that honors read-only `node:sqlite`. While the CLI has the database open, its `-wal` and `-shm` files exist and a plain read-only open is used. SQLite may update the existing `-shm` shared index, including its modification time and bytes, while leaving the database and `-wal` contents unchanged. Once the CLI closes the database, about 30 seconds after a turn, SQLite opens it with `immutable=1` without changing or creating files. On Node that needs 22.15+, 23.10+ or 24+, and older supported Node versions hide the line until the next turn. If the CLI closes the database in the instant between that check and the end of a plain read, SQLite leaves the two files in place, until the CLI next uses and closes that database; no data is lost. They decode only token counts, timings and the model's name in `gen_metadata`, and never read message content. `agy-hud` saves no token data.
 - Do not paste raw probe payloads, logs, cookies, tokens, emails, or local paths into issues or pull requests.
 
@@ -284,7 +284,7 @@ GitHub releases publish a single platform-independent plugin archive, `agy-hud.t
 
 ### Quota cache
 
-Disabled buckets are hidden. When the CLI reports an absolute remaining amount, the HUD displays it as `12.5 left`, without a progress bar, with at most two decimals and `M`, `B` or `T` from a million on. Where only one window fits, a used-up amount comes ahead of a percentage.
+Buckets marked `disabled` are hidden. When the CLI reports `remaining_amount` without a usable fraction, the HUD displays it as `12.5 left`, without a progress bar, with at most two decimals and `M`, `B` or `T` from a million on. Where only one window fits, a used-up amount comes ahead of a percentage.
 
 #### Bucket selection
 
@@ -302,7 +302,7 @@ On CLI 1.1.x and earlier, settling from active work to `idle` triggers one synch
 
 Since 0.1.9, `quota_cache.json.server.json` (or `<AGY_HUD_QUOTA_CACHE>.server.json`) stores the loopback server's PID, port, process start time, executable path, and timestamp for 5 minutes. Targeted `ps` checks verify the hint before reuse, avoiding full process scans and `lsof`. Failed or malformed replies fall back to discovery, and legacy CSRF servers are never cached.
 
-From CLI 1.2.2 on, the loopback endpoint returns `401 missing CSRF token`. Windows has neither `ps` nor `lsof`, which finding the loopback server takes, so there `agy-hud` does not probe it and treats it as refused from the start. The 1.2.2+ boundary was measured by [CodexBar](https://github.com/steipete/CodexBar/pull/3685) and verified here on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5, 1.5.1, and 1.5.14; `/usage` output and rendering are verified through 1.5.20. Because the payload lags during turns and idle gaps (measured 25 minutes stale on 1.2.11), `agy-hud` records the refusal per CLI version in `quota_cache.json.auth-rejected.json` (or `<AGY_HUD_QUOTA_CACHE>.auth-rejected.json`). After a CLI update, it retries loopback once and deletes the refusal file on success. Versionless payloads never count as refused, manual `quota refresh` always tries loopback first, and other loopback errors never trigger the fallback.
+From CLI 1.2.2 on, the interactive CLI’s loopback endpoint returns `401 missing CSRF token`. An `agy acp` process started by an editor or another host can answer without a token and may belong to another account. `agy-hud` skips it and uses `/usage` when the interactive endpoint refuses the probe. Windows has neither `ps` nor `lsof`, which finding the loopback server takes, so there `agy-hud` does not probe it and treats it as refused from the start. The 1.2.2+ boundary was measured by [CodexBar](https://github.com/steipete/CodexBar/pull/3685) and verified here on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5, 1.5.1, and 1.5.14; `/usage` output and rendering are verified through 1.5.21. Because the payload lags during turns and idle gaps (measured 25 minutes stale on 1.2.11), `agy-hud` records the refusal per CLI version in `quota_cache.json.auth-rejected.json` (or `<AGY_HUD_QUOTA_CACHE>.auth-rejected.json`). After a CLI update, it retries loopback once and deletes the refusal file on success. Versionless payloads never count as refused, manual `quota refresh` always tries loopback first, and other loopback errors never trigger the fallback.
 
 When loopback is refused, `agy-hud` refreshes only in the background by running read-only `agy -p /usage --output-format json`. It spends no quota or tokens, taking about 7 seconds wall time, 1 second of CPU, and 160 MB of transient memory. Runs are paced to 60 seconds while active or just settled and 5 minutes when idle, coordinated by an owner-tagged global lock that another run can take over after 2 minutes. Failure backoff doubles from 60 seconds up to 10 minutes.
 
@@ -316,12 +316,14 @@ When upgrading from pre-0.1.8 versions, `agy-hud` reads the legacy cache at `$HO
 
 #### Payload and `/usage` cache merge rules
 
-These rules apply independently to the 5-hour and weekly windows:
+These percentage rules apply independently to the 5-hour and weekly windows:
 
 - An expired positive `reset_time` is ignored on the cache side. On the payload side, it yields to a live cache. For an untouched sentinel cache, that replacement happens only when the cache's query-start `timestamp` falls between the ended window's `reset_time` and now.
 - Untouched cached buckets at `100%` carrying Unix epoch 0 (`1970-01-01T00:00:00Z`, CLI 1.5.15+) or Go zero time (`0001-01-01T00:00:00Z`) stay live at `100%` without a countdown. Consumed buckets carrying only a sentinel timestamp are dropped on the cache side and yield to a live cache on the payload side.
 - When both readings are live and consumed (under `100%`), and the payload's positive `reset_time` is more than 60 seconds later than the cache's, the payload wins to reflect a mid-window server reset. The reverse never overrides, so a shared cache from another account cannot raise the active account's reading.
 - Otherwise, both live readings belong to the same window and the lower remaining fraction wins. Because untouched `reset_time` floats or sits at epoch 0, a post-reset `100%` reading does not override a lower live reading until the old window expires or the cache refreshes.
+
+A payload bucket marked `disabled` stays hidden even when the cache has a reading. A cached disabled bucket cannot override a live payload reading. For two live absolute amounts, the lower amount wins unless the payload reset is more than 60 seconds later or the payload has a reset time or live countdown and the cache has only a sentinel reset. When one live reading is an amount and the other a percentage, the payload wins. An expired payload window can yield to a live cache, subject to the timestamp check above for sentinel resets.
 
 Loopback cache JSON shape:
 
@@ -356,7 +358,7 @@ Loopback cache JSON shape:
 
 #### CLI version history and wiring
 
-- Install, wiring, rendering, and `/usage` fallback are verified through Antigravity CLI 1.5.20. Loopback probing is verified through 1.1.26 and refused from 1.2.2 on.
+- Install, wiring, rendering, and `/usage` fallback are verified through Antigravity CLI 1.5.21. Loopback probing is verified through 1.1.26, and the interactive endpoint refuses it from 1.2.2 on.
 - `agy-hud` 0.1.8 and newer wire the HUD through `/statusline` and drop the legacy `components` hook, which CLI 1.1.x ignores. On CLI 1.0.x, stay on `agy-hud` 0.1.7 or update the CLI.
 - If your HUD disappeared after updating CLI to 1.1.x because no install hook wrote `statusLine.command`, install the latest archive and run `/statusline` once.
 - On CLI 1.3.4 and newer, `doctor` compares `statusLine.command` against the `agy plugin install` copy and warns when they differ.

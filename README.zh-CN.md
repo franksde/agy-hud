@@ -150,7 +150,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 
 每次重绘时,`statusline` 从标准输入读取 Antigravity CLI 传来的 JSON payload,结合本地配置和缓存渲染出状态栏。
 
-在 CLI 1.0.8 及更高版本上,`agy-hud` 优先读取 payload 中的官方 5 小时和周配额字段,并显示实时重置倒计时。当 payload 里的配额桶落后于最新消耗时,新鲜的本地缓存会补上更新后的读数。CLI 1.1.x 及更早版本直接查询本地 loopback 服务来刷新缓存;CLI 1.2.2 起,loopback 会因缺少 CSRF token 拒答;Windows 上 agy-hud 不探测 loopback。这两种情况下,刷新改为在后台执行 `agy -p /usage --output-format json`。配额桶选择与合并规则见[配额缓存](#配额缓存)。
+在 CLI 1.0.8 及更高版本上,`agy-hud` 优先读取 payload 中的官方 5 小时和周配额字段,并显示实时重置倒计时。当 payload 里的配额桶落后于最新消耗时,新鲜的本地缓存会补上更新后的读数。CLI 1.1.x 及更早版本直接查询本地 loopback 服务来刷新缓存;CLI 1.2.2 起,交互式 CLI 的 loopback 会因缺少 CSRF token 拒答;Windows 上 agy-hud 不探测 loopback。这两种情况下,刷新改为在后台执行 `agy -p /usage --output-format json`。配额桶选择与合并规则见[配额缓存](#配额缓存)。
 
 后台刷新只在 Antigravity CLI 重绘状态栏时触发,真正空闲时不会运行。`/usage` 回退在活跃或刚结束时最多每 60 秒执行一次,空闲时最多每 5 分钟执行一次,通过全局锁防止并发,失败时按指数退避。
 
@@ -162,7 +162,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 - 配额刷新只连接本机 loopback 服务,或运行官方的 `agy -p /usage` 命令(由 `agy` 使用你自己的登录态访问 Google)。`agy-hud` 自身不发网络请求,不保存 loopback CSRF token,也不打印 token、cookie、原始探测响应或 `/usage` 错误文本。
 - 渲染器不会输出邮箱、session ID、会话 ID、transcript 路径、token、CSRF 值、cookie、密钥或完整工作区路径。获取 git 分支时直接读取 `.git/HEAD`,不调用 `git`。
 - `PATH` 里找不到 `node` 时,`hooks/status-line.sh` 只读取版本管理器目录名、nvm alias 和 nodenv `version` 文件。它不写磁盘,也不启动该 Node 之外的程序。
-- `doctor` 只读取本地文件并运行 `agy plugin list --json`,不写文件也不外传数据。普通 `doctor` 输出会把家目录缩写为 `~/…` 以便贴进 issue;`doctor --json` 保留绝对路径供同机 agent 使用,对外分享前请先检查。
+- `doctor` 读取本地文件并运行 `agy plugin list --json`,在 Linux 上还会运行 `fc-list` 查找字体,不写文件也不外传数据。普通 `doctor` 输出会把家目录缩写为 `~/…` 以便贴进 issue;`doctor --json` 保留绝对路径供同机 agent 使用,对外分享前请先检查。
 - `show_tokens` 和 `show_token_speed` 通过 Bun 或支持只读 `node:sqlite` 的 Node，以只读方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`。CLI 开着数据库时，`-wal` 和 `-shm` 文件都在，SQLite 以普通只读方式打开，可能更新已有 `-shm` 共享索引的修改时间和字节，主库和 `-wal` 的内容保持不变。回合结束约 30 秒后 CLI 会关闭数据库，这时用 SQLite 的 `immutable=1` 打开，读取不会修改或创建文件。使用 Node 时，后一种情况需要 Node 22.15+、23.10+ 或 24+，更早的受支持 Node 版本会把这一行隐藏到下一轮。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。它们只解码 `gen_metadata` 中的 token 数、耗时和模型名，不读消息正文。`agy-hud` 不保存 token 数据。
 - 请勿在 issue 或 PR 中粘贴原始 probe 负载、日志、cookie、token、邮箱或本机路径。
 
@@ -284,7 +284,7 @@ GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,�
 
 ### 配额缓存
 
-已禁用的配额桶会隐藏。CLI 提供绝对余量时，HUD 会显示 `12.5 left` 这样的数值，省略进度条，最多保留两位小数，从一百万起用 `M`、`B`、`T` 缩写。只放得下一个窗口时，已耗尽的绝对余量优先于百分比显示。
+标为 `disabled` 的配额桶会隐藏。CLI 提供 `remaining_amount` 且没有可用的比例时，HUD 会显示 `12.5 left` 这样的数值，省略进度条，最多保留两位小数，从一百万起用 `M`、`B`、`T` 缩写。只放得下一个窗口时，已耗尽的绝对余量优先于百分比显示。
 
 #### 配额桶选择
 
@@ -302,7 +302,7 @@ CLI 1.5.15 上当前的 Pro 和 Ultra 套餐已将 Gemini 4 Argon 并入共享 G
 
 从 0.1.9 起,`quota_cache.json.server.json`(或 `<AGY_HUD_QUOTA_CACHE>.server.json`)会缓存 loopback 服务的 PID、端口、进程启动时间、可执行路径和发现时间,有效期 5 分钟。复用前会用定向 `ps` 校验进程身份,从而跳过全量进程扫描和 `lsof`。校验失败或响应异常时自动回退到全量发现,需要 CSRF 的旧服务不会被缓存。
 
-从 CLI 1.2.2 起,loopback 接口会返回 `401 missing CSRF token`。Windows 没有查找 loopback 服务器所需的 `ps` 和 `lsof`,所以 `agy-hud` 在 Windows 上不探测它,一开始就按被拒绝处理。1.2.2+ 的边界由 [CodexBar](https://github.com/steipete/CodexBar/pull/3685) 测得,本项目在 1.2.11、1.2.14、1.2.16、1.3.5、1.4.5、1.5.1 和 1.5.14 上验证了拒答,并验证 `/usage` 输出与渲染至 1.5.20。由于 payload 在轮次内和空闲后会滞后(在 1.2.11 上实测落后过 25 分钟),`agy-hud` 会按 CLI 版本把拒答记入 `quota_cache.json.auth-rejected.json`(或 `<AGY_HUD_QUOTA_CACHE>.auth-rejected.json`)。CLI 升级后会重试一次 loopback,成功就删除该文件。没有版本号的 payload 不计为拒答,手动执行 `quota refresh` 始终先试 loopback,其他类型的 loopback 错误不会触发回退。
+从 CLI 1.2.2 起,交互式 CLI 的 loopback 接口会返回 `401 missing CSRF token`。编辑器等宿主启动的 `agy acp` 可以免 token 应答,但可能属于另一个账号。`agy-hud` 会跳过它,在交互式接口拒绝探测时改用 `/usage`。Windows 没有查找 loopback 服务器所需的 `ps` 和 `lsof`,所以 `agy-hud` 在 Windows 上不探测它,一开始就按被拒绝处理。1.2.2+ 的边界由 [CodexBar](https://github.com/steipete/CodexBar/pull/3685) 测得,本项目在 1.2.11、1.2.14、1.2.16、1.3.5、1.4.5、1.5.1 和 1.5.14 上验证了拒答,并验证 `/usage` 输出与渲染至 1.5.21。由于 payload 在轮次内和空闲后会滞后(在 1.2.11 上实测落后过 25 分钟),`agy-hud` 会按 CLI 版本把拒答记入 `quota_cache.json.auth-rejected.json`(或 `<AGY_HUD_QUOTA_CACHE>.auth-rejected.json`)。CLI 升级后会重试一次 loopback,成功就删除该文件。没有版本号的 payload 不计为拒答,手动执行 `quota refresh` 始终先试 loopback,其他类型的 loopback 错误不会触发回退。
 
 loopback 被拒后,`agy-hud` 仅在后台运行只读的 `agy -p /usage --output-format json` 来刷新。该命令不消耗配额或 token,大约耗时 7 秒、约 1 秒 CPU 和约 160 MB 瞬时内存。刷新节流为活跃或刚结束时每 60 秒一次、空闲时每 5 分钟一次,由带持有者标记的全局锁防并发,超过 2 分钟允许接管。连续失败时退避间隔从 60 秒翻倍至 10 分钟。
 
@@ -316,12 +316,14 @@ loopback 被拒后,`agy-hud` 仅在后台运行只读的 `agy -p /usage --output
 
 #### Payload 与 `/usage` 缓存合并规则
 
-以下规则分别应用于 5 小时和周窗口:
+以下百分比规则分别应用于 5 小时和周窗口:
 
 - 已过期的正 `reset_time` 在缓存侧会被忽略。在 payload 侧,只要存在有效缓存就会让位;如果该缓存是带占位时间戳的未消耗桶,则还要求缓存的查询开始时间 `timestamp` 落在已结束窗口的 `reset_time` 与当前时间之间。
 - 未消耗的 `100%` 缓存桶如果携带 Unix epoch 0(`1970-01-01T00:00:00Z`,CLI 1.5.15+)或 Go 零时间(`0001-01-01T00:00:00Z`),会保留为有效的 `100%` 读数且不显示倒计时。已消耗桶如果只带占位时间戳,在缓存侧会被丢弃,在 payload 侧会让位给有效缓存。
 - 当两边都有效且有消耗(低于 `100%`),并且 payload 的正 `reset_time` 晚于缓存超过 60 秒时,说明服务端中途做了重置,此时采用 payload。反方向绝不覆盖,防止其他账号留下的共享缓存抬高当前账号的余量显示。
 - 其余情况下两边有效读数属于同一窗口,取剩余更低的一方。因为未消耗桶的 `reset_time` 会随查询浮动或停在 epoch 0,重置后刚回到 `100%` 的读数不会在旧窗口过期或缓存刷新前盖掉更低的有效读数。
+
+payload 标为 `disabled` 的桶即使有缓存读数也会隐藏。缓存中的禁用状态不会覆盖 payload 的有效读数。两边都是有效绝对余量时取较低值,但如果 payload 的重置时间晚于缓存超过 60 秒,或 payload 有重置时间或有效倒计时而缓存只有占位时间戳,则采用 payload。两边有效读数分别为绝对余量和百分比时,采用 payload。已过期的 payload 窗口可以让位给有效缓存,带占位时间戳的缓存仍需满足上面的时间检查。
 
 Loopback 缓存 JSON 结构:
 
@@ -356,7 +358,7 @@ Loopback 缓存 JSON 结构:
 
 #### CLI 版本历史与接线方式
 
-- 安装、接线、渲染和 `/usage` 回退均已验证至 Antigravity CLI 1.5.20。loopback 探测验证至 1.1.26,从 1.2.2 起被拒绝。
+- 安装、接线、渲染和 `/usage` 回退均已验证至 Antigravity CLI 1.5.21。loopback 探测验证至 1.1.26,从 1.2.2 起交互式接口拒绝探测。
 - `agy-hud` 0.1.8 及更高版本通过 `/statusline` 接线,移除了 CLI 1.1.x 不再识别的旧版 `components` hook。如果还在使用 CLI 1.0.x,请留在 `agy-hud` 0.1.7 或升级 CLI。
 - 如果将 CLI 升级到 1.1.x 后 HUD 消失(因为不再有写 `statusLine.command` 的 install hook),安装最新归档包后执行一次 `/statusline` 即可恢复。
 - 在 CLI 1.3.4 及更高版本上,`doctor` 会对比 `statusLine.command` 与 `agy plugin install` 安装的副本,不一致时会给出警告。
