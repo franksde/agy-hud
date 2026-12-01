@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Bun can run the HUD in place of Node (1.4+ recommended): `/statusline` starts the same bundle with `bun --config=<plugin-root>/bunfig.toml`. The release archive now carries that `bunfig.toml`, which keeps a workspace's `.env` files and `bunfig.toml` preloads out of the HUD and its background refresh. Nothing changes for installs wired to the hook or to Node. Median start-up was 42 ms on Bun 1.4.0 and 62 ms on Node 24.22.1 (macOS, Antigravity CLI 1.5.20). On macOS, Bun 1.0.36, 1.1.45, 1.2.23, 1.3.14, 1.4.0 and 1.4.5 all rendered the HUD and left the conversation database untouched; before 1.4 there is no `node:sqlite`, so the token line is omitted, and before 1.3.3 the workspace's `.env` is still loaded. Not run on Windows, and CI does not run Bun.
+- `doctor` reports the Bun version it runs on (`bunVersion` in `--json`), recommends 1.4+ on an older one, and prints the Bun wiring command when Bun runs it.
+- `statuslineRunsInstalled` is decided by the bundle or hook the command runs. Any path under the installed root used to be enough, so a Bun command with the installed `bunfig.toml` and an old bundle would have passed as current.
+- The token line's speed is now the decode speed: output ÷ generation time, without TTFT. Dividing by TTFT + generation counted the wait for the first token, so a 440-token reply that took 5.3 s to start and 3.9 s to write read 48 tok/s; it now reads 114. In 13 streamed replies of 270 tokens or more (Gemini 4 Neon, Hydrogen and Carbon, Claude Sonnet 5.5) it was 0.81–1.35 times the speed measured from the text as it arrived, against 0.35–0.79 before. A reply generated in under 2 s shows the same model's latest timed speed in the conversation instead, or none.
+- The model name falls back to the payload's `model.effort` when the display name carries no effort level.
+- Quota buckets the CLI marks `disabled` are hidden. A bucket with an absolute `remaining_amount` instead of a fraction shows as `12.5 left` without a bar, with at most two decimals and `M`, `B` or `T` from a million on. Where only one window fits, a used-up amount is shown ahead of a percentage. Neither bucket kind was present on the account used for testing, so these rest on constructed payloads.
+
 ## 0.1.20 — 2026-11-29
 
 - Added an optional token line (#20, by @Samael-Z): `Tokens 100k [in 83k (96% cached) · out 17k] │ TTFT 3.9s │ 104 tok/s`, on a third line in multiline mode and shortened to `Tokens 100k (96% hit)` on a narrow terminal and the single line. `show_tokens` turns on the counts and cache hit rate, `show_token_speed` the latest response's time to first token and output speed. Both are off by default and need Node 22.13+ or 23.4+; on an older Node only this line is left out.

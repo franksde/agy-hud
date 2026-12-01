@@ -1394,6 +1394,19 @@ test("a loopback failure other than a rejection does not fall back to /usage", a
   assert.deepEqual(result.calls, { loopback: 1, usage: 0 });
 });
 
+test("quota refresh prints absolute amounts the way the HUD does", async () => {
+  const fixture = homeFixture();
+  let out = "";
+  const code = await runInHome(fixture, () => runCli(["quota", "refresh"], {
+    stdout: chunk => { out += chunk; },
+    stderr: () => {},
+    refreshQuota: async () => rejected,
+    usageQuota: async () => ({ ok: true, quota: { "gemini-5h": { remaining_amount: 0.1 + 0.2, reset_time: "2099-01-01T00:00:00Z" } } })
+  }));
+  assert.equal(code, 0);
+  assert.match(out, /gemini-5h 0\.3 left/);
+});
+
 test("quota refresh stamps the /usage cache with the query start time, not the later write time", async () => {
   const fixture = homeFixture();
   let duringQueryMs = 0;

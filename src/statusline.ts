@@ -1,6 +1,6 @@
 import { Config } from "./config";
 import { truncateColumns, visibleLen } from "./ansi";
-import { Cache, CachedQuotaBucket, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent, validQuotaAmount } from "./quota";
+import { Cache, CachedQuotaBucket, formatQuotaAmount, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent, validQuotaAmount } from "./quota";
 import type { TokenMetrics } from "./tokenMetrics";
 import path from "node:path";
 
@@ -90,7 +90,7 @@ export function shortModelName(display: string, effort?: string): string {
   short = short.split(")").join("");
   short = short.split("Medium").join("Med");
   short = short.trim().split(/\s+/).filter(Boolean).join(" ");
-  const suffix = effort !== undefined && !/(?:^|[\s_-])(?:low|med(?:ium)?|(?:extra[ -]?)?high|x[ -]?high|max|extra)$/i.test(short)
+  const suffix = short !== "" && effort !== undefined && !/(?:^|[\s_-])(?:low|med(?:ium)?|(?:extra[ -]?)?high|x[ -]?high|max|extra)$/i.test(short)
     ? effortLabels.get(effort) : undefined;
   const nameWidth = suffix === undefined ? 18 : 17 - suffix.length;
   if (visibleLen(short) > nameWidth) {
@@ -421,9 +421,10 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
     if ((!fractionValid && !validQuotaAmount(amount)) || !Number.isFinite(reset)) {
       continue;
     }
+    const reading = { ...(fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }), reset_time: bucket.reset_time };
     if (isUnsetResetTime(reset)) {
-      if (remaining === 1 || (!fractionValid && validQuotaAmount(amount) && cacheIsFresh(cache, now))) {
-        live[key] = bucket;
+      if (remaining === 1 || (!fractionValid && cacheIsFresh(cache, now))) {
+        live[key] = reading;
       }
       continue;
     }
@@ -431,11 +432,7 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
       continue;
     }
     // A countdown from now, so a cached window reads like one straight from the payload.
-    live[key] = {
-      ...(fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }),
-      reset_time: bucket.reset_time,
-      reset_in_seconds: Math.trunc((reset - now.getTime()) / 1000)
-    };
+    live[key] = { ...reading, reset_in_seconds: Math.trunc((reset - now.getTime()) / 1000) };
   }
   return Object.keys(live).length > 0 ? live : null;
 }
@@ -449,7 +446,8 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
 // (e.g. after a mid-window server reset), the payload wins; a cache with a later reset_time and
 // higher remaining fraction never raises a live payload, because the shared /usage cache carries no
 // account identity across account switches. Otherwise two live readings are the same window, and the
-// lower remainder wins.
+// lower remainder wins. Absolute amounts follow the same rules, but a live amount and a live percentage
+// cannot be compared, so there the payload stands.
 function mergeQuotaBuckets(
   official: Record<string, OfficialQuotaBucket>,
   cached: Record<string, OfficialQuotaBucket>,
@@ -459,18 +457,20 @@ function mergeQuotaBuckets(
   const merged: Record<string, OfficialQuotaBucket> = { ...official };
   for (const [key, fromCache] of Object.entries(cached)) {
     const fromPayload = Object.prototype.hasOwnProperty.call(official, key) ? official[key] : undefined;
-    // A live disabled state or absolute reading cannot be replaced using a cached percentage.
-    // A cached disabled state also cannot overrule a live reading from the active account.
+    // A disabled state in the payload stands, and a cached one cannot overrule a reading from the
+    // active account.
     if (fromPayload && (fromPayload.disabled === true || fromCache.disabled === true)) {
       continue;
     }
-    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction)) {
-      if (!validQuotaAmount(fromPayload?.remaining_amount)) merged[key] = fromCache;
+    const payloadAmount = absoluteReading(fromPayload);
+    const cacheAmount = absoluteReading(fromCache);
+    if (!fromPayload || (!Number.isFinite(fromPayload.remaining_fraction) && payloadAmount === undefined)) {
+      merged[key] = fromCache;
       continue;
     }
-    if (validQuotaAmount(fromCache.remaining_amount)) continue;
-    const payloadRemaining = fromPayload.remaining_fraction ?? 1;
-    const cacheRemaining = fromCache.remaining_fraction ?? 1;
+    const percentages = payloadAmount === undefined && cacheAmount === undefined;
+    const payloadRemaining = payloadAmount ?? fromPayload.remaining_fraction ?? 1;
+    const cacheRemaining = cacheAmount ?? fromCache.remaining_fraction ?? 1;
     const payloadReset = typeof fromPayload.reset_time === "string" ? Date.parse(fromPayload.reset_time) : Number.NaN;
     const cacheReset = typeof fromCache.reset_time === "string" ? Date.parse(fromCache.reset_time) : Number.NaN;
     const payloadUnset = isUnsetResetTime(payloadReset);
@@ -478,7 +478,7 @@ function mergeQuotaBuckets(
     const payloadHasReset = Number.isFinite(payloadReset) && payloadReset > 0;
     const cacheHasReset = Number.isFinite(cacheReset) && cacheReset > 0;
 
-    if (payloadRemaining < 1 && payloadUnset && !payloadHasLiveSeconds) {
+    if (percentages && payloadRemaining < 1 && payloadUnset && !payloadHasLiveSeconds) {
       if (cacheHasReset) {
         merged[key] = fromCache;
       }
@@ -498,7 +498,14 @@ function mergeQuotaBuckets(
       continue;
     }
 
-    if (payloadRemaining < 1 && cacheRemaining < 1 && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
+    // Two live readings of different kinds cannot be compared, so the payload stands.
+    if ((payloadAmount === undefined) !== (cacheAmount === undefined)) {
+      continue;
+    }
+
+    // An amount does not tell whether its window is consumed, so the later window wins on its reset alone.
+    const bothConsumed = !percentages || (payloadRemaining < 1 && cacheRemaining < 1);
+    if (bothConsumed && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
       continue;
     }
 
@@ -509,6 +516,11 @@ function mergeQuotaBuckets(
     }
   }
   return merged;
+}
+
+// The amount a bucket is read by: a fraction, where there is one, comes first.
+function absoluteReading(bucket: OfficialQuotaBucket | undefined): number | undefined {
+  return bucket && !Number.isFinite(bucket.remaining_fraction) && validQuotaAmount(bucket.remaining_amount) ? bucket.remaining_amount : undefined;
 }
 
 function cacheIsFresh(cache: Cache | null | undefined, now: Date): boolean {
@@ -581,9 +593,11 @@ function mergeFreshCacheQuota(official: QuotaDisplay, cache: QuotaDisplay): Quot
 }
 
 function quotaDisplay(windows: QuotaWindowDisplay[]): QuotaDisplay {
+  // A used-up amount counts as fully used; any other amount has no scale to compare with a percentage.
+  const used = (window: QuotaWindowDisplay) => window.remainingAmount === 0 ? 100 : window.usagePct ?? -1;
   let selected = windows[0] ?? null;
   for (const window of windows.slice(1)) {
-    if (window.usagePct !== undefined && window.usagePct > (selected?.usagePct ?? -1)) {
+    if (used(window) > used(selected)) {
       selected = window;
     }
   }
@@ -698,7 +712,7 @@ function quotaBar(config: Config, window: QuotaWindowDisplay, withBar: boolean, 
 }
 
 function usageValue(config: Config, window: QuotaWindowDisplay, inline = false): string {
-  if (window.remainingAmount !== undefined) return `${window.remainingAmount} left`;
+  if (window.remainingAmount !== undefined) return `${formatQuotaAmount(window.remainingAmount)} left`;
   if (config.usageValue === "remaining") {
     return `${formatInt(100 - window.usagePct)}%${inline ? "" : " left"}`;
   }

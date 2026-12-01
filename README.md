@@ -21,7 +21,7 @@ On narrow terminals, lower-priority segments drop in order so the bar still fits
 
 ## For AI Agents
 
-1. Check for an existing install by reading `statusLine.command` in `~/.gemini/antigravity-cli/settings.json`. If it already points to agy-hud, follow [Upgrade](#upgrade) and keep the user's runtime choice unless they ask to switch. For a new install, check `node --version` and `bun --version` and ask which runtime the user wants. If neither meets the requirements, let the user choose and install [Node.js](https://nodejs.org/en/download) or [Bun](https://bun.com/docs/installation) (faster startup). Wait until their chosen runtime is available. Never install either runtime on the user's behalf.
+1. Check for an existing install by reading `statusLine.command` in `~/.gemini/antigravity-cli/settings.json`. If it already points to agy-hud, follow [Upgrade](#upgrade) and keep the user's runtime choice unless they ask to switch. For a new install, check `node --version` and `bun --version` and ask which runtime the user wants. If neither is available, let the user choose and install [Node.js](https://nodejs.org/en/download) or [Bun](https://bun.com/docs/installation) (faster startup). Wait until their chosen runtime is available. Never install either runtime on the user's behalf.
 2. For a new install, show both previews below and let the user choose a starting point. Explain the elements: model and plan, folder, branch, agent state, session cost, context bar, and quota bars with reset times. The full version adds token detail on the context bar and a third line with the current context split into input and output, cache hit rate, time to first token, and output speed. In the same message, send the icon probe and wait for the reply.
 
    Default:
@@ -29,7 +29,7 @@ On narrow terminals, lower-priority segments drop in order so the bar still fits
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
    ```
-   Full (`context_value: both`, `show_tokens` and `show_token_speed` on; the third line needs Bun 1.4+ or a Node version with read-only SQLite):
+   Full (`context_value: both`, `show_tokens` and `show_token_speed` on; the third line needs a Bun or Node version with read-only `node:sqlite`, such as Bun 1.4):
    ```text
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% (125k/1M) │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
@@ -43,7 +43,7 @@ On narrow terminals, lower-priority segments drop in order so the bar still fits
 
    The probe only counts inside the terminal where the user runs Antigravity CLI. If they read you in a web UI or another terminal, tell them and have them run `doctor` in their CLI terminal after step 5.
 3. If the user sees boxes, `[?]`, or blanks, write `{"show_icons": false}` to `~/.config/agy-hud/config.json` before installing so the first render works. On Windows, use the PowerShell commands in [Icons render as boxes](#icons-render-as-boxes). If `doctor` reports a different `configPath`, edit that file instead. If they want icons, give them the two steps in [Icons render as boxes](#icons-render-as-boxes).
-4. Apply the user's choice. For the full version, merge `"context_value": "both"`, `"show_tokens": true` and `"show_token_speed": true` into the same config file as step 3. If they picked Node, tell them that Node older than 22.13 or 23.0 to 23.3 omits the third line. Also ask whether they want to change `multiline` or `usage_value`.
+4. Apply the user's choice. For the full version, merge `"context_value": "both"`, `"show_tokens": true` and `"show_token_speed": true` into the same config file as step 3. If they picked Node, tell them that Node older than 22.13 or 23.0 to 23.3 omits the third line. If they picked a Bun older than 1.4, tell them the same; they can keep it, 1.4+ is only recommended. Also ask whether they want to change `multiline` or `usage_value`.
 5. Download `https://github.com/franksde/agy-hud/releases/latest/download/agy-hud.tar.gz`, extract it, and run `agy plugin install <extracted-dir>`. Wire [the chosen runtime](#choose-a-runtime). If anything fails, show the error instead of retrying silently.
 6. Run `doctor --json` with the chosen runtime as shown in [CLI commands](#cli-commands), and follow the [Doctor JSON reference](#doctor-json-reference). Plain `doctor` prints the same checks along with the icon probe.
 
@@ -61,7 +61,7 @@ Rules:
 ### Requirements
 
 - Antigravity CLI 1.1.0 or newer.
-- Bun 1.4+ or Node.js 18+ (on Node, the optional token line requires 22.13+ or 23.4+).
+- Bun (1.4+ recommended) or Node.js 18+ (on Node, the optional token line requires 22.13+ or 23.4+).
 - macOS, Linux, or Windows.
 - Optional Nerd Font in your terminal profile for icons; plain text works without one.
 
@@ -96,7 +96,7 @@ Wire the HUD inside Antigravity CLI. On Windows, omit quotes and use 8.3 short p
 /statusline %USERPROFILE%\.gemini\config\plugins\agy-hud\hooks\status-line.cmd
 ```
 
-**Bun** starts the same bundle directly. Use a release that includes `bunfig.toml` or [install from a local build](#install-from-local-path). Find the absolute executable path with `command -v bun` on macOS/Linux or `(Get-Command bun.exe).Source` in PowerShell. Replace the placeholders below with absolute paths. The shipped `bunfig.toml` keeps workspace `.env` files and `bunfig.toml` preloads out of the HUD and its background refresh.
+**Bun** starts the same bundle directly. Use a release that includes `bunfig.toml` or [install from a local build](#install-from-local-path). Find the absolute executable path with `command -v bun` on macOS/Linux or `(Get-Command bun.exe).Source` in PowerShell. Replace the placeholders below with absolute paths. The shipped `bunfig.toml` keeps workspace `.env` files and `bunfig.toml` preloads out of the HUD and its background refresh. Bun 1.4+ is recommended, not required. In tests on macOS, releases from 1.0.36 to 1.4.5 all rendered the HUD, with two differences: those before 1.4 omit the token line, and those before 1.3.3 still load the workspace's `.env`.
 
 ```text
 # macOS / Linux
@@ -274,7 +274,7 @@ GitHub releases publish a single platform-independent plugin archive, `agy-hud.t
 | Field / value | Action |
 | --- | --- |
 | `nodeOk: false` | When using Node, a version below 18 cannot run the HUD. This field describes the runtime running `doctor`. If the Node hook still shows a blank HUD, check [Node is not found](#node-is-not-found). |
-| `bunVersion` | Bun is running `doctor`. Check this field against the Bun 1.4+ requirement. `nodeVersion` then reports Bun's Node compatibility version. |
+| `bunVersion` | Bun is running `doctor`. 1.4+ is recommended; on an older one, tell the user that the token line is omitted. `nodeVersion` then reports Bun's Node compatibility version. |
 | `nodeVersion` | When using Node, the token line needs 22.13+ or 23.4+. Below that, tell the user only the token line is omitted. The line also stays hidden until the first model response. |
 | `statuslineWired: false` | If `statuslineEnabled` is `false`, tell the user to run `/statusline enable`. Otherwise follow [Choose a runtime](#choose-a-runtime). If another tool owns an enabled `statuslineCommand`, report it instead of overwriting. |
 | `showIcons` | Confirms the active icon setting. |
@@ -284,7 +284,7 @@ GitHub releases publish a single platform-independent plugin archive, `agy-hud.t
 
 ### Quota cache
 
-Disabled buckets are hidden. When the CLI reports an absolute remaining amount, the HUD displays it as `12.5 left`, without a progress bar.
+Disabled buckets are hidden. When the CLI reports an absolute remaining amount, the HUD displays it as `12.5 left`, without a progress bar, with at most two decimals and `M`, `B` or `T` from a million on. Where only one window fits, a used-up amount comes ahead of a percentage.
 
 #### Bucket selection
 
@@ -382,4 +382,4 @@ Loopback cache JSON shape:
 - `show_agent_state` renders `agent_state` as `Idle`, `Working`, `Tool`, `Reviewing`, `Thinking`, `Initializing`, `Auth`, or red `Error`.
 - `show_cost` reads CLI 1.1.21+ `cost.total_usd` and places it at the end of the top or single line. Estimated values carry a tilde like `~$0.02`, zero renders as `$0.00`, and values below `$0.001` render as `<$0.001`. Missing, negative, or non-finite values are hidden. It does not add `subagent_usd`, does not compute subscription charges, and is not an invoice.
 - `context_value` uses `total_input_tokens / context_window_size` when token totals exist so a large latest reply does not cause the bar to jump. Dual-window quota shows both reset durations separately, for example `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`.
-- `show_tokens` and `show_token_speed` work on Bun 1.4+ and on Node 22.13+ or 23.4+ through `node:sqlite`. Older Node omits only this line. On Node, showing it while the session is idle needs 22.15+, 23.10+ or 24+. Example output is `Tokens 100k [in 83k (96% cached) · out 17k]` followed by `TTFT 3.9s │ 104 tok/s`. The total is the context after the latest response. `out` is the part the model generated since the last compaction, and `in` is everything else, such as your messages, files and tool results. The percentage is the cache hit rate of the last request, meaning how much of the input it sent was read from the prompt cache (green at 70% or higher, yellow at 30% or higher). With an Orchestrator model the rate and the total jump when it switches between planner and executor, because each model has its own cache and prompt; the line then starts with the model that answered, such as `4 Hydrogen High │ Tokens …`, where the terminal is wide enough. Counts do not add up across requests. The split is worked out from the size of each request, so after a rewind or a mild compaction `out` can read high. The total can be lower than the Context segment, which uses the CLI's own count. Speed divides output tokens (including thinking) by TTFT plus generation time, and sits last so width changes do not shift other segments. A narrow terminal first drops the Orchestrator model, then shortens the counts to `Tokens 100k (96% hit)`, then drops TTFT, then speed. Single-line mode uses that short form with the speed and no TTFT, and drops the speed before the counts. Both options read `~/.gemini/antigravity-cli/conversations/<conversation_id>.db` read-only, write nothing, and appear after the first model response.
+- `show_tokens` and `show_token_speed` work on Bun 1.4+ and on Node 22.13+ or 23.4+ through `node:sqlite`. Older versions of either omit only this line. On Node, showing it while the session is idle needs 22.15+, 23.10+ or 24+. Example output is `Tokens 100k [in 83k (96% cached) · out 17k]` followed by `TTFT 3.9s │ 104 tok/s`. The total is the context after the latest response. `out` is the part the model generated since the last compaction, and `in` is everything else, such as your messages, files and tool results. The percentage is the cache hit rate of the last request, meaning how much of the input it sent was read from the prompt cache (green at 70% or higher, yellow at 30% or higher). With an Orchestrator model the rate and the total jump when it switches between planner and executor, because each model has its own cache and prompt; the line then starts with the model that answered, such as `4 Hydrogen High │ Tokens …`, where the terminal is wide enough. Counts do not add up across requests. The split is worked out from the size of each request, so after a rewind or a mild compaction `out` can read high. The total can be lower than the Context segment, which uses the CLI's own count. Speed is the decode speed: output tokens (including thinking) divided by the generation time alone, without TTFT or tool runs. A reply generated in under 2 seconds is too short to time, so it shows the latest timed speed of the same model in this conversation, or none. Speed sits last so width changes do not shift other segments. A narrow terminal first drops the Orchestrator model, then shortens the counts to `Tokens 100k (96% hit)`, then drops TTFT, then speed. Single-line mode uses that short form with the speed and no TTFT, and drops the speed before the counts. Both options read `~/.gemini/antigravity-cli/conversations/<conversation_id>.db` read-only, write nothing, and appear after the first model response.

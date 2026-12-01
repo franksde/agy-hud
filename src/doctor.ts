@@ -140,8 +140,8 @@ function readInstalledPlugin(deps: DoctorDeps): ["found" | "not-installed" | "un
 }
 
 // The status line is wired through settings, not through the plugin, so `agy plugin install` only
-// reaches the HUD when the command runs a file under the installed root. The trailing separator keeps
-// a sibling such as `agy-hud-old` from passing as the installed copy.
+// reaches the HUD when the command runs the bundle or a hook under the installed root. The separator
+// after the root keeps a sibling such as `agy-hud-old` from passing as the installed copy.
 function runsInstalledCopy(command: string | null, plugin: InstalledPlugin | null, homedir: string, platform: string): boolean | null {
   if (command === null || plugin === null) {
     return null;
@@ -161,7 +161,12 @@ function runsInstalledCopy(command: string | null, plugin: InstalledPlugin | nul
   }
   const pluginPath = fold(plugin.path);
   const root = pluginPath.endsWith("/") ? pluginPath : `${pluginPath}/`;
-  return expanded.includes(root);
+  // Bun's --config names a file under the root too, so only the files that start the HUD count, and
+  // only as a whole argument.
+  return ["dist/agy-hud.js", "hooks/status-line.sh", "hooks/status-line.cmd"].some(entry => {
+    const parts = expanded.split(`${root}${entry}`);
+    return parts.slice(1).some((after, i) => /(?:^|["'\s])$/.test(parts[i]) && /^(?:["'\s]|$)/.test(after));
+  });
 }
 
 // TERM_PROGRAM is authoritative when present. kitty and Alacritty deliberately do not set it, so
@@ -194,6 +199,14 @@ function detectTerminal(env: Record<string, string | undefined>): string {
 function nodeMajor(version: string): number {
   const match = /^v?(\d+)\./.exec(version);
   return match ? Number(match[1]) : -1;
+}
+
+// A recommendation only: an older Bun runs the HUD too, without the token line.
+function bunBelowRecommended(version: string): boolean {
+  const match = /^(\d+)\.(\d+)\./.exec(version);
+  if (!match) return false;
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  return major < 1 || (major === 1 && minor < 4);
 }
 
 function resolveConfig(deps: DoctorDeps): { path: string | null; value: Config } {
@@ -369,7 +382,7 @@ export function formatDoctorReport(report: DoctorReport): string {
   lines.push("");
   row("plugin", report.version);
   if (report.bunVersion) {
-    row("bun", report.bunVersion);
+    row("bun", `${report.bunVersion}${bunBelowRecommended(report.bunVersion) ? "   1.4+ recommended" : ""}`);
   } else {
     row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
   }

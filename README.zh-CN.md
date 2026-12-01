@@ -21,7 +21,7 @@
 
 ## 面向 AI Agent
 
-1. 读取 `~/.gemini/antigravity-cli/settings.json` 里的 `statusLine.command`。如果已指向 agy-hud，按[升级](#升级)操作，并保留用户已选的运行时。全新安装前，运行 `node --version` 和 `bun --version`，让用户选择运行时。如果两者都不符合要求，让用户自行选择并安装 [Node.js](https://nodejs.org/en/download) 或 [Bun](https://bun.com/docs/installation)（启动更快）。等选定的运行时可用后再继续，勿代装。
+1. 读取 `~/.gemini/antigravity-cli/settings.json` 里的 `statusLine.command`。如果已指向 agy-hud，按[升级](#升级)操作，并保留用户已选的运行时。全新安装前，运行 `node --version` 和 `bun --version`，让用户选择运行时。如果两者都没有，让用户自行选择并安装 [Node.js](https://nodejs.org/en/download) 或 [Bun](https://bun.com/docs/installation)（启动更快）。等选定的运行时可用后再继续，勿代装。
 2. 全新安装时,把下面两种预览都发给用户,让用户选一个作为起点。说明其中的模型和套餐、目录、分支、agent 状态、会话费用、上下文条,以及带重置时间的配额条。完整版会在上下文条后附上 token 数,并多出第三行,显示当前上下文的输入与输出、缓存命中率、首 token 延迟和输出速度。在同一条消息里附上图标探针并等待用户答复。
 
    默认版:
@@ -29,7 +29,7 @@
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
    ```
-   完整版（`context_value: both`，打开 `show_tokens` 和 `show_token_speed`，第三行需要 Bun 1.4+ 或支持只读 SQLite 的 Node）：
+   完整版（`context_value: both`，打开 `show_tokens` 和 `show_token_speed`，第三行需要支持只读 `node:sqlite` 的 Bun 或 Node，例如 Bun 1.4）：
    ```text
     3.5 Flash High |  Pro │  agy-hud │  main │ Idle │ $0.42
    Context █░░░░░░░░░ 12% (125k/1M) │ Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)
@@ -43,7 +43,7 @@
 
    只有当输出显示在用户运行 Antigravity CLI 的同一终端里,探针才作数。如果用户是在网页或另一个终端里和你对话,请如实说明,并请用户在第 5 步之后去 CLI 终端自行运行 `doctor`。
 3. 如果用户看到的是方块、`[?]` 或空白,在安装前先把 `{"show_icons": false}` 写入 `~/.config/agy-hud/config.json`,保证首次渲染就正常。Windows 上使用[图标显示成方块](#图标显示成方块)里的 PowerShell 命令。如果 `doctor` 报的 `configPath` 在别处,请改写那个文件。如果用户希望保留图标,把[图标显示成方块](#图标显示成方块)里的两步操作交给用户自己完成。
-4. 按用户的选择写配置。选完整版时，把 `"context_value": "both"`、`"show_tokens": true` 和 `"show_token_speed": true` 合并进第 3 步用的同一个配置文件。如果用户选择了 Node，告知低于 22.13 或介于 23.0 和 23.3 的版本会省略第三行。另外询问用户是否要调整 `multiline` 或 `usage_value`。
+4. 按用户的选择写配置。选完整版时，把 `"context_value": "both"`、`"show_tokens": true` 和 `"show_token_speed": true` 合并进第 3 步用的同一个配置文件。如果用户选择了 Node，告知低于 22.13 或介于 23.0 和 23.3 的版本会省略第三行。如果用户选择了低于 1.4 的 Bun，同样告知；用户可以继续用，1.4+ 只是推荐。另外询问用户是否要调整 `multiline` 或 `usage_value`。
 5. 下载 `https://github.com/franksde/agy-hud/releases/latest/download/agy-hud.tar.gz`，解压后运行 `agy plugin install <解压目录>`，再[接入用户选择的运行时](#选择运行时)。命令报错时直接展示错误，勿静默重试。
 6. 按[CLI 命令](#cli-命令)章节用选定的运行时执行 `doctor --json`，对照[doctor JSON 字段参考](#doctor-json-字段参考)完成验收。不带 `--json` 的 `doctor` 还会输出图标探针。
 
@@ -61,7 +61,7 @@
 ### 运行要求
 
 - Antigravity CLI 1.1.0 或更高版本。
-- Bun 1.4+ 或 Node.js 18+（使用 Node 时，可选的 token 行需要 22.13+ 或 23.4+）。
+- Bun（推荐 1.4+）或 Node.js 18+（使用 Node 时，可选的 token 行需要 22.13+ 或 23.4+）。
 - macOS、Linux 或 Windows。
 - 可选的 Nerd Font 终端字体;不装也能以纯文本正常使用。
 
@@ -96,7 +96,7 @@ agy plugin install .\agy-hud
 /statusline %USERPROFILE%\.gemini\config\plugins\agy-hud\hooks\status-line.cmd
 ```
 
-**Bun** 直接启动同一个 bundle。使用包含 `bunfig.toml` 的发布包，或[从本地构建安装](#从本地路径安装)。在 macOS/Linux 用 `command -v bun` 查找可执行文件，在 PowerShell 用 `(Get-Command bun.exe).Source`。把下面的占位路径替换为绝对路径。插件自带的 `bunfig.toml` 让 HUD 及其后台刷新跳过工作区的 `.env` 文件和 `bunfig.toml` 预加载脚本。
+**Bun** 直接启动同一个 bundle。使用包含 `bunfig.toml` 的发布包，或[从本地构建安装](#从本地路径安装)。在 macOS/Linux 用 `command -v bun` 查找可执行文件，在 PowerShell 用 `(Get-Command bun.exe).Source`。把下面的占位路径替换为绝对路径。插件自带的 `bunfig.toml` 让 HUD 及其后台刷新跳过工作区的 `.env` 文件和 `bunfig.toml` 预加载脚本。推荐 Bun 1.4+，但不强制。在 macOS 上测过 1.0.36 到 1.4.5 的多个版本，HUD 都能渲染，差别有两处：1.4 之前省略 token 行，1.3.3 之前仍会加载工作区的 `.env`。
 
 ```text
 # macOS / Linux
@@ -274,7 +274,7 @@ GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,�
 | 字段 / 取值 | 处理方式 |
 | --- | --- |
 | `nodeOk: false` | 使用 Node 时，低于 18 的版本无法运行 HUD。该字段描述运行 `doctor` 的运行时。若 Node hook 仍然空白，请排查[找不到 Node](#找不到-node)。 |
-| `bunVersion` | 当前使用 Bun 运行 `doctor`。用此字段确认满足 Bun 1.4+ 要求，此时 `nodeVersion` 是 Bun 的 Node 兼容版本。 |
+| `bunVersion` | 当前使用 Bun 运行 `doctor`。推荐 1.4+，低于它时告知用户 token 行会省略。此时 `nodeVersion` 是 Bun 的 Node 兼容版本。 |
 | `nodeVersion` | 使用 Node 时，token 行需要 22.13+ 或 23.4+。低于该版本时告知用户只会跳过 token 行。该行在首次模型回复之前也不会显示。 |
 | `statuslineWired: false` | 如果 `statuslineEnabled` 为 `false`,请让用户运行 `/statusline enable`。否则按[选择运行时](#选择运行时)配置。如果已有启用的 `statuslineCommand` 属于其他工具,先说明情况,不要覆盖。 |
 | `showIcons` | 确认当前生效的图标开关。 |
@@ -284,7 +284,7 @@ GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,�
 
 ### 配额缓存
 
-已禁用的配额桶会隐藏。CLI 提供绝对余量时，HUD 会显示 `12.5 left` 这样的数值，省略进度条。
+已禁用的配额桶会隐藏。CLI 提供绝对余量时，HUD 会显示 `12.5 left` 这样的数值，省略进度条，最多保留两位小数，从一百万起用 `M`、`B`、`T` 缩写。只放得下一个窗口时，已耗尽的绝对余量优先于百分比显示。
 
 #### 配额桶选择
 
@@ -382,4 +382,4 @@ Loopback 缓存 JSON 结构:
 - `show_agent_state` 将 `agent_state` 显示为 `Idle`、`Working`、`Tool`、`Reviewing`、`Thinking`、`Initializing`、`Auth` 或红色 `Error`。
 - `show_cost` 读取 CLI 1.1.21+ 的 `cost.total_usd`,显示在首行或单行末尾。估算值带波浪号如 `~$0.02`,零值显示 `$0.00`,低于 `$0.001` 显示 `<$0.001`。字段缺失、为负数或非有限数值时自动隐藏。该数值不累加 `subagent_usd`,不计算订阅费用,也不作为账单依据。
 - `context_value` 在存在 token 总量时按 `total_input_tokens / context_window_size` 计算占比,避免单次很长的回复导致进度条大幅跳动。双窗口配额会分开显示各自的倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。
-- `show_tokens` 和 `show_token_speed` 通过 `node:sqlite` 支持 Bun 1.4+、Node 22.13+ 或 23.4+，更旧的 Node 只会跳过这一行。使用 Node 时，要在会话空闲时显示这一行，需要 Node 22.15+、23.10+ 或 24+。输出示例为 `Tokens 100k [in 83k (96% cached) · out 17k]` 接 `TTFT 3.9s │ 104 tok/s`。总量是最近一次回复之后的上下文大小。`out` 是其中由模型生成的部分,从上次上下文压缩之后算起;`in` 是其余内容,例如你的消息、文件和工具结果。百分比是最近一次请求的缓存命中率,即它发送的输入有多少是从提示缓存读取的(70% 及以上为绿色,30% 及以上为黄色)。使用 Orchestrator 模型时,在规划模型和执行模型之间切换会让命中率和总量跳动,因为两个模型各有自己的缓存和提示词;这时行首会标出作答的模型,例如 `4 Hydrogen High │ Tokens …`(终端足够宽时)。这些数不跨请求累加。输入与输出的划分由每次请求的大小推算,回退或小幅压缩之后 `out` 可能偏大。总量可能比 Context 那一段略小,因为后者用的是 CLI 自己的计数。输出速度按输出 token(含思考 token)除以 TTFT 与生成耗时之和计算,放在行尾以免宽度变化挤动其他字段。终端较窄时,先去掉 Orchestrator 的模型名,再把计数缩短为 `Tokens 100k (96% hit)`,然后依次省略 TTFT 和速度。单行模式使用这个短写法,带速度、不带 TTFT,空间不够时先省略速度再省略计数。这两个选项都以只读方式读取 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`,不写入磁盘,并在首次模型回复后出现。
+- `show_tokens` 和 `show_token_speed` 通过 `node:sqlite` 支持 Bun 1.4+、Node 22.13+ 或 23.4+，更旧的 Bun 或 Node 只会跳过这一行。使用 Node 时，要在会话空闲时显示这一行，需要 Node 22.15+、23.10+ 或 24+。输出示例为 `Tokens 100k [in 83k (96% cached) · out 17k]` 接 `TTFT 3.9s │ 104 tok/s`。总量是最近一次回复之后的上下文大小。`out` 是其中由模型生成的部分,从上次上下文压缩之后算起;`in` 是其余内容,例如你的消息、文件和工具结果。百分比是最近一次请求的缓存命中率,即它发送的输入有多少是从提示缓存读取的(70% 及以上为绿色,30% 及以上为黄色)。使用 Orchestrator 模型时,在规划模型和执行模型之间切换会让命中率和总量跳动,因为两个模型各有自己的缓存和提示词;这时行首会标出作答的模型,例如 `4 Hydrogen High │ Tokens …`(终端足够宽时)。这些数不跨请求累加。输入与输出的划分由每次请求的大小推算,回退或小幅压缩之后 `out` 可能偏大。总量可能比 Context 那一段略小,因为后者用的是 CLI 自己的计数。输出速度是纯吐字速度:输出 token(含思考 token)只除以生成耗时,不含 TTFT 和工具执行。生成不足 2 秒的回复太短,测不准,这时沿用本会话里同一模型最近一次测到的速度,没有就不显示。速度放在行尾以免宽度变化挤动其他字段。终端较窄时,先去掉 Orchestrator 的模型名,再把计数缩短为 `Tokens 100k (96% hit)`,然后依次省略 TTFT 和速度。单行模式使用这个短写法,带速度、不带 TTFT,空间不够时先省略速度再省略计数。这两个选项都以只读方式读取 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`,不写入磁盘,并在首次模型回复后出现。

@@ -117,6 +117,80 @@ test("absolute quota is rendered as a remaining amount in every layout and never
   assert.match(render(fixturePayload(), { config, quota: cachedAmount, now }), /Usage 0 left/);
 });
 
+test("absolute quota stays short and readable over its whole range", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const cases: Array<[number, string]> = [
+    [0, "0"], [1e-7, "<0.01"], [0.0099, "<0.01"], [0.01, "0.01"], [0.1 + 0.2, "0.3"],
+    [12.5, "12.5"], [12.3456789, "12.35"], [99.999, "100"], [1500, "1500"],
+    [999_999.99, "999999.99"], [999_999.999, "1M"], [1_234_567.891, "1.23M"],
+    [999_994_000, "999.99M"], [999_999_000, "1B"], [2.5e12, "2.5T"], [999.999e12, ">999T"], [1e21, ">999T"]
+  ];
+  for (const [remaining_amount, want] of cases) {
+    const payload = { ...fixturePayload(), terminal_width: 150, quota: { "gemini-5h": { remaining_amount } } };
+    assert.equal(render(payload, { config, now }).split("\n")[1].split("│ ")[1], `Usage ${want} left`, String(remaining_amount));
+  }
+});
+
+test("a narrow terminal shows a used-up absolute window ahead of a percentage", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const reset_time = "2026-05-19T13:00:00Z";
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const line = (fiveHour: object, weekly: object) => render({
+    ...fixturePayload(), terminal_width: 24, quota: { "gemini-5h": fiveHour, "gemini-weekly": weekly }
+  }, { config, now }).split("\n")[1];
+  const percent = { remaining_fraction: 0.7, reset_time, reset_in_seconds: 3600 };
+  const amount = (remaining_amount: number) => ({ remaining_amount, reset_time, reset_in_seconds: 3600 });
+  assert.match(line(amount(0), percent), /Use 0 left$/);
+  assert.match(line(percent, amount(0)), /Use 0 left$/);
+  assert.match(line(amount(12), amount(0)), /Use 0 left$/);
+  assert.match(line(amount(12), percent), /Use 70% left$/);
+});
+
+test("an absolute payload reading is reconciled with the cache like a percentage", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const usage = (payloadBucket: object, cacheBucket: object) => render(
+    { ...fixturePayload(), terminal_width: 150, quota: { "gemini-5h": payloadBucket } },
+    { config, now, quota: { timestamp: now.toISOString(), models: {}, quota: { "gemini-5h": cacheBucket } } }
+  ).split("\n")[1].split("│ ")[1];
+  const ended = "2026-05-19T11:00:00Z", current = "2026-05-19T16:00:00Z", next = "2026-05-19T17:00:00Z";
+  const live = { reset_time: current, reset_in_seconds: 14_400 };
+  // A window that has already reset yields to a live cached reading, whichever kind either one is.
+  assert.equal(usage({ remaining_amount: 0, reset_time: ended }, { remaining_amount: 50, reset_time: current }), "Usage 50 left Reset 4h 0m");
+  assert.equal(usage({ remaining_amount: 0, reset_time: ended }, { remaining_fraction: 0.6, reset_time: current }), "Usage 60% left Reset 4h 0m");
+  assert.equal(usage({ remaining_fraction: 0.1, reset_time: ended }, { remaining_amount: 50, reset_time: current }), "Usage 50 left Reset 4h 0m");
+  // Within one window the lower amount is the newer one.
+  assert.equal(usage({ remaining_amount: 100, ...live }, { remaining_amount: 20, reset_time: current }), "Usage 20 left Reset 4h 0m");
+  assert.equal(usage({ remaining_amount: 20, ...live }, { remaining_amount: 100, reset_time: current }), "Usage 20 left Reset 4h 0m");
+  // A payload from a later window is not pulled back to the earlier one.
+  assert.equal(usage({ remaining_amount: 100, reset_time: next, reset_in_seconds: 18_000 }, { remaining_amount: 20, reset_time: current }), "Usage 100 left Reset 5h 0m");
+  // Live readings of different kinds cannot be compared, so the payload stands.
+  assert.equal(usage({ remaining_amount: 100, ...live }, { remaining_fraction: 0.1, reset_time: current }), "Usage 100 left Reset 4h 0m");
+  assert.equal(usage({ remaining_fraction: 0.9, ...live }, { remaining_amount: 0, reset_time: current }), "Usage 90% left Reset 4h 0m");
+});
+
+test("a cached bucket without a reset time keeps only the reading it was accepted for", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const usage = (bucket: object, payloadQuota?: Payload["quota"]) => render(
+    { ...fixturePayload(), terminal_width: 150, quota: payloadQuota },
+    { config, now, quota: { timestamp: now.toISOString(), models: {}, quota: { "gemini-5h": { reset_time: "1970-01-01T00:00:00Z", ...bucket } } } }
+  ).split("\n")[1].split("│ ")[1];
+  for (const remaining_fraction of [2, -1]) {
+    assert.equal(usage({ remaining_fraction, remaining_amount: 12.5 }), "Usage 12.5 left", String(remaining_fraction));
+  }
+  // With both, the fraction counts: an untouched window replaces a payload window that has ended.
+  const ended = { "gemini-5h": { remaining_fraction: 0.2, reset_time: "2026-05-19T11:00:00Z" } };
+  assert.equal(usage({ remaining_fraction: 1, remaining_amount: 50 }, ended), "Usage 100% left");
+});
+
+test("a missing model name gets no effort level", () => {
+  assert.equal(shortModelName("Gemini", "high"), "");
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  assert.match(render({ model: { effort: "high" }, plan_tier: "Pro", terminal_width: 100 }, { config }), /^Pro Tier │/);
+});
+
 test("multiline default shape uses context and quota", () => {
   const cache: Cache = {
     models: {

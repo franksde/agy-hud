@@ -39,7 +39,7 @@ npm test
 grep -A2 '"statusLine"' "$HOME/.gemini/antigravity-cli/settings.json"
 ```
 
-The command points either at `<plugin-root>/hooks/status-line.sh` (`hooks\status-line.cmd` on Windows) or at `<plugin-root>/dist/agy-hud.js`. The plugin root is the `agy-hud` directory in that path, not `hooks/` and not `dist/`. Sync the bundle into that root:
+The command points either at `<plugin-root>/hooks/status-line.sh` (`hooks\status-line.cmd` on Windows) or at `<plugin-root>/dist/agy-hud.js`, run by Node or Bun. The plugin root is the `agy-hud` directory in that path, not `hooks/` and not `dist/`. Sync the bundle into that root:
 
 ```sh
 cp dist/agy-hud.js <plugin-root>/dist/agy-hud.js
@@ -108,8 +108,8 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   switch the hit rate drops (0–95% over four switches in one session, usually back to about 98% on
   the next request) and the total can move by about 10% either way; neither is a HUD bug. So an
   Orchestrator session puts the answering model (`f1` → `f21`, on all 18,077 local rows) ahead of
-  the line. Take the name only as short printable ASCII, and only from a row with output: TTFT and speed come
-  from the latest such row, so any other name could sit beside another model's speed. Do not smooth
+  the line. Take the name only as short printable ASCII, and only from a row with output: TTFT comes
+  from the latest such row and speed from it or its model, so any other name could sit beside another model's speed. Do not smooth
   the rate: only 3 of 554 local conversations have a switch, too few to tune a rule on.
 - The total runs below the Context segment, which uses the CLI's own count (about 11–12k higher in
   four payloads on CLI 1.5.20).
@@ -118,9 +118,20 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   the `PLANNER_RESPONSE` lines of
   `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` on real data;
   on CLI 1.5.17 they matched exactly.
-- **Speed divides by TTFT + generation time.** Thinking happens before the first token (TTFT grew
-  about 0.0084 s per thinking token across 249 responses), so output ÷ generation alone overstates
-  speed. Show speed only when both durations are valid.
+- **Speed is output ÷ generation time (`f12`), without TTFT (Frank, 2026-12-01).** It used to divide by
+  TTFT + generation, on the premise that thinking comes before the first token. That holds only for
+  Gemini 3.8 Flash, which `agy models` no longer lists: across 18,111 local responses the TTFT of
+  Gemini 4 models does not grow with thinking (Neon High: about 6 s from 50 to 5,000 thinking tokens)
+  and the generation time does. `f12` therefore covers thinking and text, so divide all of `f3`
+  (= `f9` thinking + `f10` text on every row), never the text alone. Against the arrival times of
+  `agy -p --output-format stream-json` in 13 replies, output ÷ `f12` was 0.81–1.35 of the measured
+  speed, the old formula 0.35–0.79. Tool runs fall between rows and are not in `f12`.
+- **Do not show a speed for a generation under 2 s (`minTimedSeconds`).** The first chunk carries many
+  tokens in no time, worth about 0.85 s of output, so a short reply reads too fast: 12 times the
+  model's long-reply speed under 0.1 s, 1.7 at 1–1.5 s, 1.35 at 2–3 s, 1.1 at 5–10 s (medians, without
+  3.8 Flash). Such a reply, most often a tool call, shows the latest timed speed of the same named
+  model; another model's is never borrowed. At 2 s that leaves 97% of conversations with a speed on
+  their last frame.
 - **Locate the database by `conversation_id`, not `transcript_path`.** CLI 1.5.17 on macOS reports
   a `transcript_path` under `~/.gemini/antigravity/`, which does not exist.
 - Tests that call `runCli statusline` must point `process.argv[0]` at a no-op script, as
@@ -236,6 +247,33 @@ that are easy to undo by accident:
 - `AGY_HUD_NO_SYSTEM_NODE` exists for the tests: it skips the fixed system directories so the
   not-found branch can be reached on a machine that has a system node. It is not a user setting
   and stays out of the READMEs.
+
+## Bun
+
+Bun is an opt-in runtime for the same bundle, wired straight to `dist/agy-hud.js`; the hooks start Node
+only. Rules that are easy to undo by accident:
+
+- **1.4+ is a recommendation, not a floor (Frank, 2026-12-01).** Do not reject an older Bun or call it
+  unsupported, in doctor or the docs. On macOS, 1.0.36, 1.1.45, 1.2.23, 1.3.0, 1.3.2, 1.3.3, 1.3.4,
+  1.3.14, 1.4.0 and 1.4.5 all rendered the HUD and left a closed and a live WAL database unchanged.
+  Before 1.4 there is no `node:sqlite` (1.3.14 is the newest 1.3 tested), so only the token line is
+  missing; before 1.3.3 `env = false` is ignored and the workspace's `.env` is loaded.
+- **Never drop `--config=<plugin-root>/bunfig.toml`**, neither from the wiring command nor from the
+  background refresh (`spawnQuotaRefresh`). The status line starts in the user's workspace, and
+  without the flag Bun 1.4.0 ran that workspace's `bunfig.toml` preload and loaded its `.env`, which
+  changed the branch the HUD printed (measured 2026-12-01).
+- **Ship `bunfig.toml` beside `dist/`.** It belongs in the release archive, in both READMEs' staging
+  steps and in their upgrade steps. With the file missing, Bun exits 1: the HUD is blank, or, if only
+  the background refresh passes it, the quota cache silently stops updating.
+- **`runsInstalledCopy` matches entry files, not the root.** The `--config` path lies under the
+  installed root whatever bundle the command runs.
+- **`sqliteSupported` passes on Bun through its Node compatibility version** (26.3.0 on Bun 1.4.0), not
+  through a check of Bun itself. On 1.0.36–1.3.14 the module is missing and nothing is opened, even
+  where that version passes the gate. On 1.4.0 and 1.4.5, against a closed and a live WAL database,
+  20 reads each left the main file and the `-wal` unchanged and created no sidecars, and `readOnly`
+  and `immutable=1` rejected writes. Repeat that if a Bun release changes `node:sqlite`.
+- `npm test` runs on Node only. After a change to spawning, SQLite or doctor, run the bundle under Bun
+  by hand.
 
 ## Windows
 

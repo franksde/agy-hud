@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { defaultConfig, loadFromPaths, Config } from "./config";
-import { Cache, CachedQuotaBucket, load as loadQuota, matchModel } from "./quota";
+import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
 import { branch as gitBranch } from "./gitinfo";
@@ -749,7 +749,7 @@ function saveUsageCache(cachePath: string, quota: Record<string, CachedQuotaBuck
   const summary = Object.entries(quota)
     .map(([key, bucket]) => {
       if (bucket.disabled) return `${key} disabled`;
-      if (bucket.remaining_amount !== undefined) return `${key} ${bucket.remaining_amount} left`;
+      if (bucket.remaining_amount !== undefined) return `${key} ${formatQuotaAmount(bucket.remaining_amount)} left`;
       return `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`;
     })
     .join(", ");

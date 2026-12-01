@@ -26,6 +26,18 @@ export function validQuotaAmount(amount: unknown): amount is number {
   return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
 }
 
+// Amounts carry no unit or scale: at most two decimals, a suffix from a million on, a bounded width.
+export function formatQuotaAmount(amount: number): string {
+  if (amount > 0 && amount < 0.01) return "<0.01";
+  const units: Array<[number, string, number]> = [[1, "", 1e6], [1e6, "M", 1000], [1e9, "B", 1000], [1e12, "T", 1000]];
+  for (const [size, suffix, limit] of units) {
+    // Compared after rounding, so 999,999.999 reads "1M" rather than "1000000".
+    const value = Number((amount / size).toFixed(2));
+    if (value < limit) return `${value}${suffix}`;
+  }
+  return ">999T";
+}
+
 export function load(cachePath: string): [Cache | null, boolean] {
   let raw: string;
   try {

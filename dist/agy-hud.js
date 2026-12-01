@@ -239,6 +239,15 @@ var import_node_fs2 = __toESM(require("node:fs"));
 function validQuotaAmount(amount) {
   return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
 }
+function formatQuotaAmount(amount) {
+  if (amount > 0 && amount < 0.01) return "<0.01";
+  const units = [[1, "", 1e6], [1e6, "M", 1e3], [1e9, "B", 1e3], [1e12, "T", 1e3]];
+  for (const [size, suffix, limit] of units) {
+    const value = Number((amount / size).toFixed(2));
+    if (value < limit) return `${value}${suffix}`;
+  }
+  return ">999T";
+}
 function load(cachePath) {
   let raw;
   try {
@@ -905,7 +914,7 @@ function shortModelName(display, effort) {
   short = short.split(")").join("");
   short = short.split("Medium").join("Med");
   short = short.trim().split(/\s+/).filter(Boolean).join(" ");
-  const suffix = effort !== void 0 && !/(?:^|[\s_-])(?:low|med(?:ium)?|(?:extra[ -]?)?high|x[ -]?high|max|extra)$/i.test(short) ? effortLabels.get(effort) : void 0;
+  const suffix = short !== "" && effort !== void 0 && !/(?:^|[\s_-])(?:low|med(?:ium)?|(?:extra[ -]?)?high|x[ -]?high|max|extra)$/i.test(short) ? effortLabels.get(effort) : void 0;
   const nameWidth = suffix === void 0 ? 18 : 17 - suffix.length;
   if (visibleLen(short) > nameWidth) {
     short = `${truncateColumns(short, nameWidth - 3)}...`;
@@ -1190,20 +1199,17 @@ function liveCachedBuckets(cache, now) {
     if (!fractionValid && !validQuotaAmount(amount) || !Number.isFinite(reset)) {
       continue;
     }
+    const reading = { ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }, reset_time: bucket.reset_time };
     if (isUnsetResetTime(reset)) {
-      if (remaining === 1 || !fractionValid && validQuotaAmount(amount) && cacheIsFresh(cache, now)) {
-        live[key] = bucket;
+      if (remaining === 1 || !fractionValid && cacheIsFresh(cache, now)) {
+        live[key] = reading;
       }
       continue;
     }
     if (reset <= now.getTime()) {
       continue;
     }
-    live[key] = {
-      ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount },
-      reset_time: bucket.reset_time,
-      reset_in_seconds: Math.trunc((reset - now.getTime()) / 1e3)
-    };
+    live[key] = { ...reading, reset_in_seconds: Math.trunc((reset - now.getTime()) / 1e3) };
   }
   return Object.keys(live).length > 0 ? live : null;
 }
@@ -1214,20 +1220,22 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
     if (fromPayload && (fromPayload.disabled === true || fromCache.disabled === true)) {
       continue;
     }
-    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction)) {
-      if (!validQuotaAmount(fromPayload?.remaining_amount)) merged[key] = fromCache;
+    const payloadAmount = absoluteReading(fromPayload);
+    const cacheAmount = absoluteReading(fromCache);
+    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction) && payloadAmount === void 0) {
+      merged[key] = fromCache;
       continue;
     }
-    if (validQuotaAmount(fromCache.remaining_amount)) continue;
-    const payloadRemaining = fromPayload.remaining_fraction ?? 1;
-    const cacheRemaining = fromCache.remaining_fraction ?? 1;
+    const percentages = payloadAmount === void 0 && cacheAmount === void 0;
+    const payloadRemaining = payloadAmount ?? fromPayload.remaining_fraction ?? 1;
+    const cacheRemaining = cacheAmount ?? fromCache.remaining_fraction ?? 1;
     const payloadReset = typeof fromPayload.reset_time === "string" ? Date.parse(fromPayload.reset_time) : Number.NaN;
     const cacheReset = typeof fromCache.reset_time === "string" ? Date.parse(fromCache.reset_time) : Number.NaN;
     const payloadUnset = isUnsetResetTime(payloadReset);
     const payloadHasLiveSeconds = Number.isFinite(fromPayload.reset_in_seconds) && (fromPayload.reset_in_seconds ?? 0) > 0;
     const payloadHasReset = Number.isFinite(payloadReset) && payloadReset > 0;
     const cacheHasReset = Number.isFinite(cacheReset) && cacheReset > 0;
-    if (payloadRemaining < 1 && payloadUnset && !payloadHasLiveSeconds) {
+    if (percentages && payloadRemaining < 1 && payloadUnset && !payloadHasLiveSeconds) {
       if (cacheHasReset) {
         merged[key] = fromCache;
       }
@@ -1245,7 +1253,11 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
       }
       continue;
     }
-    if (payloadRemaining < 1 && cacheRemaining < 1 && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
+    if (payloadAmount === void 0 !== (cacheAmount === void 0)) {
+      continue;
+    }
+    const bothConsumed = !percentages || payloadRemaining < 1 && cacheRemaining < 1;
+    if (bothConsumed && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
       continue;
     }
     if (cacheRemaining <= payloadRemaining) {
@@ -1253,6 +1265,9 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
     }
   }
   return merged;
+}
+function absoluteReading(bucket) {
+  return bucket && !Number.isFinite(bucket.remaining_fraction) && validQuotaAmount(bucket.remaining_amount) ? bucket.remaining_amount : void 0;
 }
 function cacheIsFresh(cache, now) {
   if (!cache?.timestamp) {
@@ -1316,9 +1331,10 @@ function mergeFreshCacheQuota(official, cache) {
   return quotaDisplay(windows);
 }
 function quotaDisplay(windows) {
+  const used = (window) => window.remainingAmount === 0 ? 100 : window.usagePct ?? -1;
   let selected = windows[0] ?? null;
   for (const window of windows.slice(1)) {
-    if (window.usagePct !== void 0 && window.usagePct > (selected?.usagePct ?? -1)) {
+    if (used(window) > used(selected)) {
       selected = window;
     }
   }
@@ -1413,7 +1429,7 @@ function quotaBar(config, window, withBar, width) {
   return withBar && config.showProgressBar && window.usagePct !== void 0 ? `${usageBar(config, window.usagePct, width)} ` : "";
 }
 function usageValue(config, window, inline = false) {
-  if (window.remainingAmount !== void 0) return `${window.remainingAmount} left`;
+  if (window.remainingAmount !== void 0) return `${formatQuotaAmount(window.remainingAmount)} left`;
   if (config.usageValue === "remaining") {
     return `${formatInt(100 - window.usagePct)}%${inline ? "" : " left"}`;
   }
@@ -1593,6 +1609,7 @@ function collectTokenMetrics(payload, opts) {
   if (!dbPath || !isFile(dbPath)) return null;
   let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
   let last = null, decoded = false, model;
+  const speeds = /* @__PURE__ */ new Map();
   try {
     const sqlite = (opts.loadSqlite ?? defaultLoadSqlite)();
     const rows = sqlite && readRows(sqlite, dbPath);
@@ -1611,7 +1628,11 @@ function collectTokenMetrics(payload, opts) {
         cacheRead = d.cacheReadTokens;
         model = d.outputTokens > 0 ? d.model : void 0;
         decoded = true;
-        if (d.outputTokens > 0) last = d;
+        if (d.outputTokens > 0) {
+          last = d;
+          const speed = decodeSpeed(d);
+          if (speed !== void 0 && d.model !== void 0) speeds.set(d.model, speed);
+        }
       }
     }
   } catch {
@@ -1622,12 +1643,9 @@ function collectTokenMetrics(payload, opts) {
   const outputTokens = Math.min(generated, total), inputTokens = total - outputTokens;
   let ttftSeconds, tokensPerSecond;
   if (opts.includeSpeed && last) {
-    const ttft = last.ttftSeconds, gen = last.genDurationSeconds;
+    const ttft = last.ttftSeconds;
     if (ttft !== void 0 && ttft > 0 && ttft <= 600) ttftSeconds = ttft;
-    if (ttftSeconds !== void 0 && gen !== void 0 && gen > 0 && ttftSeconds + gen >= 0.25 && last.outputTokens > 0) {
-      const tps = last.outputTokens / (ttftSeconds + gen);
-      if (Number.isFinite(tps) && tps <= 5e3) tokensPerSecond = tps;
-    }
+    tokensPerSecond = decodeSpeed(last) ?? (last.model === void 0 ? void 0 : speeds.get(last.model));
   }
   const hasCounts = opts.includeCounts && total > 0;
   if (!hasCounts && ttftSeconds === void 0 && tokensPerSecond === void 0) return null;
@@ -1639,6 +1657,13 @@ function collectTokenMetrics(payload, opts) {
     tokensPerSecond,
     model
   };
+}
+var minTimedSeconds = 2;
+function decodeSpeed(d) {
+  const gen = d.genDurationSeconds;
+  if (gen === void 0 || gen < minTimedSeconds) return void 0;
+  const tps = d.outputTokens / gen;
+  return tps > 0 && tps <= 5e3 ? tps : void 0;
 }
 function immutableUri(href) {
   return `${href.replace(/^file:\/\/(?=[^/])/, "file:////")}?immutable=1`;
@@ -1843,7 +1868,10 @@ function runsInstalledCopy(command, plugin, homedir, platform) {
   }
   const pluginPath = fold(plugin.path);
   const root = pluginPath.endsWith("/") ? pluginPath : `${pluginPath}/`;
-  return expanded.includes(root);
+  return ["dist/agy-hud.js", "hooks/status-line.sh", "hooks/status-line.cmd"].some((entry) => {
+    const parts = expanded.split(`${root}${entry}`);
+    return parts.slice(1).some((after, i) => /(?:^|["'\s])$/.test(parts[i]) && /^(?:["'\s]|$)/.test(after));
+  });
 }
 function detectTerminal(env) {
   if (env.TERM_PROGRAM) {
@@ -1870,6 +1898,12 @@ function detectTerminal(env) {
 function nodeMajor(version2) {
   const match = /^v?(\d+)\./.exec(version2);
   return match ? Number(match[1]) : -1;
+}
+function bunBelowRecommended(version2) {
+  const match = /^(\d+)\.(\d+)\./.exec(version2);
+  if (!match) return false;
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  return major < 1 || major === 1 && minor < 4;
 }
 function resolveConfig(deps) {
   for (const candidate of deps.configPaths) {
@@ -2009,7 +2043,7 @@ function formatDoctorReport(report) {
   lines.push("");
   row("plugin", report.version);
   if (report.bunVersion) {
-    row("bun", report.bunVersion);
+    row("bun", `${report.bunVersion}${bunBelowRecommended(report.bunVersion) ? "   1.4+ recommended" : ""}`);
   } else {
     row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
   }
@@ -2717,7 +2751,7 @@ function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()
   }
   const summary = Object.entries(quota).map(([key, bucket]) => {
     if (bucket.disabled) return `${key} disabled`;
-    if (bucket.remaining_amount !== void 0) return `${key} ${bucket.remaining_amount} left`;
+    if (bucket.remaining_amount !== void 0) return `${key} ${formatQuotaAmount(bucket.remaining_amount)} left`;
     return `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`;
   }).join(", ");
   return { ok: true, message: `Cached quota from agy /usage to ${cachePath}`, cachePath, summary };
