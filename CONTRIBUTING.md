@@ -10,4 +10,4 @@ Before opening a pull request:
 - Commit `dist/agy-hud.js` when TypeScript source changes.
 - Do not commit local config, cache files, logs, probe outputs, secrets, or agent scratch directories.
 - Keep status-line rendering fast; `statusline` reads stdin, local config and cache files, and cheap local Git metadata. The optional token line also reads the conversation database.
-- Keep quota probing local-only (the loopback server, or the official `agy -p /usage` command where loopback is refused; agy-hud itself never opens a network connection) and make sure it writes sanitized cache data only.
+- Keep direct quota requests confined to local Antigravity loopback services. Where loopback is refused, the official `agy -p /usage` process handles external requests. Write only sanitized quota cache data.

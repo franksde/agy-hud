@@ -58,7 +58,7 @@ If the live CLI still shows old output, first check that this installed bundle w
 ## HUD Behavior Notes
 
 - `statusline` must stay fast. It should only read stdin, local config, local cache, and cheap local git metadata. The one exception is the optional token line; see [Token Metrics](#token-metrics).
-- Quota probing must contact only Antigravity loopback services, or run the official `agy -p /usage` where loopback is refused (see below), and must write sanitized cache data. agy-hud itself never opens a network connection.
+- Quota probing must write sanitized cache data and send direct requests only to local Antigravity loopback services. Where loopback is refused, the official `agy -p /usage` process handles external requests (see below).
 - The quota cache path defaults to `$XDG_CACHE_HOME/agy-hud/quota_cache.json`, falling back to `$HOME/.cache/agy-hud/quota_cache.json`. Writes always go there. Reads fall back to the pre-0.1.8 path under `$HOME/.gemini/antigravity-cli/scratch/agy-hud/` when no new cache exists yet, so upgrades are seamless.
 - Quota reset comes from the local API `quotaInfo.resetTime`. Display it as an absolute local clock time, not as a live countdown, because a status-line hook cannot update already-rendered text without a redraw.
 - The quota bar is a continuous progress bar derived from the exact quota fraction, 8 cells for a single window and 10 per window when both are shown (`usageBar` in `src/statusline.ts`). It is not five discrete 20% cells; an earlier revision of this file said otherwise, and that never matched the code, the tests, or the READMEs.
@@ -132,7 +132,7 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   (= `f9` thinking + `f10` text on every row), never the text alone. Against the arrival times of
   `agy -p --output-format stream-json` in 13 replies, output ÷ `f12` was 0.81–1.35 of the measured
   speed, the old formula 0.35–0.79. Tool runs fall between rows and are not in `f12`.
-- **Do not show a speed for a generation under 2 s (`minTimedSeconds`).** The first chunk carries many
+- **Time a response only when generation lasts at least 2 s (`minTimedSeconds`).** The first chunk carries many
   tokens in no time, worth about 0.85 s of output, so a short reply reads too fast: 12 times the
   model's long-reply speed under 0.1 s, 1.7 at 1–1.5 s, 1.35 at 2–3 s, 1.1 at 5–10 s (medians, without
   3.8 Flash). Such a reply, most often a tool call, shows the latest timed speed of the same named

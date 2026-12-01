@@ -141,7 +141,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 | `context_value` | `"percent"` | 设置上下文显示格式为 `percent`、`tokens` 或 `both`。 |
 | `usage_value` | `"remaining"` | 设置配额显示方式为 `remaining` 或 `percent`。 |
 | `show_tokens` | `false` | 添加一行显示当前上下文的构成。 |
-| `show_token_speed` | `false` | 在 token 行末尾追加最近一次回复的 TTFT 与输出速度。 |
+| `show_token_speed` | `false` | 显示最近一次有输出的回复的首 token 延迟，以及该模型最近一次可用的生成速度。 |
 | `debug` | `false` | 输出调试信息,日常使用保持关闭。 |
 
 各字段的格式化规则、CLI 版本下限、token 行说明,以及 `settings.json` 中的 `stack_with_default` 等开关,见[配置项细节](#配置项细节)与[CLI 版本历史与接线方式](#cli-版本历史与接线方式)。
@@ -150,7 +150,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 
 每次重绘时,`statusline` 从标准输入读取 Antigravity CLI 传来的 JSON payload,结合本地配置和缓存渲染出状态栏。
 
-在 CLI 1.0.8 及更高版本上,`agy-hud` 优先读取 payload 中的官方 5 小时和周配额字段,并显示实时重置倒计时。当 payload 里的配额桶落后于最新消耗时,新鲜的本地缓存会补上更新后的读数。CLI 1.1.x 及更早版本直接查询本地 loopback 服务来刷新缓存;CLI 1.2.2 起,交互式 CLI 的 loopback 会因缺少 CSRF token 拒答;Windows 上 agy-hud 不探测 loopback。这两种情况下,刷新改为在后台执行 `agy -p /usage --output-format json`。配额桶选择与合并规则见[配额缓存](#配额缓存)。
+在 CLI 1.0.8 及更高版本上,`agy-hud` 优先读取 payload 中的官方 5 小时和周配额字段,并显示实时重置倒计时。符合下文合并规则时,新鲜的本地缓存可更新滞后的 payload 读数。CLI 1.1.x 及更早版本直接查询本地 loopback 服务来刷新缓存;CLI 1.2.2 起,交互式 CLI 的 loopback 会因缺少 CSRF token 拒答;Windows 上 agy-hud 不探测 loopback。这两种情况下,刷新改为在后台执行 `agy -p /usage --output-format json`。配额桶选择与合并规则见[配额缓存](#配额缓存)。
 
 后台刷新只在 Antigravity CLI 重绘状态栏时触发,真正空闲时不会运行。`/usage` 回退在活跃或刚结束时最多每 60 秒执行一次,空闲时最多每 5 分钟执行一次,通过全局锁防止并发,失败时按指数退避。
 
@@ -158,11 +158,11 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 
 ## 隐私与安全
 
-- `statusline` 只读取标准输入、本地配置和本地缓存,不发送任何网络请求。
-- 配额刷新只连接本机 loopback 服务,或运行官方的 `agy -p /usage` 命令(由 `agy` 使用你自己的登录态访问 Google)。`agy-hud` 自身不发网络请求,不保存 loopback CSRF token,也不打印 token、cookie、原始探测响应或 `/usage` 错误文本。
+- 渲染读取标准输入、本地配置与缓存、Git 元数据,开启 token 行时还会读取会话数据库。
+- `agy-hud` 只直接请求本机 Antigravity loopback 服务。回退到 `/usage` 时,由官方 `agy` 进程使用你自己的登录态对外请求。`agy-hud` 不保存 loopback CSRF token,也不打印 token、cookie、原始探测响应或 `/usage` 错误文本。
 - 渲染器不会输出邮箱、session ID、会话 ID、transcript 路径、token、CSRF 值、cookie、密钥或完整工作区路径。获取 git 分支时直接读取 `.git/HEAD`,不调用 `git`。
 - `PATH` 里找不到 `node` 时,`hooks/status-line.sh` 只读取版本管理器目录名、nvm alias 和 nodenv `version` 文件。它不写磁盘,也不启动该 Node 之外的程序。
-- `doctor` 读取本地文件并运行 `agy plugin list --json`,在 Linux 上还会运行 `fc-list` 查找字体,不写文件也不外传数据。普通 `doctor` 输出会把家目录缩写为 `~/…` 以便贴进 issue;`doctor --json` 保留绝对路径供同机 agent 使用,对外分享前请先检查。
+- `doctor` 读取本地文件并运行 `agy plugin list --json`,在 Linux 上还会运行 `fc-list` 查找字体,不写文件也不外传数据。普通 `doctor` 会把家目录下的路径缩写为 `~/…`,其他绝对路径会保留。分享纯文本或 JSON 输出前都请检查其中的本机路径。
 - `show_tokens` 和 `show_token_speed` 通过 Bun 或支持只读 `node:sqlite` 的 Node，以只读方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`。CLI 开着数据库时，`-wal` 和 `-shm` 文件都在，SQLite 以普通只读方式打开，可能更新已有 `-shm` 共享索引的修改时间和字节，主库和 `-wal` 的内容保持不变。回合结束约 30 秒后 CLI 会关闭数据库，这时用 SQLite 的 `immutable=1` 打开，读取不会修改或创建文件。使用 Node 时，后一种情况需要 Node 22.15+、23.10+ 或 24+，更早的受支持 Node 版本会把这一行隐藏到下一轮。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。它们只解码 `gen_metadata` 中的 token 数、耗时和模型名，不读消息正文。`agy-hud` 不保存 token 数据。
 - 请勿在 issue 或 PR 中粘贴原始 probe 负载、日志、cookie、token、邮箱或本机路径。
 
@@ -194,7 +194,7 @@ npm ci && npm run build && npm test
 
 HUD 的四个图标使用 Nerd Font 私有区码位:模型(`U+EE9C`)、套餐(`U+F0A3`)、git 分支(`U+E725`)和目录(`U+F07C`)。重置符号 `↻` 属于标准 Unicode(`U+21BB`)。因此如果看到 `[?] 3.8 Flash High | [?] Pro | [?] dev` 而 `↻` 显示正常,说明是终端字体缺少对应字形,不是插件损坏。
 
-运行 `node <插件根目录>/dist/agy-hud.js doctor`,用肉眼查看里面的图标探针。终端不会回传自己画了什么字形。如果看到方块,二选一处理:
+按[CLI 命令](#cli-命令)用所选运行时执行不带 `--json` 的 `doctor`,在运行 Antigravity CLI 的终端里查看图标探针。终端不会回传自己画了什么字形。如果看到方块,二选一处理:
 
 A. 关闭图标。下次重绘会切为纯文本 `3.8 Flash High | Pro | dev`。如果 `doctor` 的 `config` 行已经指向别处的文件(例如插件目录内),请修改那一个文件,避免它压住 `~/.config`。
 
@@ -284,7 +284,7 @@ GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,�
 
 ### 配额缓存
 
-标为 `disabled` 的配额桶会隐藏。CLI 提供 `remaining_amount` 且没有可用的比例时，HUD 会显示 `12.5 left` 这样的数值，省略进度条，最多保留两位小数，从一百万起用 `M`、`B`、`T` 缩写。只放得下一个窗口时，已耗尽的绝对余量优先于百分比显示。
+标为 `disabled` 的配额桶会隐藏。CLI 提供 `remaining_amount` 且没有有限比例值时，HUD 会显示 `12.5 left` 这样的数值，省略进度条，最多保留两位小数，从一百万起用 `M`、`B`、`T` 缩写。只放得下一个窗口时，已耗尽的窗口优先，并列时按原顺序选择。
 
 #### 配额桶选择
 

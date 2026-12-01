@@ -141,7 +141,7 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `context_value` | `"percent"` | Sets the context readout to `percent`, `tokens`, or `both`. |
 | `usage_value` | `"remaining"` | Sets the quota readout to `remaining` or `percent`. |
 | `show_tokens` | `false` | Adds a line showing what the current context is made of. |
-| `show_token_speed` | `false` | Appends latest response TTFT and output speed to the token line. |
+| `show_token_speed` | `false` | Shows TTFT for the latest response with output and the latest valid decode speed for that model, when available. |
 | `debug` | `false` | Prints debug output; keep off in normal use. |
 
 For field formatting, CLI version minimums, token line behavior, and Antigravity `settings.json` flags such as `stack_with_default`, see [Config field details](#config-field-details) and [CLI version history and wiring](#cli-version-history-and-wiring).
@@ -150,7 +150,7 @@ For field formatting, CLI version minimums, token line behavior, and Antigravity
 
 On each redraw, `statusline` reads the JSON payload from Antigravity CLI on stdin, combines it with local config and cache files, and prints the HUD.
 
-On CLI 1.0.8 and newer, `agy-hud` reads the official 5-hour and weekly quota fields from the payload first and shows live reset countdowns. When a payload bucket lags behind recent usage, a fresh local cache supplies the newer reading. On CLI 1.1.x and earlier, quota refreshes query the local loopback server directly. On CLI 1.2.2 and newer the interactive CLI’s loopback server refuses requests without a CSRF token, and on Windows agy-hud does not probe it. In both cases refreshes run `agy -p /usage --output-format json` in the background instead. See [Quota cache](#quota-cache) for bucket and merge rules.
+On CLI 1.0.8 and newer, `agy-hud` reads the official 5-hour and weekly quota fields from the payload first and shows live reset countdowns. A fresh local cache can update a lagging payload reading under the merge rules below. On CLI 1.1.x and earlier, quota refreshes query the local loopback server directly. On CLI 1.2.2 and newer the interactive CLI’s loopback server refuses requests without a CSRF token, and on Windows agy-hud does not probe it. In both cases refreshes run `agy -p /usage --output-format json` in the background instead. See [Quota cache](#quota-cache) for bucket and merge rules.
 
 Background refreshes only fire when Antigravity CLI redraws the status line, never while a session is genuinely idle. The `/usage` fallback runs at most once every 60 seconds while active or just settled, and once every 5 minutes when idle, protected by a global lock and exponential backoff on failures.
 
@@ -158,11 +158,11 @@ Background refreshes only fire when Antigravity CLI redraws the status line, nev
 
 ## Privacy and security
 
-- `statusline` reads only stdin, local config, and local cache files. It sends no network traffic.
-- Quota refreshes contact only local loopback services or run the official `agy -p /usage` command, which uses your existing `agy` sign-in. `agy-hud` makes no network requests of its own, never stores loopback CSRF tokens, and never prints tokens, cookies, raw probe replies, or `/usage` error text.
+- Rendering reads stdin, local config and cache files, local Git metadata, and the conversation database when the token line is enabled.
+- `agy-hud` sends requests directly only to local Antigravity loopback services. For the `/usage` fallback, the official `agy` process makes the external request using your existing sign-in. `agy-hud` never stores loopback CSRF tokens or prints tokens, cookies, raw probe replies, or `/usage` error text.
 - The renderer never prints emails, session IDs, conversation IDs, transcript paths, tokens, CSRF values, cookies, keys, or full workspace paths. Git branch detection reads `.git/HEAD` directly without running `git`.
 - When `node` is not on `PATH`, `hooks/status-line.sh` reads only version-manager directory names, nvm aliases, and the nodenv `version` file. It writes nothing and launches only that Node binary.
-- `doctor` reads local files and runs `agy plugin list --json` and, on Linux, `fc-list` for font discovery. It writes and sends nothing. Plain `doctor` output abbreviates home paths to `~/…` so you can paste it in issues, while `doctor --json` keeps absolute paths for local agents and should be reviewed before sharing.
+- `doctor` reads local files and runs `agy plugin list --json` and, on Linux, `fc-list` for font discovery. It writes and sends nothing. Plain `doctor` abbreviates paths under your home directory to `~/…`. Other absolute paths are retained. Check both plain and JSON output for local paths before sharing.
 - `show_tokens` and `show_token_speed` open `~/.gemini/antigravity-cli/conversations/<id>.db` read-only, using Bun or a Node version that honors read-only `node:sqlite`. While the CLI has the database open, its `-wal` and `-shm` files exist and a plain read-only open is used. SQLite may update the existing `-shm` shared index, including its modification time and bytes, while leaving the database and `-wal` contents unchanged. Once the CLI closes the database, about 30 seconds after a turn, SQLite opens it with `immutable=1` without changing or creating files. On Node that needs 22.15+, 23.10+ or 24+, and older supported Node versions hide the line until the next turn. If the CLI closes the database in the instant between that check and the end of a plain read, SQLite leaves the two files in place, until the CLI next uses and closes that database; no data is lost. They decode only token counts, timings and the model's name in `gen_metadata`, and never read message content. `agy-hud` saves no token data.
 - Do not paste raw probe payloads, logs, cookies, tokens, emails, or local paths into issues or pull requests.
 
@@ -194,7 +194,7 @@ npm ci && npm run build && npm test
 
 The four HUD icons use Nerd Font Private Use Area codepoints: model (`U+EE9C`), plan (`U+F0A3`), git branch (`U+E725`), and folder (`U+F07C`). The reset symbol `↻` is standard Unicode (`U+21BB`). Seeing `[?] 3.8 Flash High | [?] Pro | [?] dev` next to a normal `↻` means your terminal font lacks those glyphs, not that the plugin is broken.
 
-Run `node <plugin-root>/dist/agy-hud.js doctor` and read its icon probe yourself. Terminals never report which glyph they drew. If you see boxes, pick one option:
+Run plain `doctor` with your chosen runtime as shown in [CLI commands](#cli-commands), and read the icon probe in the terminal where you run Antigravity CLI. Terminals never report which glyph they drew. If you see boxes, pick one option:
 
 A. Turn icons off. The next redraw switches to plain text (`3.8 Flash High | Pro | dev`). If `doctor`'s `config` line names an existing file in another location, such as inside the plugin directory, edit that file so it does not shadow `~/.config`.
 
@@ -284,7 +284,7 @@ GitHub releases publish a single platform-independent plugin archive, `agy-hud.t
 
 ### Quota cache
 
-Buckets marked `disabled` are hidden. When the CLI reports `remaining_amount` without a usable fraction, the HUD displays it as `12.5 left`, without a progress bar, with at most two decimals and `M`, `B` or `T` from a million on. Where only one window fits, a used-up amount comes ahead of a percentage.
+Buckets marked `disabled` are hidden. When the CLI reports `remaining_amount` without a finite fraction, the HUD displays it as `12.5 left`, without a progress bar, with at most two decimals and `M`, `B` or `T` from a million on. Where only one window fits, exhausted windows take priority, with ties keeping the original order.
 
 #### Bucket selection
 
