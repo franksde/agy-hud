@@ -15,7 +15,6 @@ import {
   listCustomTitles,
   readFirstUserPrompt,
   resolveTitle,
-  safeConversationId,
   sanitizeTitleText,
   setCustomTitle,
   titlesDir
@@ -87,7 +86,8 @@ export function renderStatusline(
         // An unsafe ID or an unreadable file only costs the custom title.
       }
     }
-    const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title";
+    const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title" &&
+      (cfg.titleSource !== "auto" || sanitizeTitleText(payload.conversation_title) === "");
     const firstPrompt = needsFirstPrompt
       ? readFirstUserPrompt(payload.conversation_id, {
           homedir: summaryDeps.homedir,
@@ -521,14 +521,14 @@ function parseTitleFlags(args: string[]): { id?: string; rest: string[]; error?:
     }
     if (arg === "--id") {
       const next = args[i + 1];
-      if (!next) return { rest, error: "Missing value for --id." };
+      if (!next || next.startsWith("-")) return { rest, error: "Missing value for --id." };
       id = next;
       i += 1;
       continue;
     }
     if (arg.startsWith("--id=")) {
       const value = arg.slice("--id=".length);
-      if (!value) return { rest, error: "Missing value for --id." };
+      if (!value || value.startsWith("-")) return { rest, error: "Missing value for --id." };
       id = value;
       continue;
     }
@@ -540,7 +540,7 @@ function parseTitleFlags(args: string[]): { id?: string; rest: string[]; error?:
 // agy sets ANTIGRAVITY_CONVERSATION_ID for the commands a conversation runs. The status-line state file
 // is no substitute: it names whichever window redrew last.
 function resolveTargetConversationId(explicitId?: string): string {
-  return (explicitId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "").trim();
+  return explicitId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "";
 }
 
 function runTitleCommand(args: string[], stdout: WriteFn, stderr: WriteFn, dir: string): number {
@@ -570,10 +570,15 @@ function runTitleSubcommand(sub: string, args: string[], stdout: WriteFn, stderr
   }
 
   if (sub === "list") {
-    for (const [id, title] of listCustomTitles(dir)) {
+    const { titles, errors } = listCustomTitles(dir);
+    for (const [id, title] of titles) {
       stdout(`${id}\t${title}\n`);
     }
-    return 0;
+    for (const [id, error] of errors) {
+      const message = error instanceof Error ? error.message : String(error);
+      stderr(`${`${id}: ${message}`.replace(/[\r\n]/g, " ")}\n`);
+    }
+    return errors.length === 0 ? 0 : 2;
   }
 
   const conversationId = resolveTargetConversationId(parsed.id);
@@ -581,11 +586,6 @@ function runTitleSubcommand(sub: string, args: string[], stdout: WriteFn, stderr
     stderr("No conversation given: pass --id <conversation_id> (see `agy conversations list`), or have the agent run this command in the conversation.\n");
     return 2;
   }
-  if (!safeConversationId.test(conversationId)) {
-    stderr("Invalid conversation ID.\n");
-    return 2;
-  }
-
   if (sub === "get") {
     const current = getCustomTitle(conversationId, dir);
     if (current === "") {

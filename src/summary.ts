@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { visibleLen } from "./ansi";
 import { stripBom, TitleSource } from "./config";
 
 export const safeConversationId = /^[0-9A-Za-z_-]{1,128}$/;
+const titleConversationId = /^[0-9a-z][0-9a-z_-]{0,127}$/;
 
 // The summary is free text the user or the model chose, so it is reduced to one plain line: control
 // characters (newlines, ESC/OSC sequences, BEL) would otherwise break the HUD layout or reach the
@@ -12,13 +14,14 @@ export const safeConversationId = /^[0-9A-Za-z_-]{1,128}$/;
 // shape visible text (word breaks, ZWJ emoji, subdivision flags) and cost no columns of their own.
 export function sanitizeTitleText(raw: unknown): string {
   if (typeof raw !== "string") return "";
-  return raw
+  const text = raw
     .replace(/\p{Cc}/gu, " ")
     .replace(/(?![\u200C\u200D\u{E0020}-\u{E007F}])\p{Cf}/gu, "")
     .trim()
     .split(/\s+/)
     .filter(Boolean)
     .join(" ");
+  return visibleLen(text) > 0 ? text : "";
 }
 
 export function extractUserRequest(content: string): string {
@@ -57,11 +60,32 @@ export function resolveTranscriptPath(
   return base ? path.join(base, conversationId, ".system_generated", "logs", "transcript.jsonl") : null;
 }
 
-// The "content" string of a JSON line that was cut off: everything up to the last whole character or
-// escape, decoded as JSON.
+// Walk JSON strings and delimiters so nested fields cannot supply the record's type or content.
+// A cut string can contribute only its complete characters and escapes.
 function decodeCutContent(line: string): string {
-  const match = /"content":\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/.exec(line);
-  return match ? (JSON.parse(`"${match[1]}"`) as string) : "";
+  if (!line.trimStart().startsWith("{")) return "";
+  const tokens = /([{}\[\]])|"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)(")?(\s*:)?/g;
+  const stringValue = /\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)(")?/y;
+  let depth = 0;
+  let type: unknown;
+  let content = "";
+  for (const match of line.matchAll(tokens)) {
+    const [token, delimiter, value, closingQuote, colon] = match;
+    if (delimiter) {
+      depth += delimiter === "{" || delimiter === "[" ? 1 : -1;
+      if (depth === 0) break;
+    } else if (!closingQuote) {
+      break;
+    } else if (depth === 1 && colon) {
+      const key = JSON.parse('"' + value + '"');
+      if (key !== "type" && key !== "content") continue;
+      stringValue.lastIndex = match.index! + token.length;
+      const field = stringValue.exec(line);
+      if (key === "type") type = field?.[2] ? JSON.parse('"' + field[1] + '"') : undefined;
+      else content = field ? JSON.parse('"' + field[1] + '"') : "";
+    }
+  }
+  return type === "USER_INPUT" ? content : "";
 }
 
 // Reads only the leading bytes of the conversation transcript to locate the first USER_INPUT entry,
@@ -76,8 +100,8 @@ export function readFirstUserPrompt(conversationId: unknown, opts: ReadFirstProm
     const buf = Buffer.alloc(maxBytes);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     if (bytesRead <= 0) return "";
-    const chunk = buf.toString("utf8", 0, bytesRead);
-    for (const line of chunk.split("\n")) {
+    const lines = buf.toString("utf8", 0, bytesRead).split("\n");
+    for (const [index, line] of lines.entries()) {
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line) as { type?: unknown; content?: unknown };
@@ -87,8 +111,9 @@ export function readFirstUserPrompt(conversationId: unknown, opts: ReadFirstProm
         }
       } catch {
         // A very large first prompt can cross the read buffer boundary; decode the part that was read.
-        const text = line.includes('"USER_INPUT"') ? extractUserRequest(decodeCutContent(line)) : "";
-        if (text !== "") return text;
+        if (bytesRead === maxBytes && index === lines.length - 1) {
+          return extractUserRequest(decodeCutContent(line));
+        }
       }
     }
   } catch {
@@ -128,7 +153,7 @@ export function titlesDir(
 const titleExt = ".txt";
 
 function titlePath(conversationId: string, dir: string): string {
-  if (!safeConversationId.test(conversationId)) {
+  if (!titleConversationId.test(conversationId)) {
     throw new Error("Invalid conversation ID.");
   }
   if (!dir) {
@@ -141,10 +166,14 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+function readCustomTitle(conversationId: string, dir: string): string {
+  return sanitizeTitleText(stripBom(fs.readFileSync(titlePath(conversationId, dir), "utf8")));
+}
+
 // "" when no title is set; throws when there is one that cannot be read.
 export function getCustomTitle(conversationId: string, dir: string): string {
   try {
-    return sanitizeTitleText(stripBom(fs.readFileSync(titlePath(conversationId, dir), "utf8")));
+    return readCustomTitle(conversationId, dir);
   } catch (error) {
     if (isMissing(error)) return "";
     throw error;
@@ -159,8 +188,13 @@ export function setCustomTitle(conversationId: string, title: string, dir: strin
   }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = path.join(dir, `.${conversationId}.${process.pid}.${Date.now()}.tmp`);
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
   try {
-    fs.writeFileSync(tmpPath, `${clean}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.writeFileSync(fd, `${clean}\n`, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (error) {
     fs.rmSync(tmpPath, { force: true });
@@ -179,21 +213,26 @@ export function clearCustomTitle(conversationId: string, dir: string): boolean {
   }
 }
 
-export function listCustomTitles(dir: string): Array<[string, string]> {
+export function listCustomTitles(dir: string): { titles: Array<[string, string]>; errors: Array<[string, unknown]> } {
+  const titles: Array<[string, string]> = [];
+  const errors: Array<[string, unknown]> = [];
   let names: string[];
   try {
     names = fs.readdirSync(dir);
   } catch (error) {
-    if (isMissing(error)) return [];
+    if (isMissing(error)) return { titles, errors };
     throw error;
   }
-  return names
-    .filter(name => name.endsWith(titleExt))
-    .map(name => name.slice(0, -titleExt.length))
-    .filter(id => safeConversationId.test(id))
-    .sort()
-    .map((id): [string, string] => [id, getCustomTitle(id, dir)])
-    .filter(([, title]) => title !== "");
+  const ids = names.filter(name => name.endsWith(titleExt)).map(name => name.slice(0, -titleExt.length));
+  for (const id of ids.sort()) {
+    try {
+      const title = readCustomTitle(id, dir);
+      if (title !== "") titles.push([id, title]);
+    } catch (error) {
+      errors.push([id, error]);
+    }
+  }
+  return { titles, errors };
 }
 
 export interface ResolveTitleInput {

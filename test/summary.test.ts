@@ -85,14 +85,14 @@ test("custom titles support set, get, list, clear, and sanitization", t => {
   const dir = path.join(mkTempDir(t), "agy-hud", "titles");
 
   assert.equal(getCustomTitle("conv-1", dir), "");
-  assert.deepEqual(listCustomTitles(dir), []);
+  assert.deepEqual(listCustomTitles(dir), { titles: [], errors: [] });
 
   const saved = setCustomTitle("conv-1", "Fix\nauth\x1b[31m timeout", dir);
   assert.equal(saved, "Fix auth [31m timeout");
   assert.equal(getCustomTitle("conv-1", dir), "Fix auth [31m timeout");
 
   setCustomTitle("conv-2", "Refactor quota probe", dir);
-  assert.deepEqual(listCustomTitles(dir), [
+  assert.deepEqual(listCustomTitles(dir).titles, [
     ["conv-1", "Fix auth [31m timeout"],
     ["conv-2", "Refactor quota probe"]
   ]);
@@ -100,7 +100,7 @@ test("custom titles support set, get, list, clear, and sanitization", t => {
   assert.equal(clearCustomTitle("conv-1", dir), true);
   assert.equal(clearCustomTitle("conv-1", dir), false);
   assert.equal(getCustomTitle("conv-1", dir), "");
-  assert.deepEqual(listCustomTitles(dir), [["conv-2", "Refactor quota probe"]]);
+  assert.deepEqual(listCustomTitles(dir).titles, [["conv-2", "Refactor quota probe"]]);
 
   assert.throws(() => setCustomTitle("../bad", "hello", dir));
   assert.throws(() => setCustomTitle("conv-1", "   \n\t  ", dir));
@@ -123,13 +123,11 @@ test("each conversation has its own private file, so one set cannot touch anothe
   }
 });
 
-test("conversation IDs named after object properties are ordinary IDs", t => {
+test("constructor is an ordinary title ID", t => {
   const dir = mkTempDir(t);
-  for (const id of ["__proto__", "constructor"]) {
-    assert.equal(getCustomTitle(id, dir), "");
-    setCustomTitle(id, `Title of ${id}`, dir);
-    assert.equal(getCustomTitle(id, dir), `Title of ${id}`);
-  }
+  assert.equal(getCustomTitle("constructor", dir), "");
+  setCustomTitle("constructor", "Constructor title", dir);
+  assert.equal(getCustomTitle("constructor", dir), "Constructor title");
 });
 
 test("listing ignores files that are not custom titles", t => {
@@ -138,7 +136,7 @@ test("listing ignores files that are not custom titles", t => {
   fs.writeFileSync(path.join(dir, ".conv-2.123.tmp"), "half");
   fs.writeFileSync(path.join(dir, "note.md"), "not a title");
   fs.writeFileSync(path.join(dir, "blank.txt"), "\n");
-  assert.deepEqual(listCustomTitles(dir), [["conv-1", "First"]]);
+  assert.deepEqual(listCustomTitles(dir), { titles: [["conv-1", "First"]], errors: [] });
 });
 
 test("a failed save reports the error and leaves no temporary file", t => {
@@ -149,12 +147,14 @@ test("a failed save reports the error and leaves no temporary file", t => {
 });
 
 test("titlesDir honors AGY_HUD_TITLES_DIR and absolute XDG_CONFIG_HOME", () => {
-  assert.equal(titlesDir({ AGY_HUD_TITLES_DIR: "/tmp/custom-titles" }, "/home/u"), "/tmp/custom-titles");
-  const xdg = path.resolve("/home/u/.xdg");
-  assert.equal(titlesDir({ XDG_CONFIG_HOME: xdg }, "/home/u"), path.join(xdg, "agy-hud", "titles"));
+  const home = path.join(os.tmpdir(), "test-home");
+  const explicit = path.join(home, "custom-titles");
+  assert.equal(titlesDir({ AGY_HUD_TITLES_DIR: explicit }, home), explicit);
+  const xdg = path.join(home, ".xdg");
+  assert.equal(titlesDir({ XDG_CONFIG_HOME: xdg }, home), path.join(xdg, "agy-hud", "titles"));
   assert.equal(
-    titlesDir({ XDG_CONFIG_HOME: "relative/dir" }, "/home/u"),
-    path.join("/home/u", ".config", "agy-hud", "titles")
+    titlesDir({ XDG_CONFIG_HOME: path.join("relative", "dir") }, home),
+    path.join(home, ".config", "agy-hud", "titles")
   );
 });
 
@@ -376,7 +376,7 @@ test("CLI title subcommand never falls back to the window that redrew last", asy
     assert.equal(res.out, "");
     assert.match(res.err, /--id/);
   }
-  assert.deepEqual(listCustomTitles(dir), [["other-window", "Keep me"]]);
+  assert.deepEqual(listCustomTitles(dir).titles, [["other-window", "Keep me"]]);
 });
 
 test("CLI title subcommand reports an unreadable title instead of calling it unset", async t => {
@@ -420,6 +420,150 @@ test("a first prompt cut by the read buffer is unescaped like JSON", t => {
 });
 
 const highConfig = { ...defaultConfig(), color: false, showIcons: false, showTitle: true, titlePriority: "high" as const };
+
+test("title commands reject noncanonical IDs without touching the lowercase title", async t => {
+  const dir = mkTempDir(t);
+  setCustomTitle("conva", "Keep me", dir);
+  for (const id of ["ConvA", "__proto__", "_conv", "a".repeat(129), " conva "]) {
+    for (const sub of ["get", "clear", "set"]) {
+      const args = ["title", sub, "--id", id, ...(sub === "set" ? ["Replacement"] : [])];
+      assert.deepEqual(await runTitle(args, dir), { code: 2, out: "", err: "Invalid conversation ID.\n" });
+    }
+  }
+  assert.equal(getCustomTitle("conva", dir), "Keep me");
+  assert.deepEqual(fs.readdirSync(dir), ["conva.txt"]);
+});
+
+test("title list reports invalid title IDs and still lists valid ones", async t => {
+  const dir = mkTempDir(t);
+  setCustomTitle("healthy", "Keep me", dir);
+  fs.writeFileSync(path.join(dir, "Invalid.txt"), "Do not list");
+  const result = await runTitle(["title", "list"], dir);
+  assert.equal(result.code, 2);
+  assert.equal(result.out, "healthy\tKeep me");
+  assert.equal(result.err, "Invalid: Invalid conversation ID.\n");
+});
+
+function writeTranscript(brainDir: string, id: string, contents: string): string {
+  const logs = path.join(brainDir, id, ".system_generated", "logs");
+  fs.mkdirSync(logs, { recursive: true });
+  const file = path.join(logs, "transcript.jsonl");
+  fs.writeFileSync(file, contents);
+  return file;
+}
+
+test("rendering skips invalid custom title IDs but still reads their transcripts", t => {
+  const dir = mkTempDir(t);
+  const id = "ConvA";
+  fs.writeFileSync(path.join(dir, id + ".txt"), "Invalid custom title");
+  writeTranscript(dir, id, JSON.stringify({ type: "USER_INPUT", content: "Actual question" }));
+  const payload = JSON.stringify({ conversation_id: id, conversation_title: "CLI title", terminal_width: 140 });
+  const cfg = { ...highConfig, showGitBranch: false, titleSource: "first_prompt" as const };
+  const rendered = renderStatusline(payload, cfg, null, null, { titlesDir: dir, brainDir: dir, envTitle: "" });
+  assert.match(rendered, /Actual question/);
+});
+
+for (const flags of [["--id", "--"], ["--id", "--other"], ["--id=-x"]]) {
+  test("title set treats " + flags.join(" ") + " as missing an ID", async t => {
+    const dir = mkTempDir(t);
+    const env = { ANTIGRAVITY_CONVERSATION_ID: "current" };
+    const result = await runTitle(["title", "set", ...flags, "Unscoped title"], dir, env);
+    assert.match(result.err, /^Missing value for --id\.\n/);
+    assert.equal(result.code, 2);
+    assert.equal(result.out, "");
+    assert.deepEqual(fs.readdirSync(dir), []);
+  });
+}
+
+test("auto opens the transcript only when the cleaned CLI title is empty", t => {
+  const dir = mkTempDir(t);
+  const transcript = writeTranscript(dir, "conv-auto", JSON.stringify({ type: "USER_INPUT", content: "Actual question" }));
+  const openSync = t.mock.method(fs, "openSync");
+  const cfg = { ...highConfig, showGitBranch: false, titleSource: "auto" as const };
+  const draw = (title: string) => renderStatusline(
+    JSON.stringify({ conversation_id: "conv-auto", conversation_title: title, terminal_width: 140 }),
+    cfg, null, null, { titlesDir: dir, brainDir: dir, envTitle: "" }
+  );
+  const transcriptOpens = () => openSync.mock.calls.filter(call => call.arguments[0] === transcript).length;
+  assert.match(draw(" \u200b CLI title "), /CLI title/);
+  assert.equal(transcriptOpens(), 0);
+  assert.match(draw(" \u200b "), /Actual question/);
+  assert.equal(transcriptOpens(), 1);
+});
+
+test("title list prints all healthy titles and reports each unreadable entry", async t => {
+  const dir = mkTempDir(t);
+  setCustomTitle("a-healthy", "First", dir);
+  setCustomTitle("z-healthy", "Last", dir);
+  for (const id of ["broken-a", "broken-b"]) fs.mkdirSync(path.join(dir, id + ".txt"));
+  const result = await runTitle(["title", "list"], dir);
+  assert.equal(result.out, "a-healthy\tFirst\nz-healthy\tLast");
+  assert.equal(result.code, 2);
+  const errors = result.err.trimEnd().split("\n");
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /^broken-a: .+/);
+  assert.match(errors[1], /^broken-b: .+/);
+});
+
+test("title list reports a listed file whose read returns ENOENT", async t => {
+  const dir = mkTempDir(t);
+  setCustomTitle("healthy", "Keep me", dir);
+  t.mock.method(fs, "readdirSync", () => ["healthy.txt", "missing.txt"], { times: 1 });
+  const result = await runTitle(["title", "list"], dir);
+  assert.equal(result.out, "healthy\tKeep me");
+  assert.equal(result.code, 2);
+  assert.match(result.err, /^missing: ENOENT/);
+  assert.equal((await runTitle(["title", "get", "--id", "missing"], dir)).code, 1);
+});
+
+test("readFirstUserPrompt skips a malformed line followed by a newline", t => {
+  const brainDir = mkTempDir(t);
+  const malformed = '{"type":"USER_INPUT","content":"Wrong question"';
+  const valid = JSON.stringify({ type: "USER_INPUT", content: "Actual question" });
+  writeTranscript(brainDir, "conv-cut", malformed + "\r\n" + valid);
+  assert.equal(readFirstUserPrompt("conv-cut", { brainDir }), "Actual question");
+});
+
+test("readFirstUserPrompt skips malformed data at EOF when the buffer was not filled", t => {
+  const brainDir = mkTempDir(t);
+  writeTranscript(brainDir, "conv-cut", '{"type":"USER_INPUT","content":"Wrong question');
+  assert.equal(readFirstUserPrompt("conv-cut", { brainDir }), "");
+});
+
+test("readFirstUserPrompt requires a top-level USER_INPUT type in the cut line", t => {
+  const brainDir = mkTempDir(t);
+  const record = { type: "SYSTEM", detail: { type: "USER_INPUT" }, content: "Wrong question ".repeat(100) };
+  writeTranscript(brainDir, "conv-cut", JSON.stringify(record));
+  assert.equal(readFirstUserPrompt("conv-cut", { brainDir, maxBytes: 120 }), "");
+});
+
+test("setting a zero-column title fails without creating a file", async t => {
+  const dir = mkTempDir(t);
+  const result = await runTitle(["title", "set", "--id", "conv-1", "\u200d"], dir);
+  assert.deepEqual(result, { code: 2, out: "", err: "Summary text must not be empty.\n" });
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(setCustomTitle("conv-1", "👩\u200d💻", dir), "👩\u200d💻");
+});
+
+for (const candidate of ["envTitle", "customTitle", "conversationTitle", "firstPrompt"] as const) {
+  test("resolveTitle falls back when " + candidate + " has zero columns", () => {
+    const input = candidate === "conversationTitle"
+      ? { firstPrompt: "Fallback", source: "auto" as const }
+      : { conversationTitle: "Fallback", source: "first_prompt" as const };
+    assert.equal(resolveTitle({ ...input, [candidate]: "\u200d" }), "Fallback");
+  });
+}
+
+test("a title save respects an existing temporary file", t => {
+  const dir = mkTempDir(t);
+  const now = 123456789;
+  const tmp = path.join(dir, [".conv-1", process.pid, now, "tmp"].join("."));
+  fs.writeFileSync(tmp, "Owned by another save");
+  t.mock.method(Date, "now", () => now);
+  assert.throws(() => setCustomTitle("conv-1", "Replacement", dir), { code: "EEXIST" });
+  assert.equal(fs.readFileSync(tmp, "utf8"), "Owned by another save");
+  assert.deepEqual(fs.readdirSync(dir), [path.basename(tmp)]);
+});
 
 test("a high-priority title on the single line never pushes out Context or Usage", () => {
   const payload: Payload = {

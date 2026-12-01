@@ -890,9 +890,11 @@ var import_node_fs6 = __toESM(require("node:fs"));
 var import_node_os2 = __toESM(require("node:os"));
 var import_node_path4 = __toESM(require("node:path"));
 var safeConversationId = /^[0-9A-Za-z_-]{1,128}$/;
+var titleConversationId = /^[0-9a-z][0-9a-z_-]{0,127}$/;
 function sanitizeTitleText(raw) {
   if (typeof raw !== "string") return "";
-  return raw.replace(new RegExp("\\p{Cc}", "gu"), " ").replace(new RegExp("(?![\\u200C\\u200D\\u{E0020}-\\u{E007F}])\\p{Cf}", "gu"), "").trim().split(/\s+/).filter(Boolean).join(" ");
+  const text = raw.replace(new RegExp("\\p{Cc}", "gu"), " ").replace(new RegExp("(?![\\u200C\\u200D\\u{E0020}-\\u{E007F}])\\p{Cf}", "gu"), "").trim().split(/\s+/).filter(Boolean).join(" ");
+  return visibleLen(text) > 0 ? text : "";
 }
 function extractUserRequest(content) {
   const reqMatch = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
@@ -917,8 +919,29 @@ function resolveTranscriptPath(conversationId, homedir = import_node_os2.default
   return base ? import_node_path4.default.join(base, conversationId, ".system_generated", "logs", "transcript.jsonl") : null;
 }
 function decodeCutContent(line) {
-  const match = /"content":\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/.exec(line);
-  return match ? JSON.parse(`"${match[1]}"`) : "";
+  if (!line.trimStart().startsWith("{")) return "";
+  const tokens = /([{}\[\]])|"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)(")?(\s*:)?/g;
+  const stringValue = /\s*"((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)(")?/y;
+  let depth = 0;
+  let type;
+  let content = "";
+  for (const match of line.matchAll(tokens)) {
+    const [token, delimiter, value, closingQuote, colon] = match;
+    if (delimiter) {
+      depth += delimiter === "{" || delimiter === "[" ? 1 : -1;
+      if (depth === 0) break;
+    } else if (!closingQuote) {
+      break;
+    } else if (depth === 1 && colon) {
+      const key = JSON.parse('"' + value + '"');
+      if (key !== "type" && key !== "content") continue;
+      stringValue.lastIndex = match.index + token.length;
+      const field = stringValue.exec(line);
+      if (key === "type") type = field?.[2] ? JSON.parse('"' + field[1] + '"') : void 0;
+      else content = field ? JSON.parse('"' + field[1] + '"') : "";
+    }
+  }
+  return type === "USER_INPUT" ? content : "";
 }
 function readFirstUserPrompt(conversationId, opts = {}) {
   const transcriptPath = resolveTranscriptPath(conversationId, opts.homedir, opts.brainDir);
@@ -930,8 +953,8 @@ function readFirstUserPrompt(conversationId, opts = {}) {
     const buf = Buffer.alloc(maxBytes);
     const bytesRead = import_node_fs6.default.readSync(fd, buf, 0, buf.length, 0);
     if (bytesRead <= 0) return "";
-    const chunk = buf.toString("utf8", 0, bytesRead);
-    for (const line of chunk.split("\n")) {
+    const lines = buf.toString("utf8", 0, bytesRead).split("\n");
+    for (const [index, line] of lines.entries()) {
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line);
@@ -940,8 +963,9 @@ function readFirstUserPrompt(conversationId, opts = {}) {
           if (text !== "") return text;
         }
       } catch {
-        const text = line.includes('"USER_INPUT"') ? extractUserRequest(decodeCutContent(line)) : "";
-        if (text !== "") return text;
+        if (bytesRead === maxBytes && index === lines.length - 1) {
+          return extractUserRequest(decodeCutContent(line));
+        }
       }
     }
   } catch {
@@ -972,7 +996,7 @@ function titlesDir(env = process.env, homedir = import_node_os2.default.homedir(
 }
 var titleExt = ".txt";
 function titlePath(conversationId, dir) {
-  if (!safeConversationId.test(conversationId)) {
+  if (!titleConversationId.test(conversationId)) {
     throw new Error("Invalid conversation ID.");
   }
   if (!dir) {
@@ -983,9 +1007,12 @@ function titlePath(conversationId, dir) {
 function isMissing(error) {
   return error.code === "ENOENT";
 }
+function readCustomTitle(conversationId, dir) {
+  return sanitizeTitleText(stripBom(import_node_fs6.default.readFileSync(titlePath(conversationId, dir), "utf8")));
+}
 function getCustomTitle(conversationId, dir) {
   try {
-    return sanitizeTitleText(stripBom(import_node_fs6.default.readFileSync(titlePath(conversationId, dir), "utf8")));
+    return readCustomTitle(conversationId, dir);
   } catch (error) {
     if (isMissing(error)) return "";
     throw error;
@@ -999,9 +1026,14 @@ function setCustomTitle(conversationId, title2, dir) {
   }
   import_node_fs6.default.mkdirSync(dir, { recursive: true, mode: 448 });
   const tmpPath = import_node_path4.default.join(dir, `.${conversationId}.${process.pid}.${Date.now()}.tmp`);
+  const fd = import_node_fs6.default.openSync(tmpPath, "wx", 384);
   try {
-    import_node_fs6.default.writeFileSync(tmpPath, `${clean}
-`, { encoding: "utf8", mode: 384 });
+    try {
+      import_node_fs6.default.writeFileSync(fd, `${clean}
+`, "utf8");
+    } finally {
+      import_node_fs6.default.closeSync(fd);
+    }
     import_node_fs6.default.renameSync(tmpPath, filePath);
   } catch (error) {
     import_node_fs6.default.rmSync(tmpPath, { force: true });
@@ -1019,14 +1051,25 @@ function clearCustomTitle(conversationId, dir) {
   }
 }
 function listCustomTitles(dir) {
+  const titles = [];
+  const errors = [];
   let names;
   try {
     names = import_node_fs6.default.readdirSync(dir);
   } catch (error) {
-    if (isMissing(error)) return [];
+    if (isMissing(error)) return { titles, errors };
     throw error;
   }
-  return names.filter((name) => name.endsWith(titleExt)).map((name) => name.slice(0, -titleExt.length)).filter((id) => safeConversationId.test(id)).sort().map((id) => [id, getCustomTitle(id, dir)]).filter(([, title2]) => title2 !== "");
+  const ids = names.filter((name) => name.endsWith(titleExt)).map((name) => name.slice(0, -titleExt.length));
+  for (const id of ids.sort()) {
+    try {
+      const title2 = readCustomTitle(id, dir);
+      if (title2 !== "") titles.push([id, title2]);
+    } catch (error) {
+      errors.push([id, error]);
+    }
+  }
+  return { titles, errors };
 }
 function resolveTitle(input) {
   const envText = sanitizeTitleText(input.envTitle);
@@ -2411,7 +2454,7 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
       } catch {
       }
     }
-    const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title";
+    const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title" && (cfg.titleSource !== "auto" || sanitizeTitleText(payload.conversation_title) === "");
     const firstPrompt = needsFirstPrompt ? readFirstUserPrompt(payload.conversation_id, {
       homedir: summaryDeps.homedir,
       brainDir: summaryDeps.brainDir
@@ -2759,14 +2802,14 @@ function parseTitleFlags(args) {
     }
     if (arg === "--id") {
       const next = args[i + 1];
-      if (!next) return { rest, error: "Missing value for --id." };
+      if (!next || next.startsWith("-")) return { rest, error: "Missing value for --id." };
       id = next;
       i += 1;
       continue;
     }
     if (arg.startsWith("--id=")) {
       const value = arg.slice("--id=".length);
-      if (!value) return { rest, error: "Missing value for --id." };
+      if (!value || value.startsWith("-")) return { rest, error: "Missing value for --id." };
       id = value;
       continue;
     }
@@ -2775,7 +2818,7 @@ function parseTitleFlags(args) {
   return { id, rest };
 }
 function resolveTargetConversationId(explicitId) {
-  return (explicitId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "").trim();
+  return explicitId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "";
 }
 function runTitleCommand(args, stdout, stderr, dir) {
   const sub = args[0];
@@ -2802,19 +2845,21 @@ function runTitleSubcommand(sub, args, stdout, stderr, dir) {
     return 2;
   }
   if (sub === "list") {
-    for (const [id, title2] of listCustomTitles(dir)) {
+    const { titles, errors } = listCustomTitles(dir);
+    for (const [id, title2] of titles) {
       stdout(`${id}	${title2}
 `);
     }
-    return 0;
+    for (const [id, error] of errors) {
+      const message = error instanceof Error ? error.message : String(error);
+      stderr(`${`${id}: ${message}`.replace(/[\r\n]/g, " ")}
+`);
+    }
+    return errors.length === 0 ? 0 : 2;
   }
   const conversationId = resolveTargetConversationId(parsed.id);
   if (conversationId === "") {
     stderr("No conversation given: pass --id <conversation_id> (see `agy conversations list`), or have the agent run this command in the conversation.\n");
-    return 2;
-  }
-  if (!safeConversationId.test(conversationId)) {
-    stderr("Invalid conversation ID.\n");
     return 2;
   }
   if (sub === "get") {

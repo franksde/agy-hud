@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The conversation title can come from elsewhere than the CLI (#21, by @jiangwenhan). `title_source` selects `title` (default), `first_prompt`, `auto` or `both`; `title set|get|clear|list` saves a summary per conversation; `AGY_HUD_TITLE` sets one for a terminal. `title_max_columns` changes the 24-column cap, and `title_priority: "high"` highlights the title and keeps it on narrow terminals, where it is shortened and never pushes out Context or Usage. With none of these set, nothing changes. Without `--id`, `title` uses the conversation whose agent runs the command, from `ANTIGRAVITY_CONVERSATION_ID`, and otherwise stops with an error. Measured on macOS with Antigravity CLI 1.5.21; not run on Windows.
+- The conversation title can come from elsewhere than the CLI (#21, by @jiangwenhan). `title_source` selects `title` (default), `first_prompt`, `auto` or `both`; `title set|get|clear|list` saves a summary per conversation; `AGY_HUD_TITLE` sets one for a terminal. `title_max_columns` changes the 24-column cap, and `title_priority: "high"` highlights the title and shortens the segment down to 12 columns (or its full width if shorter). It is omitted when even that width cannot fit, and never pushes out Context or Usage. With none of these set, nothing changes. Without `--id`, `title` uses the conversation whose agent runs the command, from `ANTIGRAVITY_CONVERSATION_ID`, and otherwise stops with an error. Measured on macOS with Antigravity CLI 1.5.21; not run on Windows.
 
 ## 0.1.20 — 2026-11-29
 
