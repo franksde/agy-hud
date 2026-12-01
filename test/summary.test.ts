@@ -325,19 +325,3 @@ test("CLI title subcommand sets, gets, lists, clears, and defaults to active con
     else process.env.AGY_HUD_QUOTA_CACHE = prevCache;
   }
 });
-
-test("hud-summary skill manifest exists and is staged by release workflow and READMEs", () => {
-  const root = path.join(__dirname, "..", "..");
-  const skillPath = path.join(root, "skills", "hud-summary", "SKILL.md");
-  const skill = fs.readFileSync(skillPath, "utf8");
-  assert.match(skill, /^---\r?\n(?:[\s\S]*?\r?\n)?name:\s*hud-summary\r?\n(?:[\s\S]*?\r?\n)?description:/);
-
-  for (const file of [".github/workflows/release.yml", "README.md", "README.zh-CN.md"]) {
-    const content = fs.readFileSync(path.join(root, file), "utf8");
-    assert.ok(
-      content.includes("skills/hud-summary/SKILL.md"),
-      `${file} should reference skills/hud-summary/SKILL.md`
-    );
-  }
-});
-
