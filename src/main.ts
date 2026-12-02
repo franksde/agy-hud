@@ -9,6 +9,16 @@ import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
 import { branch as gitBranch } from "./gitinfo";
 import { Payload, render } from "./statusline";
+import {
+  clearCustomTitle,
+  getCustomTitle,
+  listCustomTitles,
+  readFirstUserPrompt,
+  resolveTitle,
+  sanitizeTitleText,
+  setCustomTitle,
+  titlesDir
+} from "./summary";
 import { collectTokenMetrics, SqliteModule, TokenMetrics } from "./tokenMetrics";
 import { DoctorDeps, collectDoctorReport, formatDoctorReport } from "./doctor";
 
@@ -29,11 +39,19 @@ interface StatuslineRefreshState {
   lastActivityAt?: string;
 }
 
+export interface SummaryRenderDeps {
+  titlesDir?: string;
+  brainDir?: string;
+  homedir?: string;
+  envTitle?: string;
+}
+
 export function renderStatusline(
   input: string,
   cfg: Config = defaultConfig(),
   cache: Cache | null = null,
-  tokenMetrics: TokenMetrics | null = null
+  tokenMetrics: TokenMetrics | null = null,
+  summaryDeps: SummaryRenderDeps = {}
 ): string {
   if (input.trim() === "") {
     return "agy-hud";
@@ -57,12 +75,40 @@ export function renderStatusline(
       branch = sanitizedBranch(process.env.AGY_HUD_GIT_BRANCH ?? "");
     }
   }
+  let resolvedTitle: string | undefined;
+  if (cfg.showTitle) {
+    const envTitle = sanitizeTitleText(summaryDeps.envTitle ?? process.env.AGY_HUD_TITLE ?? "");
+    let customTitle = "";
+    if (envTitle === "" && typeof payload.conversation_id === "string") {
+      try {
+        customTitle = getCustomTitle(payload.conversation_id, summaryDeps.titlesDir ?? titlesDir());
+      } catch {
+        // An unsafe ID or an unreadable file only costs the custom title.
+      }
+    }
+    const needsFirstPrompt = envTitle === "" && customTitle === "" && cfg.titleSource !== "title" &&
+      (cfg.titleSource !== "auto" || sanitizeTitleText(payload.conversation_title) === "");
+    const firstPrompt = needsFirstPrompt
+      ? readFirstUserPrompt(payload.conversation_id, {
+          homedir: summaryDeps.homedir,
+          brainDir: summaryDeps.brainDir
+        })
+      : "";
+    resolvedTitle = resolveTitle({
+      conversationTitle: payload.conversation_title,
+      firstPrompt,
+      customTitle,
+      envTitle,
+      source: cfg.titleSource
+    });
+  }
   try {
     return render(payload, {
       config: cfg,
       quota: cache,
       tokenMetrics,
-      gitBranch: branch
+      gitBranch: branch,
+      resolvedTitle
     });
   } catch {
     return "agy-hud";
@@ -235,10 +281,13 @@ interface CliDeps {
   tokenMetricsHomedir?: string;
   tokenMetricsConversationsDir?: string;
   loadSqlite?: () => SqliteModule | null;
+  titlesDir?: string;
+  summaryBrainDir?: string;
+  summaryHomedir?: string;
 }
 
 function usage(write: WriteFn): void {
-  write("usage: agy-hud [statusline|quota refresh|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 
 // Font discovery is the only part of doctor that shells out, and only on Linux. A missing or
@@ -362,8 +411,16 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         tokenMetrics = null;
       }
     }
-    stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics)}\n`);
+    stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics, {
+      titlesDir: deps.titlesDir,
+      brainDir: deps.summaryBrainDir,
+      homedir: deps.summaryHomedir
+    })}\n`);
     return 0;
+  }
+
+  if (command === "title" || command === "summary") {
+    return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesDir ?? titlesDir());
   }
 
   if (command === "quota") {
@@ -443,6 +500,109 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
 
   usage(stderr);
   return 2;
+}
+
+function titleUsage(write: WriteFn): void {
+  write(
+    "usage: agy-hud title set [--id <conversation_id>] <text>\n" +
+    "       agy-hud title get [--id <conversation_id>]\n" +
+    "       agy-hud title clear [--id <conversation_id>]\n" +
+    "       agy-hud title list\n"
+  );
+}
+
+function parseTitleFlags(args: string[]): { id?: string; rest: string[]; error?: string } {
+  let id: string | undefined;
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      rest.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === "--id") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) return { rest, error: "Missing value for --id." };
+      id = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--id=")) {
+      const value = arg.slice("--id=".length);
+      if (!value || value.startsWith("-")) return { rest, error: "Missing value for --id." };
+      id = value;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { id, rest };
+}
+
+// agy sets ANTIGRAVITY_CONVERSATION_ID for the commands a conversation runs. The status-line state file
+// is no substitute: it names whichever window redrew last.
+function resolveTargetConversationId(explicitId?: string): string {
+  return explicitId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? "";
+}
+
+function runTitleCommand(args: string[], stdout: WriteFn, stderr: WriteFn, dir: string): number {
+  const sub = args[0];
+  if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
+    titleUsage(stderr);
+    return sub ? 0 : 2;
+  }
+  try {
+    return runTitleSubcommand(sub, args.slice(1), stdout, stderr, dir);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    stderr(`${sanitizeTitleText(message)}\n`);
+    return 2;
+  }
+}
+
+function runTitleSubcommand(sub: string, args: string[], stdout: WriteFn, stderr: WriteFn, dir: string): number {
+  const parsed = parseTitleFlags(args);
+  const text = parsed.rest.join(" ").trim();
+  const wellFormed = sub === "list" ? args.length === 0
+    : sub === "set" ? text !== ""
+    : (sub === "get" || sub === "clear") && parsed.rest.length === 0;
+  if (parsed.error || !wellFormed) {
+    if (parsed.error) stderr(`${parsed.error}\n`);
+    titleUsage(stderr);
+    return 2;
+  }
+
+  if (sub === "list") {
+    const { titles, errors } = listCustomTitles(dir);
+    for (const [id, title] of titles) {
+      stdout(`${id}\t${title}\n`);
+    }
+    for (const [id, error] of errors) {
+      const message = error instanceof Error ? error.message : String(error);
+      stderr(`${sanitizeTitleText(`${id}: ${message}`)}\n`);
+    }
+    return errors.length === 0 ? 0 : 2;
+  }
+
+  const conversationId = resolveTargetConversationId(parsed.id);
+  if (conversationId === "") {
+    stderr("No conversation given: pass --id <conversation_id> (see `agy conversations list`), or have the agent run this command in the conversation.\n");
+    return 2;
+  }
+  if (sub === "get") {
+    const current = getCustomTitle(conversationId, dir);
+    if (current === "") {
+      return 1;
+    }
+    stdout(`${current}\n`);
+    return 0;
+  }
+  if (sub === "clear") {
+    const removed = clearCustomTitle(conversationId, dir);
+    stdout(removed ? `Cleared custom summary for ${conversationId}.\n` : `No custom summary set for ${conversationId}.\n`);
+    return 0;
+  }
+  stdout(`${conversationId}\t${setCustomTitle(conversationId, text, dir)}\n`);
+  return 0;
 }
 
 function readStdin(stdin: NodeJS.ReadableStream, timeoutMs: number): Promise<string> {

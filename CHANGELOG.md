@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The conversation title can come from elsewhere than the CLI (#21, by @jiangwenhan). `title_source` selects `title` (default), `first_prompt`, `auto` or `both`; `title set|get|clear|list` saves a summary per conversation; `AGY_HUD_TITLE` sets one for a terminal. `title_max_columns` changes the 24-column cap, and `title_priority: "high"` highlights the title and shortens the segment down to 12 columns (or its full width if shorter). It is omitted when even that width cannot fit, and never pushes out Context or Usage. With none of these set, nothing changes. Without `--id`, `title` uses the conversation whose agent runs the command, from `ANTIGRAVITY_CONVERSATION_ID`, and otherwise stops with an error. Measured on macOS with Antigravity CLI 1.5.21; not run on Windows.
+
 ## 0.1.21 — 2026-12-01
 
 - Bun can run the HUD in place of Node (1.4+ recommended): `/statusline` starts the same bundle with `bun --config=<plugin-root>/bunfig.toml`. The release archive now carries that `bunfig.toml`, which keeps a workspace's `.env` files and `bunfig.toml` preloads out of the HUD and its background refresh. Existing Node hook and direct Node wiring commands continue to work after upgrading. On 2026-12-01, start-up was retimed with the release bundle on macOS at a system load of about 8–9. The commands were alternated over two rounds, with 60 runs per command. Median start-up was 47 ms on Bun 1.4.0 with `--config`, 69 ms on direct Node 24.22.1, and 81 ms through the Node hook. On macOS, Bun 1.0.36, 1.1.45, 1.2.23, 1.3.14, 1.4.0 and 1.4.5 all rendered the HUD. Before 1.4 there is no `node:sqlite`, so the token line is omitted, and before 1.3.3 the workspace's `.env` is still loaded. While the CLI has the database open, SQLite may update the existing `-shm` shared index. The database and `-wal` contents stay unchanged, and agy-hud saves no token data. CI does not run Bun.

@@ -1,5 +1,8 @@
 import fs from "node:fs";
 
+export type TitleSource = "title" | "auto" | "first_prompt" | "both";
+export type TitlePriority = "low" | "high";
+
 export interface Config {
   showModel: boolean;
   showProgressBar: boolean;
@@ -10,6 +13,9 @@ export interface Config {
   showAgentState: boolean;
   showCost: boolean;
   showTitle: boolean;
+  titleSource: TitleSource;
+  titleMaxColumns: number;
+  titlePriority: TitlePriority;
   showMode: boolean;
   showIcons: boolean;
   showTokens: boolean;
@@ -30,6 +36,9 @@ export function defaultConfig(): Config {
     showAgentState: true,
     showCost: true,
     showTitle: false,
+    titleSource: "title",
+    titleMaxColumns: 24,
+    titlePriority: "low",
     showMode: true,
     showIcons: true,
     showTokens: false,
@@ -77,6 +86,24 @@ function merge(base: Config, patch: Record<string, unknown>): Config {
   if (typeof patch.show_agent_state === "boolean") base.showAgentState = patch.show_agent_state;
   if (typeof patch.show_cost === "boolean") base.showCost = patch.show_cost;
   if (typeof patch.show_title === "boolean") base.showTitle = patch.show_title;
+  if (
+    patch.title_source === "title" ||
+    patch.title_source === "auto" ||
+    patch.title_source === "first_prompt" ||
+    patch.title_source === "both"
+  ) {
+    base.titleSource = patch.title_source;
+  }
+  if (
+    typeof patch.title_max_columns === "number" &&
+    Number.isFinite(patch.title_max_columns) &&
+    patch.title_max_columns >= 8
+  ) {
+    base.titleMaxColumns = Math.min(200, Math.trunc(patch.title_max_columns));
+  }
+  if (patch.title_priority === "low" || patch.title_priority === "high") {
+    base.titlePriority = patch.title_priority;
+  }
   if (typeof patch.show_mode === "boolean") base.showMode = patch.show_mode;
   if (typeof patch.show_icons === "boolean") base.showIcons = patch.show_icons;
   if (typeof patch.show_tokens === "boolean") base.showTokens = patch.show_tokens;
