@@ -31,6 +31,19 @@ test("parses /usage buckets into the payload's bucket shape", () => {
   });
 });
 
+test("parses absolute quota and retains a disabled bucket without a reset time", () => {
+  const reset_time = "2026-09-25T14:51:03Z";
+  assert.deepEqual(parseUsageOutput(usageJson([
+    { id: "gemini-5h", disabled: true, remaining_fraction: 0.4 },
+    { id: "gemini-weekly", remaining_amount: 12.5, reset_time },
+    { id: "invalid-amount", remaining_amount: -12, reset_time }
+  ])), {
+    "gemini-5h": { disabled: true },
+    "gemini-weekly": { remaining_amount: 12.5, reset_time },
+    "3p-5h": { remaining_fraction: 1, reset_time: "2026-09-25T18:52:41Z" }
+  });
+});
+
 // Shape of `agy -p /usage --output-format json` on Antigravity CLI 1.5.15 (Pro plan, Nov 2026):
 // Argon shares the Gemini Models group (no separate gemini-argon-wtu-weekly bucket) and untouched
 // third-party buckets report epoch 0 ("1970-01-01T00:00:00Z").

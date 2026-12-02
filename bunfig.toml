@@ -1,0 +1,2 @@
+# The status line can run from any workspace. Keep its environment independent of that workspace.
+env = false

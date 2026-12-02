@@ -67,6 +67,7 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
 
   let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
   let last: DecodedGenMetadata | null = null, decoded = false, model: string | undefined;
+  const speeds = new Map<string, number>();
   try {
     const sqlite = (opts.loadSqlite ?? defaultLoadSqlite)();
     const rows = sqlite && readRows(sqlite, dbPath);
@@ -89,7 +90,11 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
         model = d.outputTokens > 0 ? d.model : undefined;
         decoded = true;
         // TTFT and speed come from the latest response with output; some conversations end with an all-zero row.
-        if (d.outputTokens > 0) last = d;
+        if (d.outputTokens > 0) {
+          last = d;
+          const speed = decodeSpeed(d);
+          if (speed !== undefined && d.model !== undefined) speeds.set(d.model, speed);
+        }
       }
     }
   } catch { return null; }
@@ -99,13 +104,10 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
 
   let ttftSeconds: number | undefined, tokensPerSecond: number | undefined;
   if (opts.includeSpeed && last) {
-    const ttft = last.ttftSeconds, gen = last.genDurationSeconds;
+    const ttft = last.ttftSeconds;
     if (ttft !== undefined && ttft > 0 && ttft <= 600) ttftSeconds = ttft;
-    // Thinking happens before the first token, so the speed spans TTFT plus generation.
-    if (ttftSeconds !== undefined && gen !== undefined && gen > 0 && ttftSeconds + gen >= 0.25 && last.outputTokens > 0) {
-      const tps = last.outputTokens / (ttftSeconds + gen);
-      if (Number.isFinite(tps) && tps <= 5000) tokensPerSecond = tps;
-    }
+    // A response too short to time shows the latest speed timed for the same model.
+    tokensPerSecond = decodeSpeed(last) ?? (last.model === undefined ? undefined : speeds.get(last.model));
   }
   const hasCounts = opts.includeCounts && total > 0;
   if (!hasCounts && ttftSeconds === undefined && tokensPerSecond === undefined) return null;
@@ -117,6 +119,17 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
     tokensPerSecond,
     model
   };
+}
+
+// Decode speed: output over the time after the first token, without the wait for it or for tools. The
+// first chunk brings many tokens at once, so a short duration reads far too fast and is not used.
+const minTimedSeconds = 2;
+
+function decodeSpeed(d: DecodedGenMetadata): number | undefined {
+  const gen = d.genDurationSeconds;
+  if (gen === undefined || gen < minTimedSeconds) return undefined;
+  const tps = d.outputTokens / gen;
+  return tps > 0 && tps <= 5000 ? tps : undefined;
 }
 
 // A UNC path becomes file://server/share, and SQLite rejects that authority; file:////server/share works.

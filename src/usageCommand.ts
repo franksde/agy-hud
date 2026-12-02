@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
-import { CachedQuotaBucket } from "./quota";
+import { CachedQuotaBucket, validQuotaAmount } from "./quota";
 
 // Antigravity CLI 1.2.2+ refuses the loopback probe for want of a CSRF token it never gives the
 // status line. `/usage` in print mode is the official read-only route: it starts no agent turn and
@@ -68,11 +68,19 @@ export function parseUsageOutput(stdout: string): Record<string, CachedQuotaBuck
       const bucket = record(raw);
       const id = bucket.id;
       const fraction = bucket.remaining_fraction;
+      const amount = bucket.remaining_amount;
       const reset = bucket.reset_time;
       if (typeof id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(id)) continue;
-      if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
+      if (bucket.disabled === true) {
+        quota[id] = { disabled: true };
+        continue;
+      }
       if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
-      quota[id] = { remaining_fraction: fraction, reset_time: reset };
+      if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
+        quota[id] = { remaining_fraction: fraction, reset_time: reset };
+      } else if (validQuotaAmount(amount)) {
+        quota[id] = { remaining_amount: amount, reset_time: reset };
+      }
     }
   }
   return Object.keys(quota).length > 0 ? quota : null;

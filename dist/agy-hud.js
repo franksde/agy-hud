@@ -248,6 +248,18 @@ function merge(base, patch) {
 
 // src/quota.ts
 var import_node_fs2 = __toESM(require("node:fs"));
+function validQuotaAmount(amount) {
+  return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
+}
+function formatQuotaAmount(amount) {
+  if (amount > 0 && amount < 0.01) return "<0.01";
+  const units = [[1, "", 1e6], [1e6, "M", 1e3], [1e9, "B", 1e3], [1e12, "T", 1e3]];
+  for (const [size, suffix, limit] of units) {
+    const value = Number((amount / size).toFixed(2));
+    if (value < limit) return `${value}${suffix}`;
+  }
+  return ">999T";
+}
 function load(cachePath) {
   let raw;
   try {
@@ -322,16 +334,15 @@ function parseLanguageServerInfo(psOutput) {
   }
   return null;
 }
+var agyCommand = /(?:^|\s)(?:\/\S+\/)?agy(?=\s|$)(?:\s+(\S+))?/;
 function parseAgyServerInfos(psOutput) {
   const infos = [];
   for (const line of psOutput.split(/\r?\n/)) {
-    if (!/(^|\s)(?:\/\S+\/)?agy(\s|$)/.test(line)) {
-      continue;
-    }
-    const parts = line.trim().split(/\s+/);
-    const pid = parts.length > 1 ? parts[1] : "";
-    if (pid !== "" && /^\d+$/.test(pid)) {
-      infos.push({ pid, csrfToken: "", kind: "agy" });
+    const row = line.match(/^\s*\S+\s+(\d+)\s+(.+)$/);
+    if (!row) continue;
+    const command = row[2].match(agyCommand);
+    if (command && command[1] !== "acp") {
+      infos.push({ pid: row[1], csrfToken: "", kind: "agy" });
     }
   }
   return infos;
@@ -491,7 +502,9 @@ function loadServerHint(cachePath, runtime) {
     if (!hint || typeof hint.pid !== "string" || !/^[1-9]\d{0,9}$/.test(hint.pid) || Number(hint.pid) > 2147483647 || !Number.isInteger(hint.port) || hint.port < 1 || hint.port > 65535 || typeof hint.identity !== "string" || hint.identity === "" || typeof hint.discoveredAt !== "string") return null;
     const age = runtime.now().getTime() - Date.parse(hint.discoveredAt);
     if (!Number.isFinite(age) || age < 0 || age >= 5 * 60 * 1e3) return null;
-    return processIdentity(runtime, hint.pid) === hint.identity ? hint : null;
+    if (processIdentity(runtime, hint.pid) !== hint.identity) return null;
+    const command = runtime.processCommand?.(hint.pid).trim().match(agyCommand);
+    return command?.index === 0 && command[1] !== "acp" ? hint : null;
   } catch {
     return null;
   }
@@ -519,7 +532,7 @@ async function tryRequest(runtime, port, csrfToken, signal) {
 }
 function defaultRuntime() {
   return {
-    ps: () => (0, import_node_child_process.execFileSync)("ps", ["aux"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
+    ps: () => (0, import_node_child_process.execFileSync)("ps", ["auxww"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
     lsof: (pid) => (0, import_node_child_process.execFileSync)("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
     request: queryLanguageServer,
     now: () => /* @__PURE__ */ new Date(),
@@ -533,6 +546,10 @@ function defaultRuntime() {
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
       return match && import_node_path.default.basename(match[1]) === "agy" ? identity : null;
     },
+    processCommand: (pid) => (0, import_node_child_process.execFileSync)("ps", ["-ww", "-p", pid, "-o", "args="], {
+      encoding: "utf8",
+      timeout: discoveryCommandTimeoutMs
+    }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
     writeFile: (filePath, data) => import_node_fs3.default.writeFileSync(filePath, data, { encoding: "utf8", mode: 384 }),
@@ -668,11 +685,19 @@ function parseUsageOutput(stdout) {
       const bucket = record(raw);
       const id = bucket.id;
       const fraction = bucket.remaining_fraction;
+      const amount = bucket.remaining_amount;
       const reset = bucket.reset_time;
       if (typeof id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(id)) continue;
-      if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
+      if (bucket.disabled === true) {
+        quota[id] = { disabled: true };
+        continue;
+      }
       if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
-      quota[id] = { remaining_fraction: fraction, reset_time: reset };
+      if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
+        quota[id] = { remaining_fraction: fraction, reset_time: reset };
+      } else if (validQuotaAmount(amount)) {
+        quota[id] = { remaining_amount: amount, reset_time: reset };
+      }
     }
   }
   return Object.keys(quota).length > 0 ? quota : null;
@@ -1107,7 +1132,8 @@ var colorRed = "\x1B[31m";
 var colorOrange = "\x1B[38;5;208m";
 var colorMuted = "\x1B[90m";
 var colorTitleHighlight = "\x1B[1;97m";
-function shortModelName(display) {
+var effortLabels = /* @__PURE__ */ new Map([["low", "Low"], ["medium", "Med"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]]);
+function shortModelName(display, effort) {
   let short = display.split("Gemini").join("");
   short = short.split("Claude").join("");
   short = short.split("Thinking").join("");
@@ -1116,10 +1142,12 @@ function shortModelName(display) {
   short = short.split(")").join("");
   short = short.split("Medium").join("Med");
   short = short.trim().split(/\s+/).filter(Boolean).join(" ");
-  if (visibleLen(short) > 18) {
-    short = `${truncateColumns(short, 15)}...`;
+  const suffix = short !== "" && effort !== void 0 && !/(?:^|[\s_-])(?:low|med(?:ium)?|(?:extra[ -]?)?high|x[ -]?high|max|extra)$/i.test(short) ? effortLabels.get(effort) : void 0;
+  const nameWidth = suffix === void 0 ? 18 : 17 - suffix.length;
+  if (visibleLen(short) > nameWidth) {
+    short = `${truncateColumns(short, nameWidth - 3)}...`;
   }
-  return short;
+  return suffix === void 0 ? short : `${short} ${suffix}`;
 }
 function formatCost(usd) {
   if (!Number.isFinite(usd) || usd <= 0) {
@@ -1170,7 +1198,7 @@ function render(payload, opts) {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width;
   const modelDisplay = payload.model?.display_name || payload.model?.id || "Gemini";
-  const modelSegment = renderModelSegment(shortModelName(modelDisplay), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
+  const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
   const ctxPct = contextPercent(payload.context_window);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
@@ -1240,38 +1268,18 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     ctx += `${progressBar(ctxPct, 10, config.color)} `;
   }
   ctx += contextValue(config, payload.context_window, ctxPct);
-  let usage2 = "";
-  if (quota.hasQuota) {
-    usage2 = usageLabel(config, quota, true);
-    if (quota.windows.length <= 1 && quota.reset !== "") {
-      usage2 += resetSuffix(config, quota.reset);
-    }
-  }
-  let line2 = joinHeader(ctx, usage2);
+  let line2 = joinHeader(ctx, usageLabel(config, quota, true));
   if (visibleLen(line2) > width) {
-    let usageNoBar = "";
-    if (quota.hasQuota) {
-      usageNoBar = usageLabel(config, quota, false);
-      if (quota.windows.length <= 1 && quota.reset !== "") {
-        usageNoBar += resetSuffix(config, quota.reset);
-      }
-    }
+    const usageNoBar = usageLabel(config, quota, false);
     line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
-  }
-  if (visibleLen(line2) > width) {
-    let usageCompact = "";
-    if (quota.hasQuota) {
-      usageCompact = usageLabel(config, quota, false);
-      if (quota.windows.length <= 1 && quota.reset !== "") {
-        usageCompact += resetSuffix(config, quota.reset);
-      }
+    if (visibleLen(line2) > width) {
+      line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
     }
-    line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageCompact);
   }
   if (visibleLen(line2) > width) {
     let coreUsage = "";
-    if (quota.hasQuota) {
-      coreUsage = `Use ${usageValue(config, quota.usagePct)}`;
+    if (quota.selected) {
+      coreUsage = `Use ${usageValue(config, quota.selected)}`;
     }
     line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
   }
@@ -1294,14 +1302,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   } else {
     tokens = "";
   }
-  let usage2 = "";
-  if (quota.hasQuota) {
-    let text = usageLabel(config, quota, false);
-    if (quota.windows.length <= 1 && quota.reset !== "") {
-      text += resetSuffix(config, quota.reset);
-    }
-    usage2 = colorize(text, colorMuted, config.color);
-  }
+  const usage2 = colorize(usageLabel(config, quota, false), colorMuted, config.color);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
   const titleText = renderTitle(rawTitle, config);
@@ -1450,7 +1451,8 @@ function quotaInfo(cache, modelDisplay, officialQuota, now) {
   const cacheInfo = cacheQuotaInfo(cache, modelDisplay);
   const official = officialQuotaInfo(officialQuota, modelDisplay);
   if (official !== null) {
-    if (official.hasQuota && cacheInfo !== null && cacheInfo.hasQuota && cacheIsFresh(cache, now)) {
+    const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota).some(({ key, label }) => label === "5h" && officialQuota[key]?.disabled === true);
+    if (official.selected && cacheInfo?.selected && !blocksLegacy5h && cacheIsFresh(cache, now)) {
       return mergeFreshCacheQuota(official, cacheInfo);
     }
     return official;
@@ -1476,25 +1478,29 @@ function liveCachedBuckets(cache, now) {
   }
   const live = {};
   for (const [key, bucket] of Object.entries(cache.quota)) {
-    const remaining = bucket?.remaining_fraction;
-    const reset = typeof bucket?.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
-    if (typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0 || remaining > 1 || !Number.isFinite(reset)) {
+    if (!bucket) continue;
+    if (bucket.disabled === true) {
+      if (cacheIsFresh(cache, now)) live[key] = { disabled: true };
       continue;
     }
+    const remaining = bucket.remaining_fraction;
+    const amount = bucket.remaining_amount;
+    const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+    const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
+    if (!fractionValid && !validQuotaAmount(amount) || !Number.isFinite(reset)) {
+      continue;
+    }
+    const reading = { ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }, reset_time: bucket.reset_time };
     if (isUnsetResetTime(reset)) {
-      if (remaining === 1) {
-        live[key] = { remaining_fraction: remaining, reset_time: bucket.reset_time };
+      if (remaining === 1 || !fractionValid && cacheIsFresh(cache, now)) {
+        live[key] = reading;
       }
       continue;
     }
     if (reset <= now.getTime()) {
       continue;
     }
-    live[key] = {
-      remaining_fraction: remaining,
-      reset_time: bucket.reset_time,
-      reset_in_seconds: Math.trunc((reset - now.getTime()) / 1e3)
-    };
+    live[key] = { ...reading, reset_in_seconds: Math.trunc((reset - now.getTime()) / 1e3) };
   }
   return Object.keys(live).length > 0 ? live : null;
 }
@@ -1502,19 +1508,25 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
   const merged = { ...official };
   for (const [key, fromCache] of Object.entries(cached)) {
     const fromPayload = Object.prototype.hasOwnProperty.call(official, key) ? official[key] : void 0;
-    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction)) {
+    if (fromPayload && (fromPayload.disabled === true || fromCache.disabled === true)) {
+      continue;
+    }
+    const payloadAmount = absoluteReading(fromPayload);
+    const cacheAmount = absoluteReading(fromCache);
+    if (!fromPayload || !Number.isFinite(fromPayload.remaining_fraction) && payloadAmount === void 0) {
       merged[key] = fromCache;
       continue;
     }
-    const payloadRemaining = fromPayload.remaining_fraction ?? 1;
-    const cacheRemaining = fromCache.remaining_fraction ?? 1;
+    const percentages = payloadAmount === void 0 && cacheAmount === void 0;
+    const payloadRemaining = payloadAmount ?? fromPayload.remaining_fraction ?? 1;
+    const cacheRemaining = cacheAmount ?? fromCache.remaining_fraction ?? 1;
     const payloadReset = typeof fromPayload.reset_time === "string" ? Date.parse(fromPayload.reset_time) : Number.NaN;
     const cacheReset = typeof fromCache.reset_time === "string" ? Date.parse(fromCache.reset_time) : Number.NaN;
     const payloadUnset = isUnsetResetTime(payloadReset);
     const payloadHasLiveSeconds = Number.isFinite(fromPayload.reset_in_seconds) && (fromPayload.reset_in_seconds ?? 0) > 0;
     const payloadHasReset = Number.isFinite(payloadReset) && payloadReset > 0;
     const cacheHasReset = Number.isFinite(cacheReset) && cacheReset > 0;
-    if (payloadRemaining < 1 && payloadUnset && !payloadHasLiveSeconds) {
+    if (percentages && payloadRemaining < 1 && payloadUnset && !payloadHasLiveSeconds) {
       if (cacheHasReset) {
         merged[key] = fromCache;
       }
@@ -1532,7 +1544,14 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
       }
       continue;
     }
-    if (payloadRemaining < 1 && cacheRemaining < 1 && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
+    if (payloadAmount === void 0 !== (cacheAmount === void 0)) {
+      continue;
+    }
+    if (!percentages && !cacheHasReset && (payloadHasReset || payloadHasLiveSeconds)) {
+      continue;
+    }
+    const bothConsumed = !percentages || payloadRemaining < 1 && cacheRemaining < 1;
+    if (bothConsumed && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
       continue;
     }
     if (cacheRemaining <= payloadRemaining) {
@@ -1540,6 +1559,9 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
     }
   }
   return merged;
+}
+function absoluteReading(bucket) {
+  return bucket && !Number.isFinite(bucket.remaining_fraction) && validQuotaAmount(bucket.remaining_amount) ? bucket.remaining_amount : void 0;
 }
 function cacheIsFresh(cache, now) {
   if (!cache?.timestamp) {
@@ -1564,6 +1586,7 @@ function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
     }
     sawKnownBucket = true;
     const bucket = officialQuota[key];
+    if (!bucket || bucket.disabled === true) continue;
     if (Number.isFinite(bucket.remaining_fraction)) {
       const usagePct = usagePercent({
         remainingFraction: bucket.remaining_fraction ?? 1,
@@ -1571,6 +1594,8 @@ function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
       });
       const reset = usagePct > 0 ? formatOfficialReset(bucket) : "";
       buckets.push({ label, usagePct, reset });
+    } else if (validQuotaAmount(bucket.remaining_amount)) {
+      buckets.push({ label, remainingAmount: bucket.remaining_amount, reset: formatOfficialReset(bucket) });
     }
   }
   if (buckets.length === 0) {
@@ -1579,41 +1604,38 @@ function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
   return quotaDisplay(buckets);
 }
 function mergeFreshCacheQuota(official, cache) {
-  if (!cache.hasQuota || cache.windows.length === 0) {
+  const cacheWindow = cache.selected;
+  const cachedPercent = cacheWindow?.usagePct;
+  if (cacheWindow === null || cachedPercent === void 0) {
     return official;
   }
-  const cacheWindow = cache.windows[0];
   const windows = official.windows.map((window) => {
-    if (window.label !== "5h") {
+    if (window.label !== "5h" || window.usagePct === void 0) {
       return window;
     }
-    if (cacheWindow.usagePct <= window.usagePct) {
+    if (cachedPercent <= window.usagePct) {
       return window;
     }
-    return { ...window, usagePct: cacheWindow.usagePct, reset: cacheWindow.reset };
+    return { label: window.label, usagePct: cachedPercent, reset: cacheWindow.reset };
   });
   const hasFiveHourWindow = windows.some((window) => window.label === "5h");
-  if (!hasFiveHourWindow && cacheWindow.usagePct > official.usagePct) {
+  if (!hasFiveHourWindow && official.selected?.usagePct !== void 0 && cachedPercent > official.selected.usagePct) {
     return cache;
   }
   return quotaDisplay(windows);
 }
 function quotaDisplay(windows) {
-  let selected = windows[0] ?? { label: "", usagePct: 0, reset: "" };
+  const used = (window) => window.remainingAmount === 0 ? 100 : window.usagePct ?? -1;
+  let selected = windows[0] ?? null;
   for (const window of windows.slice(1)) {
-    if (window.usagePct > selected.usagePct) {
+    if (used(window) > used(selected)) {
       selected = window;
     }
   }
-  return {
-    usagePct: selected.usagePct,
-    reset: selected.reset,
-    hasQuota: windows.length > 0,
-    windows
-  };
+  return { selected, windows };
 }
 function noQuota() {
-  return { usagePct: 0, reset: "", hasQuota: false, windows: [] };
+  return { selected: null, windows: [] };
 }
 var argonWeeklyKey = "gemini-argon-wtu-weekly";
 var geminiPlanKeys = ["gemini-5h", "gemini-weekly", argonWeeklyKey];
@@ -1687,32 +1709,25 @@ function contextPercent(ctx) {
 }
 function usageLabel(config, quota, withBar) {
   if (quota.windows.length > 1) {
-    return `Usage ${quota.windows.map((window) => usageWindowLabel(config, window, withBar)).join(" |  ")}`;
+    return `Usage ${quota.windows.map((window2) => usageWindowLabel(config, window2, withBar)).join(" |  ")}`;
   }
-  let label = "Usage ";
-  if (withBar && config.showProgressBar) {
-    label += `${usageBar(config, quota.usagePct)} `;
-  }
-  return label + usageValue(config, quota.usagePct);
+  const window = quota.selected;
+  if (window === null) return "";
+  const reset = window.reset === "" ? "" : resetSuffix(config, window.reset);
+  return `Usage ${quotaBar(config, window, withBar)}${usageValue(config, window)}${reset}`;
 }
 function usageWindowLabel(config, window, withBar) {
-  let label = "";
-  if (withBar && config.showProgressBar) {
-    label += `${usageBar(config, window.usagePct, 10)} `;
-  }
-  return label + usageWindowValue(config, window.usagePct) + inlineResetSuffix(config, window.reset);
+  return quotaBar(config, window, withBar, 10) + usageValue(config, window, true) + inlineResetSuffix(config, window.reset);
 }
-function usageWindowValue(config, usagePct) {
-  if (config.usageValue === "remaining") {
-    return `${formatInt(100 - usagePct)}%`;
-  }
-  return `${formatInt(usagePct)}%`;
+function quotaBar(config, window, withBar, width) {
+  return withBar && config.showProgressBar && window.usagePct !== void 0 ? `${usageBar(config, window.usagePct, width)} ` : "";
 }
-function usageValue(config, usagePct) {
+function usageValue(config, window, inline = false) {
+  if (window.remainingAmount !== void 0) return `${formatQuotaAmount(window.remainingAmount)} left`;
   if (config.usageValue === "remaining") {
-    return `${formatInt(100 - usagePct)}% left`;
+    return `${formatInt(100 - window.usagePct)}%${inline ? "" : " left"}`;
   }
-  return `${formatInt(usagePct)}%`;
+  return `${formatInt(window.usagePct)}%`;
 }
 function usageBar(config, usagePct, width = 8) {
   const fillPct = config.usageValue === "remaining" ? 100 - usagePct : usagePct;
@@ -1888,6 +1903,7 @@ function collectTokenMetrics(payload, opts) {
   if (!dbPath || !isFile(dbPath)) return null;
   let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
   let last = null, decoded = false, model;
+  const speeds = /* @__PURE__ */ new Map();
   try {
     const sqlite = (opts.loadSqlite ?? defaultLoadSqlite)();
     const rows = sqlite && readRows(sqlite, dbPath);
@@ -1906,7 +1922,11 @@ function collectTokenMetrics(payload, opts) {
         cacheRead = d.cacheReadTokens;
         model = d.outputTokens > 0 ? d.model : void 0;
         decoded = true;
-        if (d.outputTokens > 0) last = d;
+        if (d.outputTokens > 0) {
+          last = d;
+          const speed = decodeSpeed(d);
+          if (speed !== void 0 && d.model !== void 0) speeds.set(d.model, speed);
+        }
       }
     }
   } catch {
@@ -1917,12 +1937,9 @@ function collectTokenMetrics(payload, opts) {
   const outputTokens = Math.min(generated, total), inputTokens = total - outputTokens;
   let ttftSeconds, tokensPerSecond;
   if (opts.includeSpeed && last) {
-    const ttft = last.ttftSeconds, gen = last.genDurationSeconds;
+    const ttft = last.ttftSeconds;
     if (ttft !== void 0 && ttft > 0 && ttft <= 600) ttftSeconds = ttft;
-    if (ttftSeconds !== void 0 && gen !== void 0 && gen > 0 && ttftSeconds + gen >= 0.25 && last.outputTokens > 0) {
-      const tps = last.outputTokens / (ttftSeconds + gen);
-      if (Number.isFinite(tps) && tps <= 5e3) tokensPerSecond = tps;
-    }
+    tokensPerSecond = decodeSpeed(last) ?? (last.model === void 0 ? void 0 : speeds.get(last.model));
   }
   const hasCounts = opts.includeCounts && total > 0;
   if (!hasCounts && ttftSeconds === void 0 && tokensPerSecond === void 0) return null;
@@ -1934,6 +1951,13 @@ function collectTokenMetrics(payload, opts) {
     tokensPerSecond,
     model
   };
+}
+var minTimedSeconds = 2;
+function decodeSpeed(d) {
+  const gen = d.genDurationSeconds;
+  if (gen === void 0 || gen < minTimedSeconds) return void 0;
+  const tps = d.outputTokens / gen;
+  return tps > 0 && tps <= 5e3 ? tps : void 0;
 }
 function immutableUri(href) {
   return `${href.replace(/^file:\/\/(?=[^/])/, "file:////")}?immutable=1`;
@@ -2074,6 +2098,7 @@ function collectDoctorReport(deps) {
     homedir: deps.homedir,
     nodeVersion: deps.nodeVersion,
     nodeOk: nodeMajor(deps.nodeVersion) >= 18,
+    ...deps.bunVersion ? { bunVersion: deps.bunVersion } : {},
     platform: deps.platform,
     statuslineCommand: statusline.command,
     statuslineEnabled: statusline.enabled,
@@ -2137,7 +2162,10 @@ function runsInstalledCopy(command, plugin, homedir, platform) {
   }
   const pluginPath = fold(plugin.path);
   const root = pluginPath.endsWith("/") ? pluginPath : `${pluginPath}/`;
-  return expanded.includes(root);
+  return ["dist/agy-hud.js", "hooks/status-line.sh", "hooks/status-line.cmd"].some((entry) => {
+    const parts = expanded.split(`${root}${entry}`);
+    return parts.slice(1).some((after, i) => /(?:^|["'\s])$/.test(parts[i]) && /^(?:["'\s]|$)/.test(after));
+  });
 }
 function detectTerminal(env) {
   if (env.TERM_PROGRAM) {
@@ -2164,6 +2192,12 @@ function detectTerminal(env) {
 function nodeMajor(version2) {
   const match = /^v?(\d+)\./.exec(version2);
   return match ? Number(match[1]) : -1;
+}
+function bunBelowRecommended(version2) {
+  const match = /^(\d+)\.(\d+)\./.exec(version2);
+  if (!match) return false;
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  return major < 1 || major === 1 && minor < 4;
 }
 function resolveConfig(deps) {
   for (const candidate of deps.configPaths) {
@@ -2302,7 +2336,11 @@ function formatDoctorReport(report) {
   lines.push("agy-hud doctor");
   lines.push("");
   row("plugin", report.version);
-  row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
+  if (report.bunVersion) {
+    row("bun", `${report.bunVersion}${bunBelowRecommended(report.bunVersion) ? "   1.4+ recommended" : ""}`);
+  } else {
+    row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
+  }
   rows("statusline", statuslineLines(report, short, sep));
   rows("installed", installedLines(report, short));
   rows("config", [
@@ -2367,10 +2405,15 @@ function statuslineLines(report, short, sep) {
     }
     return [`${displayed}${report.statuslineWired ? "" : "   not pointing at agy-hud"}`];
   }
-  if (!report.statuslineEnabled) {
-    return [`disabled in settings \u2014 run /statusline <plugin-root>${sep}hooks${sep}${hookName(report.platform)} in the CLI`];
+  const state2 = report.statuslineEnabled ? "not configured" : "disabled in settings";
+  return [`${state2} \u2014 run ${statuslineSetupCommand(report, "<plugin-root>", sep)} in the CLI`];
+}
+function statuslineSetupCommand(report, root, sep) {
+  if (report.bunVersion) {
+    const quote = report.platform === "win32" ? "" : '"';
+    return `/statusline ${quote}<path-to-bun>${quote} --config=${quote}${root}${sep}bunfig.toml${quote} ${quote}${root}${sep}dist${sep}agy-hud.js${quote} statusline`;
   }
-  return [`not configured \u2014 run /statusline <plugin-root>${sep}hooks${sep}${hookName(report.platform)} in the CLI`];
+  return `/statusline ${root}${sep}hooks${sep}${hookName(report.platform)}`;
 }
 function installedLines(report, short) {
   if (report.installedPluginStatus === "unknown" || report.installedPlugin === null) {
@@ -2383,7 +2426,7 @@ function installedLines(report, short) {
     out.push("`agy plugin install` will not reach it. Rewire it in the CLI:");
     const sep = separator(report.platform);
     const root = plugin.path.replace(report.platform === "win32" ? /[\\/]$/ : /\/$/, "");
-    out.push(`/statusline ${short(root)}${sep}hooks${sep}${hookName(report.platform)}`);
+    out.push(statuslineSetupCommand(report, report.bunVersion ? "<installed-plugin-path>" : short(root), sep));
   }
   return out;
 }
@@ -2417,7 +2460,7 @@ function nerdFontLines(report) {
 }
 
 // src/main.ts
-var version = "0.1.20";
+var version = "0.1.21";
 var sameFrameRefreshBudgetMs = 2e3;
 var stdinTimeoutMs = 1e3;
 var consumedQuotaRefreshMs = 15 * 1e3;
@@ -2636,6 +2679,7 @@ function doctorDepsFromEnv() {
   return {
     version,
     nodeVersion: process.version,
+    bunVersion: process.versions.bun,
     platform: process.platform,
     env: process.env,
     homedir: import_node_os4.default.homedir(),
@@ -3015,7 +3059,9 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
 }
 function spawnQuotaRefresh(cliVersion, lockToken) {
   try {
+    const runtimeArgs = process.versions.bun ? [`--config=${import_node_path7.default.resolve(__dirname, "../bunfig.toml")}`] : [];
     const args = [
+      ...runtimeArgs,
       __filename,
       "quota",
       "refresh",
@@ -3125,7 +3171,11 @@ function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()
   } catch (error) {
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
-  const summary = Object.entries(quota).map(([key, bucket]) => `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`).join(", ");
+  const summary = Object.entries(quota).map(([key, bucket]) => {
+    if (bucket.disabled) return `${key} disabled`;
+    if (bucket.remaining_amount !== void 0) return `${key} ${formatQuotaAmount(bucket.remaining_amount)} left`;
+    return `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`;
+  }).join(", ");
   return { ok: true, message: `Cached quota from agy /usage to ${cachePath}`, cachePath, summary };
 }
 function quotaCacheNeedsRefresh(cache, now = /* @__PURE__ */ new Date()) {

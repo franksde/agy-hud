@@ -68,7 +68,7 @@ test("decodeGenMetadata decodes valid rows (including uint64 max sibling) and re
   }
 });
 
-test("collectTokenMetrics splits the current context and takes last-row TTFT and output/(ttft+gen) speed", () => {
+test("collectTokenMetrics splits the current context and takes last-row TTFT and decode speed", () => {
   const convDir = makeStubDb("conv-ctx");
   const rows = [
     { data: encRow({ inp: 100_000, cache: 0, out: 4_000, ttft: [2, 0], gen: [8, 0] }) },
@@ -85,7 +85,7 @@ test("collectTokenMetrics splits the current context and takes last-row TTFT and
   assert.equal(got.outputTokens, 5_000);
   assert.equal(got.cacheHitRatio, 117_000 / 124_000); // of the latest prompt, the only thing a cache read can be part of
   assert.ok(Math.abs((got.ttftSeconds ?? 0) - 3.9) < 0.01);
-  assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 104.17) < 0.05); // 1000 / (3.9 + 5.7)
+  assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 175.44) < 0.05); // 1000 / 5.7, without the 3.9 s before the first token
 
   const countsOnly = run(true, false);
   assert.equal(countsOnly?.inputTokens, 120_000);
@@ -95,7 +95,7 @@ test("collectTokenMetrics splits the current context and takes last-row TTFT and
   const speedOnly = run(false, true);
   assert.equal(speedOnly?.inputTokens, 0);
   assert.equal(speedOnly?.cacheHitRatio, undefined);
-  assert.ok(Math.abs((speedOnly?.tokensPerSecond ?? 0) - 104.17) < 0.05);
+  assert.ok(Math.abs((speedOnly?.tokensPerSecond ?? 0) - 175.44) < 0.05);
 });
 
 test("context counts never accumulate across requests and restart after a compaction", () => {
@@ -251,18 +251,52 @@ test("a closed database's URI keeps a UNC path in the path, where SQLite accepts
   assert.equal(immutableUri("file:///Users/me/c.db"), "file:///Users/me/c.db?immutable=1");
 });
 
-test("speed needs both a valid TTFT and a generation duration and skips trailing zero-output rows", () => {
+test("speed leaves out the wait for the first token", () => {
+  const convDir = makeStubDb("conv-decode");
+  const speed = (o: Parameters<typeof encRow>[0]) => collectTokenMetrics({ conversation_id: "conv-decode" }, {
+    includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite([{ data: encRow(o) }])
+  })?.tokensPerSecond;
+  // A real reply on CLI 1.5.20: 440 tokens, 5.33 s to the first one, 3.86 s of output. It read 48 tok/s.
+  assert.ok(Math.abs((speed({ inp: 2_673, cache: 29_169, out: 440, ttft: [5, 330_000_000], gen: [3, 860_000_000] }) ?? 0) - 113.99) < 0.05);
+  // However long the wait, or if it is missing, the speed is the same.
+  for (const ttft of [[0, 500_000_000], [60, 0], [601, 0], undefined] as Array<[number, number] | undefined>) {
+    assert.equal(speed({ inp: 1_000, out: 500, ttft, gen: [4, 0] }), 125, String(ttft));
+  }
+});
+
+// The first chunk brings many tokens at once, so output over a short duration reads far too fast.
+test("a reply too short to time shows the same model's latest timed speed, or none", () => {
+  const convDir = makeStubDb("conv-short");
+  const collect = (rows: Array<Parameters<typeof encRow>[0]>) => collectTokenMetrics({ conversation_id: "conv-short" }, {
+    includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows.map(o => ({ data: encRow(o) })))
+  });
+  const row = (model: string | undefined, out: number, gen: [number, number] | undefined, ttft: [number, number] = [3, 0]) => ({ inp: 1_000, out, gen, ttft, model });
+  const neon = "Gemini 4 Neon (Low)", hydrogen = "Gemini 4 Hydrogen (Low)";
+  assert.equal(collect([row(neon, 400, [2, 0])])?.tokensPerSecond, 200);
+  assert.equal(collect([row(neon, 400, [1, 999_000_000])])?.tokensPerSecond, undefined);
+  assert.equal(collect([row(neon, 49, undefined)])?.tokensPerSecond, undefined);
+  // TTFT stays the latest reply's own.
+  const after = collect([row(neon, 1_000, [10, 0]), row(neon, 600, [4, 0]), row(neon, 49, [0, 100_000_000], [2, 0])]);
+  assert.deepEqual([after?.tokensPerSecond, after?.ttftSeconds], [150, 2]);
+  // Another model's speed is never borrowed, nor one whose name cannot be read.
+  assert.equal(collect([row(neon, 600, [4, 0]), row(hydrogen, 49, [0, 100_000_000])])?.tokensPerSecond, undefined);
+  assert.equal(collect([row(neon, 600, [4, 0]), row(hydrogen, 49, [0, 100_000_000]), row(neon, 49, [0, 100_000_000])])?.tokensPerSecond, 150);
+  assert.equal(collect([row(undefined, 600, [4, 0]), row(undefined, 49, [0, 100_000_000])])?.tokensPerSecond, undefined);
+  assert.equal(collect([row(undefined, 600, [4, 0])])?.tokensPerSecond, 150);
+  // An implausible reading is neither shown nor remembered.
+  assert.equal(collect([row(neon, 600, [4, 0]), row(neon, 20_000, [2, 0])])?.tokensPerSecond, 150);
+});
+
+test("speed needs a generation duration and skips trailing zero-output rows", () => {
   const convDir = makeStubDb("conv-speed");
   const one = (o: Parameters<typeof encRow>[0], sqls: string[] = [], includeCounts = true) => collectTokenMetrics(
     { conversation_id: "conv-speed" },
     { includeCounts, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite([{ data: encRow(o) }], sqls) }
   );
   assert.equal(one({ inp: 1000, out: 500, ttft: [2, 0] })?.tokensPerSecond, undefined);
-  assert.equal(one({ inp: 1000, out: 500, gen: [2, 0] })?.tokensPerSecond, undefined);
-  assert.equal(one({ inp: 1000, out: 500, ttft: [601, 0], gen: [2, 0] })?.tokensPerSecond, undefined);
   // 13 of 565 real conversation DBs end with an all-zero row; the latest real response still counts.
   const rows = [
-    { data: encRow({ inp: 1000, out: 500, ttft: [2, 0], gen: [3, 0] }) },
+    { data: encRow({ inp: 1000, out: 500, ttft: [2, 0], gen: [5, 0] }) },
     { data: encRow({ inp: 0, out: 0, cache: 0, ttft: [0, 0], gen: [0, 0] }) }
   ];
   for (const includeCounts of [true, false]) {
@@ -317,7 +351,7 @@ test("reads a real WAL-mode SQLite DB end-to-end", { skip: realSqlite === null }
     assert.equal(got.inputTokens, 35_800);
     assert.equal(got.cacheHitRatio, 24_000 / 36_000);
     assert.equal(got.outputTokens, 1_000);
-    assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 100) < 0.01); // 800 / (4 + 4)
+    assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 200) < 0.01); // 800 / 4
     assert.ok(Math.abs((got.ttftSeconds ?? 0) - 4) < 0.01);
   } finally {
     writer.close();
@@ -390,7 +424,7 @@ test("an Orchestrator session names the model the token line is about", () => {
   const collect = (rows: Array<Parameters<typeof encRow>[0]>, includeCounts = true) => collectTokenMetrics({ conversation_id: "conv-orch" }, {
     includeCounts, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows.map(o => ({ data: encRow(o) })))
   });
-  const neon = { inp: 5_000, cache: 95_000, out: 50, model: "Gemini 4 Neon (Medium)", ttft: [1, 0] as [number, number], gen: [1, 0] as [number, number] };
+  const neon = { inp: 5_000, cache: 95_000, out: 50, model: "Gemini 4 Neon (Medium)", ttft: [1, 0] as [number, number], gen: [2, 0] as [number, number] };
   const hydrogen = { ...neon, model: "Gemini 4 Hydrogen (High)" };
   assert.equal(collect([hydrogen, neon])?.model, "Gemini 4 Neon (Medium)");
   assert.equal(collect([neon, hydrogen])?.model, "Gemini 4 Hydrogen (High)");
@@ -482,7 +516,7 @@ test("runCli keeps defaults off and tolerates malformed payload types", async ()
 
   const on = (await run({ color: false, show_tokens: true, show_token_speed: true }, payload)).split("\n");
   assert.equal(on.length, 3);
-  assert.equal(on[2], "Tokens 429k [in 424k (75% cached) · out 5k] │ TTFT 3.9s │ 104 tok/s");
+  assert.equal(on[2], "Tokens 429k [in 424k (75% cached) · out 5k] │ TTFT 3.9s │ 113 tok/s");
   assert.equal(sqliteLoads, 1);
 
   const malformed = await run({ color: false, show_tokens: true, show_token_speed: true }, { ...payload, agent_state: 123, conversation_id: { bad: true } });

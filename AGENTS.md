@@ -39,10 +39,12 @@ npm test
 grep -A2 '"statusLine"' "$HOME/.gemini/antigravity-cli/settings.json"
 ```
 
-The command points either at `<plugin-root>/hooks/status-line.sh` (`hooks\status-line.cmd` on Windows) or at `<plugin-root>/dist/agy-hud.js`. The plugin root is the `agy-hud` directory in that path, not `hooks/` and not `dist/`. Sync the bundle into that root:
+The command points either at `<plugin-root>/hooks/status-line.sh` (`hooks\status-line.cmd` on Windows) or at `<plugin-root>/dist/agy-hud.js`, run by Node or Bun. The plugin root is the `agy-hud` directory in that path, not `hooks/` and not `dist/`. Sync the bundle into that root:
 
 ```sh
 cp dist/agy-hud.js <plugin-root>/dist/agy-hud.js
+# Required for Bun wiring.
+cp bunfig.toml <plugin-root>/bunfig.toml
 node <plugin-root>/dist/agy-hud.js version    # must report the version you just built
 node <plugin-root>/dist/agy-hud.js statusline < testdata/statusline_payload.json
 ```
@@ -56,7 +58,7 @@ If the live CLI still shows old output, first check that this installed bundle w
 ## HUD Behavior Notes
 
 - `statusline` must stay fast. It should only read stdin, local config, local cache, and cheap local git metadata. The one exception is the optional token line; see [Token Metrics](#token-metrics).
-- Quota probing must contact only Antigravity loopback services, or run the official `agy -p /usage` where loopback is refused (see below), and must write sanitized cache data. agy-hud itself never opens a network connection.
+- Quota probing must write sanitized cache data and send direct requests only to local Antigravity loopback services. Where loopback is refused, the official `agy -p /usage` process handles external requests (see below).
 - The quota cache path defaults to `$XDG_CACHE_HOME/agy-hud/quota_cache.json`, falling back to `$HOME/.cache/agy-hud/quota_cache.json`. Writes always go there. Reads fall back to the pre-0.1.8 path under `$HOME/.gemini/antigravity-cli/scratch/agy-hud/` when no new cache exists yet, so upgrades are seamless.
 - Quota reset comes from the local API `quotaInfo.resetTime`. Display it as an absolute local clock time, not as a live countdown, because a status-line hook cannot update already-rendered text without a redraw.
 - The quota bar is a continuous progress bar derived from the exact quota fraction, 8 cells for a single window and 10 per window when both are shown (`usageBar` in `src/statusline.ts`). It is not five discrete 20% cells; an earlier revision of this file said otherwise, and that never matched the code, the tests, or the READMEs.
@@ -68,9 +70,13 @@ If the live CLI still shows old output, first check that this installed bundle w
 database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table `gen_metadata`
 (`src/tokenMetrics.ts`). Rules that are easy to undo by accident:
 
-- **Stateless and read-only.** One read-only open per redraw, all rows read, nothing written to
-  disk. The largest of 565 local databases had 287 rows and read in about 1.4 ms, which is why
-  the earlier transcript cursor and state file were removed. Do not bring back a token state file.
+- **Stateless and read-only.** One read-only open per redraw. agy-hud reads all rows and saves no
+  token data. While the CLI has the database open, SQLite can update the existing `-shm` shared
+  index. On macOS on 2026-12-01, Bun 1.4.0 and Node 24.22.1 each did 21 live reads. Each read
+  changed the `-shm` mtime, and one per runtime changed its bytes. The main database and `-wal`
+  kept their bytes, size, and mtime. Reads after close changed no files. The largest of 565 local
+  databases had 287 rows and read in about 1.4 ms, which is why the earlier transcript cursor
+  and state file were removed. Do not bring back a token state file.
 - **Keep the Node version gate (`sqliteSupported`).** Node 22.5–22.11 with
   `--experimental-sqlite` ignores `readOnly`; a review measured one HUD read checkpointing and
   removing a live database's WAL. Only 22.13+ / 23.4+ / 24+ may load `node:sqlite`.
@@ -108,8 +114,8 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   switch the hit rate drops (0–95% over four switches in one session, usually back to about 98% on
   the next request) and the total can move by about 10% either way; neither is a HUD bug. So an
   Orchestrator session puts the answering model (`f1` → `f21`, on all 18,077 local rows) ahead of
-  the line. Take the name only as short printable ASCII, and only from a row with output: TTFT and speed come
-  from the latest such row, so any other name could sit beside another model's speed. Do not smooth
+  the line. Take the name only as short printable ASCII, and only from a row with output: TTFT comes
+  from the latest such row and speed from it or its model, so any other name could sit beside another model's speed. Do not smooth
   the rate: only 3 of 554 local conversations have a switch, too few to tune a rule on.
 - The total runs below the Context segment, which uses the CLI's own count (about 11–12k higher in
   four payloads on CLI 1.5.20).
@@ -118,9 +124,20 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   the `PLANNER_RESPONSE` lines of
   `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` on real data;
   on CLI 1.5.17 they matched exactly.
-- **Speed divides by TTFT + generation time.** Thinking happens before the first token (TTFT grew
-  about 0.0084 s per thinking token across 249 responses), so output ÷ generation alone overstates
-  speed. Show speed only when both durations are valid.
+- **Speed is output ÷ generation time (`f12`), without TTFT (Frank, 2026-12-01).** It used to divide by
+  TTFT + generation, on the premise that thinking comes before the first token. That holds only for
+  Gemini 3.8 Flash, which `agy models` no longer lists: across 18,111 local responses the TTFT of
+  Gemini 4 models does not grow with thinking (Neon High: about 6 s from 50 to 5,000 thinking tokens)
+  and the generation time does. `f12` therefore covers thinking and text, so divide all of `f3`
+  (= `f9` thinking + `f10` text on every row), never the text alone. Against the arrival times of
+  `agy -p --output-format stream-json` in 13 replies, output ÷ `f12` was 0.81–1.35 of the measured
+  speed, the old formula 0.35–0.79. Tool runs fall between rows and are not in `f12`.
+- **Time a response only when generation lasts at least 2 s (`minTimedSeconds`).** The first chunk carries many
+  tokens in no time, worth about 0.85 s of output, so a short reply reads too fast: 12 times the
+  model's long-reply speed under 0.1 s, 1.7 at 1–1.5 s, 1.35 at 2–3 s, 1.1 at 5–10 s (medians, without
+  3.8 Flash). Such a reply, most often a tool call, shows the latest timed speed of the same named
+  model; another model's is never borrowed. At 2 s that leaves 97% of conversations with a speed on
+  their last frame.
 - **Locate the database by `conversation_id`, not `transcript_path`.** CLI 1.5.17 on macOS reports
   a `transcript_path` under `~/.gemini/antigravity/`, which does not exist.
 - Tests that call `runCli statusline` must point `process.argv[0]` at a no-op script, as
@@ -176,7 +193,7 @@ quota moving in the HUD during a long task. Lengthening its TTL trades away exac
 pauses screen refreshes while nothing on screen changes, and an idle session measured no status-line
 call at all over 90 s.
 
-From Antigravity CLI 1.2.2 on (verified on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5 and 1.5.14), the `agy` loopback server answers `GetUserStatus`
+From Antigravity CLI 1.2.2 on (verified on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5 and 1.5.14), the interactive `agy` loopback server answers `GetUserStatus`
 with `401 missing CSRF token`, and nothing the CLI hands a plugin carries that token: not the
 status-line environment, not hook environments or hook stdin (both measured 2026-09-25). The refusal
 is recorded per CLI version in `<cache>.auth-rejected.json`, and refreshes for that version run the
@@ -211,8 +228,10 @@ measurements behind it are in `docs/superpowers/specs/2026-09-25-usage-command-q
 
 Make each probe cheaper rather than rarer. Since 0.1.9, a credential-free `.server.json` hint can
 reuse a loopback port after a targeted `ps` check verifies the same PID, start time and executable.
-Hints expire after five minutes; failed or malformed replies fall back to `ps aux` / `lsof`
+Hints expire after five minutes; failed or malformed replies fall back to `ps auxww` / `lsof`
 discovery in the same refresh. Do not cache legacy CSRF tokens or relax this identity check.
+Discovery and hint validation skip `agy acp`, which can answer without a token and may run under a different account.
+Only the first argument identifies the `acp` subcommand, since later arguments can contain prompt text such as `agy -i fix acp bug`.
 
 ## The Hook Finds Node Itself
 
@@ -236,6 +255,33 @@ that are easy to undo by accident:
 - `AGY_HUD_NO_SYSTEM_NODE` exists for the tests: it skips the fixed system directories so the
   not-found branch can be reached on a machine that has a system node. It is not a user setting
   and stays out of the READMEs.
+
+## Bun
+
+Bun is an opt-in runtime for the same bundle, wired straight to `dist/agy-hud.js`; the hooks start Node
+only. Rules that are easy to undo by accident:
+
+- **1.4+ is a recommendation, not a floor (Frank, 2026-12-01).** Do not reject an older Bun or call it
+  unsupported, in doctor or the docs. On macOS, 1.0.36, 1.1.45, 1.2.23, 1.3.0, 1.3.2, 1.3.3, 1.3.4,
+  1.3.14, 1.4.0 and 1.4.5 all rendered the HUD. For SQLite side effects, see Token Metrics above.
+  Before 1.4 there is no `node:sqlite` (1.3.14 is the newest 1.3 tested), so only the token line is
+  missing; before 1.3.3 `env = false` is ignored and the workspace's `.env` is loaded.
+- **Never drop `--config=<plugin-root>/bunfig.toml`**, neither from the wiring command nor from the
+  background refresh (`spawnQuotaRefresh`). The status line starts in the user's workspace, and
+  without the flag Bun 1.4.0 ran that workspace's `bunfig.toml` preload and loaded its `.env`, which
+  changed the branch the HUD printed (measured 2026-12-01).
+- **Ship `bunfig.toml` beside `dist/`.** It belongs in the release archive, in both READMEs' staging
+  steps and in their upgrade steps. With the file missing, Bun exits 1: the HUD is blank, or, if only
+  the background refresh passes it, the quota cache silently stops updating.
+- **`runsInstalledCopy` matches entry files, not the root.** The `--config` path lies under the
+  installed root whatever bundle the command runs.
+- **`sqliteSupported` passes on Bun through its Node compatibility version** (26.3.0 on Bun 1.4.0), not
+  through a check of Bun itself. On 1.0.36–1.3.14 the module is missing and nothing is opened, even
+  where that version passes the gate. On 1.4.0 and 1.4.5, against a closed and a live WAL database,
+  20 reads each left the main file and the `-wal` unchanged and created no sidecars, and `readOnly`
+  and `immutable=1` rejected writes. Repeat that if a Bun release changes `node:sqlite`.
+- `npm test` runs on Node only. After a change to spawning, SQLite or doctor, run the bundle under Bun
+  by hand.
 
 ## Windows
 

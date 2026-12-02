@@ -54,6 +54,193 @@ test("combined model plan badge and no duplicate model", () => {
   assert.equal((out.match(/3\.5 Flash Med/g) ?? []).length, 1);
 });
 
+test("uses structured model effort as a fallback and keeps it visible on long model names", () => {
+  const payload = { ...fixturePayload(), terminal_width: 150 };
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const line = (display_name: string, effort: string) => {
+    const model = { display_name, effort };
+    return render({ ...payload, model }, { config }).split("\n")[0];
+  };
+  assert.match(line("Custom", "max"), /^Custom Max \|/);
+  assert.match(line("Very long custom model", "xhigh"), /^Very long\.\.\. XHigh \|/);
+  assert.match(line("Gemini 4 Neon (Extra High)", "xhigh"), /^4 Neon Extra High \|/);
+  assert.match(line("Custom", "\x1b[31m"), /^Custom \|/);
+});
+
+test("disabled payload buckets block structured and legacy cached quota", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const disabled = { remaining_fraction: 0.4, disabled: true };
+  const reset_time = "2026-05-19T13:00:00Z";
+  const payload = { ...fixturePayload(), terminal_width: 150, quota: {
+    "gemini-5h": disabled,
+    "gemini-weekly": { remaining_fraction: 0.8, reset_time }
+  } };
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const models = { "Gemini 3.5 Flash (Medium)": { remainingFraction: 0.1, resetTime: reset_time } };
+  for (const quota of [null, { models, timestamp: now.toISOString() }, {
+    models: {}, quota: { "gemini-5h": { remaining_fraction: 0.1, reset_time } }
+  }]) {
+    const line = render(payload, { config, quota, now }).split("\n")[1];
+    assert.match(line, /Usage 80% left/);
+    assert.doesNotMatch(line, /(?:10|40)%/);
+  }
+});
+
+test("cached disabled buckets stay hidden without masking a live payload", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const reset_time = "2026-05-19T13:00:00Z";
+  const disabled = { disabled: true, remaining_fraction: 0, reset_time };
+  const quota: Cache = {
+    timestamp: now.toISOString(), models: {},
+    quota: { "gemini-5h": disabled }
+  };
+  const payload = { ...fixturePayload(), terminal_width: 150 };
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  assert.doesNotMatch(render(payload, { config, quota, now }), /Usage/);
+  assert.match(render({ ...payload, quota: { "gemini-5h": { remaining_fraction: 0.7, reset_time } } }, { config, quota, now }), /Usage 70% left/);
+});
+
+test("absolute quota is rendered as a remaining amount in every layout and never becomes a percentage", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const reset_time = "2026-05-19T13:00:00Z";
+  const payload = { ...fixturePayload(), terminal_width: 150, quota: {
+    "gemini-5h": { remaining_amount: 12.5, reset_time, reset_in_seconds: 3600 }
+  } };
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const quota = { models: {}, quota: { "gemini-5h": { remaining_fraction: 0.1, reset_time } } };
+  assert.match(render(payload, { config, quota, now }), /Usage 12\.5 left Reset 1h 0m/);
+  assert.match(render({ ...payload, terminal_width: 24 }, { config, quota, now }), /Use 12\.5 left/);
+  assert.match(render(payload, { config: { ...config, multiline: false, usageValue: "used" }, quota, now }), /Usage 12\.5 left/);
+  const mixed = { ...payload.quota, "gemini-weekly": { remaining_fraction: 0.7, reset_time } };
+  assert.match(render({ ...payload, quota: mixed }, { config, now }), /12\.5 left.+70%/);
+  const cachedAmount = { models: {}, quota: { "gemini-5h": { remaining_amount: 0, reset_time } } };
+  assert.match(render(fixturePayload(), { config, quota: cachedAmount, now }), /Usage 0 left/);
+});
+
+test("absolute quota stays short and readable over its whole range", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const cases: Array<[number, string]> = [
+    [0, "0"], [1e-7, "<0.01"], [0.0099, "<0.01"], [0.01, "0.01"], [0.1 + 0.2, "0.3"],
+    [12.5, "12.5"], [12.3456789, "12.35"], [99.999, "100"], [1500, "1500"],
+    [999_999.99, "999999.99"], [999_999.999, "1M"], [1_234_567.891, "1.23M"],
+    [999_994_000, "999.99M"], [999_999_000, "1B"], [2.5e12, "2.5T"], [999.999e12, ">999T"], [1e21, ">999T"]
+  ];
+  for (const [remaining_amount, want] of cases) {
+    const payload = { ...fixturePayload(), terminal_width: 150, quota: { "gemini-5h": { remaining_amount } } };
+    assert.equal(render(payload, { config, now }).split("\n")[1].split("│ ")[1], `Usage ${want} left`, String(remaining_amount));
+  }
+});
+
+test("a narrow terminal shows a used-up absolute window ahead of a percentage", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const reset_time = "2026-05-19T13:00:00Z";
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  const line = (fiveHour: object, weekly: object) => render({
+    ...fixturePayload(), terminal_width: 24, quota: { "gemini-5h": fiveHour, "gemini-weekly": weekly }
+  }, { config, now }).split("\n")[1];
+  const percent = { remaining_fraction: 0.7, reset_time, reset_in_seconds: 3600 };
+  const amount = (remaining_amount: number) => ({ remaining_amount, reset_time, reset_in_seconds: 3600 });
+  assert.match(line(amount(0), percent), /Use 0 left$/);
+  assert.match(line(percent, amount(0)), /Use 0 left$/);
+  assert.match(line(amount(12), amount(0)), /Use 0 left$/);
+  assert.match(line(amount(12), percent), /Use 70% left$/);
+});
+
+test("an absolute payload reading is reconciled with the cache like a percentage", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const usage = (payloadBucket: object, cacheBucket: object) => render(
+    { ...fixturePayload(), terminal_width: 150, quota: { "gemini-5h": payloadBucket } },
+    { config, now, quota: { timestamp: now.toISOString(), models: {}, quota: { "gemini-5h": cacheBucket } } }
+  ).split("\n")[1].split("│ ")[1];
+  const ended = "2026-05-19T11:00:00Z", current = "2026-05-19T16:00:00Z", next = "2026-05-19T17:00:00Z";
+  const live = { reset_time: current, reset_in_seconds: 14_400 };
+  // A window that has already reset yields to a live cached reading, whichever kind either one is.
+  assert.equal(usage({ remaining_amount: 0, reset_time: ended }, { remaining_amount: 50, reset_time: current }), "Usage 50 left Reset 4h 0m");
+  assert.equal(usage({ remaining_amount: 0, reset_time: ended }, { remaining_fraction: 0.6, reset_time: current }), "Usage 60% left Reset 4h 0m");
+  assert.equal(usage({ remaining_fraction: 0.1, reset_time: ended }, { remaining_amount: 50, reset_time: current }), "Usage 50 left Reset 4h 0m");
+  // Within one window the lower amount is the newer one.
+  assert.equal(usage({ remaining_amount: 100, ...live }, { remaining_amount: 20, reset_time: current }), "Usage 20 left Reset 4h 0m");
+  assert.equal(usage({ remaining_amount: 20, ...live }, { remaining_amount: 100, reset_time: current }), "Usage 20 left Reset 4h 0m");
+  // A payload from a later window is not pulled back to the earlier one.
+  assert.equal(usage({ remaining_amount: 100, reset_time: next, reset_in_seconds: 18_000 }, { remaining_amount: 20, reset_time: current }), "Usage 100 left Reset 5h 0m");
+  // Live readings of different kinds cannot be compared, so the payload stands.
+  assert.equal(usage({ remaining_amount: 100, ...live }, { remaining_fraction: 0.1, reset_time: current }), "Usage 100 left Reset 4h 0m");
+  assert.equal(usage({ remaining_fraction: 0.9, ...live }, { remaining_amount: 0, reset_time: current }), "Usage 90% left Reset 4h 0m");
+});
+
+test("a cached bucket without a reset time keeps only the reading it was accepted for", () => {
+  const now = new Date("2026-05-19T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const usage = (bucket: object, payloadQuota?: Payload["quota"]) => render(
+    { ...fixturePayload(), terminal_width: 150, quota: payloadQuota },
+    { config, now, quota: { timestamp: now.toISOString(), models: {}, quota: { "gemini-5h": { reset_time: "1970-01-01T00:00:00Z", ...bucket } } } }
+  ).split("\n")[1].split("│ ")[1];
+  for (const remaining_fraction of [2, -1]) {
+    assert.equal(usage({ remaining_fraction, remaining_amount: 12.5 }), "Usage 12.5 left", String(remaining_fraction));
+  }
+  // With both, the fraction counts: an untouched window replaces a payload window that has ended.
+  const ended = { "gemini-5h": { remaining_fraction: 0.2, reset_time: "2026-05-19T11:00:00Z" } };
+  assert.equal(usage({ remaining_fraction: 1, remaining_amount: 50 }, ended), "Usage 100% left");
+});
+
+function renderUsageWithCachedAmount(
+  payloadBucket: NonNullable<Payload["quota"]>[string] | undefined,
+  cacheReset: string | undefined,
+  timestamp = "2026-12-01T11:58:00Z"
+): string {
+  const now = new Date("2026-12-01T12:00:00Z");
+  const config = { ...defaultConfig(), color: false, showIcons: false, showProgressBar: false };
+  const quota: Cache = {
+    models: {},
+    source: "usage",
+    timestamp,
+    quota: { "gemini-5h": { remaining_amount: 0, reset_time: cacheReset } }
+  };
+  const payload = {
+    ...fixturePayload(),
+    model: { display_name: "Gemini 4 Neon" },
+    terminal_width: 150,
+    quota: payloadBucket && { "gemini-5h": payloadBucket }
+  };
+  return render(payload, { config, quota, now }).split("\n")[1].split("│ ")[1];
+}
+
+const amountCacheResets = ["1970-01-01T00:00:00Z", "0001-01-01T00:00:00Z"];
+
+test("an absolute cache without a live reset cannot override a live absolute payload", () => {
+  const reset_time = "2026-12-01T16:59:30Z";
+  const reset_in_seconds = 17_970;
+  for (const cacheReset of [...amountCacheResets, undefined]) {
+    assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100, reset_time, reset_in_seconds }, cacheReset), "Usage 100 left Reset 4h 59m", cacheReset);
+    assert.match(renderUsageWithCachedAmount({ remaining_amount: 100, reset_time }, cacheReset), /^Usage 100 left Reset \d{2}:\d{2}$/, cacheReset);
+    assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100, reset_in_seconds }, cacheReset), "Usage 100 left Reset 4h 59m", cacheReset);
+  }
+});
+
+test("an absolute sentinel cache still shows by itself or wins a comparison without a live payload reset", () => {
+  for (const cacheReset of amountCacheResets) {
+    assert.equal(renderUsageWithCachedAmount(undefined, cacheReset), "Usage 0 left");
+    assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100 }, cacheReset), "Usage 0 left");
+  }
+});
+
+test("an absolute sentinel cache can replace an ended payload only if sampled after its reset", () => {
+  const ended = { remaining_amount: 100, reset_time: "2026-12-01T11:57:00Z" };
+  for (const cacheReset of amountCacheResets) {
+    assert.equal(renderUsageWithCachedAmount(ended, cacheReset), "Usage 0 left");
+    assert.match(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T11:56:00Z"), /^Usage 100 left Reset /);
+    assert.match(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T12:01:00Z"), /^Usage 100 left Reset /);
+  }
+});
+
+test("a missing model name gets no effort level", () => {
+  assert.equal(shortModelName("Gemini", "high"), "");
+  const config = { ...defaultConfig(), color: false, showIcons: false };
+  assert.match(render({ model: { effort: "high" }, plan_tier: "Pro", terminal_width: 100 }, { config }), /^Pro Tier │/);
+});
+
 test("multiline default shape uses context and quota", () => {
   const cache: Cache = {
     models: {

@@ -25,6 +25,27 @@ test("reports node version and flags releases older than 18", () => {
   assert.equal(collectDoctorReport(deps({ nodeVersion: "not-a-version" })).nodeOk, false);
 });
 
+test("doctor identifies Bun as the runtime when it runs on Bun", () => {
+  const runtime = { ...deps({ nodeVersion: "v26.3.0" }), bunVersion: "1.4.0" };
+  const report = collectDoctorReport(runtime);
+  assert.equal(JSON.parse(JSON.stringify(report)).bunVersion, "1.4.0");
+  const text = formatDoctorReport(report);
+  assert.match(text, /^\s*bun\s+1\.4\.0$/m);
+  assert.ok(text.includes('/statusline "<path-to-bun>" --config="<plugin-root>/bunfig.toml" "<plugin-root>/dist/agy-hud.js" statusline'));
+});
+
+// An older Bun still runs the HUD without the token line, so doctor recommends 1.4 and never rejects.
+test("doctor recommends Bun 1.4+ without rejecting an older one", () => {
+  const cases: Array<[string, boolean]> = [["1.4.0", false], ["1.10.2", false], ["2.0.0", false], ["unknown", false], ["1.3.14", true], ["0.9.0", true]];
+  for (const [bunVersion, recommends] of cases) {
+    const report = collectDoctorReport(deps({ bunVersion }));
+    const text = formatDoctorReport(report);
+    assert.equal(/^\s*bun\s.*1\.4\+ recommended/m.test(text), recommends, bunVersion);
+    assert.doesNotMatch(text, /too old/, bunVersion);
+    assert.equal("bunOk" in report, false, bunVersion);
+  }
+});
+
 test("reads statusLine.command from the Antigravity settings file", () => {
   const settings = "/home/u/.gemini/antigravity-cli/settings.json";
   const report = collectDoctorReport(deps({
@@ -435,6 +456,26 @@ test("flags a status line that runs a copy outside the installed plugin", () => 
   assert.ok(text.includes("/statusline ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh"), "must give the rewire command");
 });
 
+// Bun takes the plugin's bunfig.toml as an argument, so the installed path can appear in a command
+// that runs some other bundle. Only the file that is executed decides which copy runs.
+test("a Bun command is judged by its bundle, not by the --config path", () => {
+  const oldRoot = "/home/u/.gemini/antigravity-cli/plugins/agy-hud";
+  const runsInstalled = (command: string) => collectDoctorReport(deps({
+    pluginList: () => pluginListJson,
+    readFile: wiredTo(command)
+  })).statuslineRunsInstalled;
+  const config = `--config=${installedRoot}/bunfig.toml`;
+  assert.equal(runsInstalled(`/b/bun ${config} ${installedRoot}/dist/agy-hud.js statusline`), true);
+  assert.equal(runsInstalled(`"/b/bun" --config="${installedRoot}/bunfig.toml" "${installedRoot}/dist/agy-hud.js" statusline`), true);
+  assert.equal(runsInstalled(`/b/bun ${config} ${oldRoot}/dist/agy-hud.js statusline`), false);
+  assert.equal(runsInstalled(`/b/bun -c ${installedRoot}/bunfig.toml ${oldRoot}/dist/agy-hud.js statusline`), false);
+  assert.equal(runsInstalled(`/b/bun ${config} /other/thing.js`), false);
+  assert.equal(runsInstalled(`/b/bun --x=${installedRoot}/dist/agy-hud.js ${oldRoot}/dist/agy-hud.js statusline`), false);
+  assert.equal(runsInstalled(`node /backup${installedRoot}/dist/agy-hud.js statusline`), false);
+  assert.equal(runsInstalled(`node '${installedRoot}/dist/agy-hud.js' statusline`), true);
+  assert.equal(runsInstalled(`/b/bun ${oldRoot}/dist/agy-hud.js statusline --x=${installedRoot}/dist/agy-hud.js.bak`), false);
+});
+
 test("does not treat a sibling directory sharing the installed path as a prefix as the installed copy", () => {
   const report = collectDoctorReport(deps({
     pluginList: () => pluginListJson,
@@ -565,6 +606,15 @@ test("on Windows, a status line wired to the installed copy is recognised in any
   ]) {
     assert.equal(collectDoctorReport(winDeps(command)).statuslineRunsInstalled, true, command);
   }
+});
+
+test("on Windows, a Bun command is judged by its bundle, not by the --config path", () => {
+  const oldRoot = `${winHome}\\.gemini\\antigravity-cli\\plugins\\agy-hud`;
+  const runsInstalled = (root: string) => collectDoctorReport(winDeps(
+    `C:\\bun\\bun.exe --config=${winRoot}\\bunfig.toml ${root}\\dist\\agy-hud.js statusline`
+  )).statuslineRunsInstalled;
+  assert.equal(runsInstalled(winRoot), true);
+  assert.equal(runsInstalled(oldRoot), false);
 });
 
 test("on Windows, a sibling directory sharing the installed path as a prefix is another copy", () => {

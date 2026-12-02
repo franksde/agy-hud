@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { defaultConfig, loadFromPaths, Config } from "./config";
-import { Cache, CachedQuotaBucket, load as loadQuota, matchModel } from "./quota";
+import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
 import { branch as gitBranch } from "./gitinfo";
@@ -22,7 +22,7 @@ import {
 import { collectTokenMetrics, SqliteModule, TokenMetrics } from "./tokenMetrics";
 import { DoctorDeps, collectDoctorReport, formatDoctorReport } from "./doctor";
 
-export const version = "0.1.20";
+export const version = "0.1.21";
 export const sameFrameRefreshBudgetMs = 2000;
 // Antigravity CLI can leave the status line's stdin open after the payload, or never write one
 // (antigravity-cli#698), and kills a status line that has not exited within its timeout. So the
@@ -329,6 +329,7 @@ export function doctorDepsFromEnv(): DoctorDeps {
   return {
     version,
     nodeVersion: process.version,
+    bunVersion: process.versions.bun,
     platform: process.platform,
     env: process.env,
     homedir: os.homedir(),
@@ -763,8 +764,10 @@ function triggerBackgroundRefreshIfNeeded(
 
 function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
   try {
+    // Use the shipped configuration again so the child ignores workspace bunfig.toml and .env files.
+    const runtimeArgs = process.versions.bun ? [`--config=${path.resolve(__dirname, "../bunfig.toml")}`] : [];
     const args = [
-      __filename, "quota", "refresh",
+      ...runtimeArgs, __filename, "quota", "refresh",
       ...(cliVersion ? ["--cli-version", cliVersion] : []),
       "--background", "--lock-token", lockToken
     ];
@@ -904,7 +907,11 @@ function saveUsageCache(cachePath: string, quota: Record<string, CachedQuotaBuck
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
   const summary = Object.entries(quota)
-    .map(([key, bucket]) => `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`)
+    .map(([key, bucket]) => {
+      if (bucket.disabled) return `${key} disabled`;
+      if (bucket.remaining_amount !== undefined) return `${key} ${formatQuotaAmount(bucket.remaining_amount)} left`;
+      return `${key} ${Math.round((bucket.remaining_fraction ?? 0) * 100)}% left`;
+    })
     .join(", ");
   return { ok: true, message: `Cached quota from agy /usage to ${cachePath}`, cachePath, summary };
 }

@@ -1394,6 +1394,19 @@ test("a loopback failure other than a rejection does not fall back to /usage", a
   assert.deepEqual(result.calls, { loopback: 1, usage: 0 });
 });
 
+test("quota refresh prints absolute amounts the way the HUD does", async () => {
+  const fixture = homeFixture();
+  let out = "";
+  const code = await runInHome(fixture, () => runCli(["quota", "refresh"], {
+    stdout: chunk => { out += chunk; },
+    stderr: () => {},
+    refreshQuota: async () => rejected,
+    usageQuota: async () => ({ ok: true, quota: { "gemini-5h": { remaining_amount: 0.1 + 0.2, reset_time: "2099-01-01T00:00:00Z" } } })
+  }));
+  assert.equal(code, 0);
+  assert.match(out, /gemini-5h 0\.3 left/);
+});
+
 test("quota refresh stamps the /usage cache with the query start time, not the later write time", async () => {
   const fixture = homeFixture();
   let duringQueryMs = 0;
@@ -1567,6 +1580,25 @@ test("the background refresh is spawned with its lock token", async () => {
   const token = fs.readFileSync(`${fixture.writePath}.lock`, "utf8");
   assert.match(fs.readFileSync(fixture.markerPath, "utf8"), new RegExp(`--background --lock-token ${token}`));
   assert.equal(fs.statSync(`${fixture.writePath}.lock`).mode & 0o077, 0);
+});
+
+test("a Bun HUD starts the background refresh with the plugin's Bun configuration", async t => {
+  const calls = captureSpawn(t);
+  Object.defineProperty(process.versions, "bun", { value: "1.4.0", configurable: true });
+  t.after(() => Reflect.deleteProperty(process.versions, "bun"));
+  const fixture = homeFixture();
+  t.after(() => fs.rmSync(fixture.home, { recursive: true, force: true }));
+  writeCache(fixture.writePath, 0.4, 10 * 60_000);
+  writeRefreshState(fixture.writePath, "working");
+  writeAuthRejected(fixture, "1.2.11");
+  await runStatuslineInHome(fixture, versionedPayload("1.2.11", "working"));
+  assert.equal(await waitForSpawn(fixture.markerPath), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, fixture.probePath);
+  const entry = path.resolve(__dirname, "../src/main.js");
+  assert.deepEqual(calls[0].args.slice(0, 4), [
+    `--config=${path.resolve(path.dirname(entry), "../bunfig.toml")}`, entry, "quota", "refresh"
+  ]);
 });
 
 // The background refresh is detached, so it outlives the status-line run. windowsHide is a guard against
