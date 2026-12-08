@@ -155,20 +155,28 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   the `PLANNER_RESPONSE` lines of
   `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` on real data;
   on CLI 1.5.17 they matched exactly.
-- **Speed is output ÷ generation time (`f12`), without TTFT (Frank, 2026-12-01).** It used to divide by
-  TTFT + generation, on the premise that thinking comes before the first token. That holds only for
-  Gemini 3.8 Flash, which `agy models` no longer lists: across 18,111 local responses the TTFT of
-  Gemini 4 models does not grow with thinking (Neon High: about 6 s from 50 to 5,000 thinking tokens)
-  and the generation time does. `f12` therefore covers thinking and text, so divide all of `f3`
-  (= `f9` thinking + `f10` text on every row), never the text alone. Against the arrival times of
-  `agy -p --output-format stream-json` in 13 replies, output ÷ `f12` was 0.81–1.35 of the measured
-  speed, the old formula 0.35–0.79. Tool runs fall between rows and are not in `f12`.
-- **Time a response only when generation lasts at least 2 s (`minTimedSeconds`).** The first chunk carries many
-  tokens in no time, worth about 0.85 s of output, so a short reply reads too fast: 12 times the
-  model's long-reply speed under 0.1 s, 1.7 at 1–1.5 s, 1.35 at 2–3 s, 1.1 at 5–10 s (medians, without
-  3.8 Flash). Such a reply, most often a tool call, shows the latest timed speed of the same named
-  model; another model's is never borrowed. At 2 s that leaves 97% of conversations with a speed on
-  their last frame.
+- **Speed excludes TTFT and divides all of `f3` by generation time (`f12`) plus `firstChunkSeconds` (Frank, 2026-12-01; updated 2026-12-08).**
+  It used to divide by TTFT + generation, on the premise that thinking comes before the first token.
+  That holds only for Gemini 3.8 Flash, which `agy models` no longer lists: across 18,111 local
+  responses the TTFT of Gemini 4 models does not grow with thinking (Neon High: about 6 s from 50
+  to 5,000 thinking tokens) and the generation time does. `f12` therefore covers thinking and text,
+  so divide all of `f3` (= `f9` thinking + `f10` text on every row), never the text alone. Against
+  the arrival times of `agy -p --output-format stream-json` in 13 replies, output ÷ `f12` was
+  0.81–1.35 of the measured speed, the old formula 0.35–0.79. Tool runs fall between rows and are
+  not in `f12`.
+- **Divide by `f12 + firstChunkSeconds` (1 s) and time responses from `minTimedSeconds = 0.5` s
+  (Frank, 2026-12-08).** The first streamed chunk delivers a batch of tokens whose time is not in
+  `f12` (fencepost error). Fitting `out = B + r·gen` across 18,177 local `gen_metadata` rows (592
+  conversations) put the first chunk at roughly 1 s of each model's output (Hydrogen High ~237 tok
+  at ~222 tok/s, Hydrogen Medium ~180 at ~232, Neon High ~143 at ~130, Carbon High ~145 at ~90), so
+  `out / (gen + 1.0)` applies `(tokens − first chunk) / decode-time` without a per-model table.
+  Relative to each model's fitted decode rate (medians, with p10–p90 for the new formula),
+  `out / gen` vs `out / (gen + 1.0)` was: 3.05 vs 0.77 (0.33–1.14) at 0.2–0.5 s, 2.23 vs 0.95
+  (0.69–1.37) at 0.5–1 s, 1.70 vs 0.99 (0.78–1.23) at 1–2 s, 1.39 vs 1.02 (0.82–1.24) at 2–4 s,
+  1.21 vs 1.02 (0.86–1.22) at 4–8 s, and 1.01 vs 0.96 (0.80–1.16) at 8 s+. A per-conversation
+  regression was evaluated and was no more accurate; do not add one or a per-model table. Replies
+  under 0.5 s fall back to the latest timed speed of the same named model in the conversation, or
+  none; another model's speed is never borrowed.
 - **Locate the database by `conversation_id`, not `transcript_path`.** CLI 1.5.17 on macOS reports
   a `transcript_path` under `~/.gemini/antigravity/`, which does not exist.
 - Tests that call `runCli statusline` must point `process.argv[0]` at a no-op script, as
