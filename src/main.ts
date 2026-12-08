@@ -430,20 +430,41 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
       const flags = refreshFlags(args.slice(2));
       const cliVersion = flags.cliVersion;
       try {
-        // Loopback first, as it is cheaper. Only a refusal falls back to /usage, so a CLI whose loopback
-        // server is merely not running behaves exactly as before. A version already known to refuse
-        // skips straight to /usage; a manual refresh names no version and always tries loopback.
+        // Loopback first, as it is cheaper. Only an auth refusal or a total lsof discovery failure
+        // (timeout, ENOENT, signal kill on every candidate) records a marker and falls back to
+        // /usage; fresh normal no-ports, ps failures, and same-frame cancellations stay off /usage.
+        // Auth-refused versions skip loopback indefinitely. Discovery-failed versions re-probe
+        // loopback when a versioned refresh runs after discoveryRetryMs; on any non-success during
+        // that re-probe, retryLoopbackAt is renewed and the refresh still continues to /usage so
+        // quota never freezes and the next frame does not rescan. A manual refresh names no version,
+        // always tries loopback, and deletes all markers on success as an explicit global reset.
+        const existingMarker = readRejectionMarker(cachePath, cliVersion);
+        const reprobingExpiredDiscovery = existingMarker !== null &&
+          existingMarker.reason === "discovery" &&
+          isDiscoveryRetryDue(existingMarker, new Date());
         let result: RefreshResult | null = null;
-        if (!authRejectedFor(cachePath, cliVersion)) {
-          result = await (deps.refreshQuota ?? refreshQuota)(cachePath);
-          recordAuthRejection(cachePath, result, cliVersion);
+        let resetWarning: string | null = null;
+        if (existingMarker === null || reprobingExpiredDiscovery) {
+          try {
+            result = await (deps.refreshQuota ?? refreshQuota)(cachePath);
+          } catch (error) {
+            if (!reprobingExpiredDiscovery) {
+              throw error;
+            }
+            result = {
+              ok: false,
+              message: `Loopback quota refresh threw: ${error instanceof Error ? error.message : String(error)}`
+            };
+          }
+          resetWarning = recordAuthRejection(cachePath, result, cliVersion, reprobingExpiredDiscovery);
         }
         // A background refresh needs the CLI version to key the backoff on, and paces /usage itself as
         // well, so a refresh reaching it by any route (the loopback path, a lock takeover) cannot run
         // agy more often than the status line would. A manual refresh is never paced.
-        const usageNeeded = result === null || (!result.ok && result.authRejected === true);
+        const usageNeeded = result === null ||
+          (!result.ok && (reprobingExpiredDiscovery || shouldFallbackToUsage(result)));
         if (usageNeeded && (!flags.background || cliVersion !== "")) {
-          const skip = flags.background ? usageSkipReason(cachePath, lockPath, flags.lockToken, new Date()) : null;
+          const skip = flags.background ? usageSkipReason(cachePath, cliVersion, lockPath, flags.lockToken, new Date()) : null;
           if (skip !== null) {
             result = skip;
           } else {
@@ -457,7 +478,10 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         }
         // Loopback is only skipped for a known version, which always reaches /usage above.
         result ??= { ok: false, message: "No quota source was tried." };
-        stderr(`[quota_probe] ${result.message}\n`);
+        const message = resetWarning !== null
+          ? `${result.message} (could not clear refusal records: ${resetWarning})`
+          : result.message;
+        stderr(`[quota_probe] ${message}\n`);
         if (result.ok && result.summary) {
           stdout(`${result.summary}\n`);
         }
@@ -738,7 +762,11 @@ function triggerBackgroundRefreshIfNeeded(
   const lockPath = cachePath + ".lock";
   const lockToken = randomUUID();
   if (probeRejected) {
-    if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath), now) && takeUsageLock(lockPath, lockToken, now)) {
+    // Expired discovery entries ride on the existing /usage schedule rather than opening a separate
+    // background trigger: if another version keeps the shared quota cache fresh, loopback recovery
+    // for this version waits until its own /usage run is due, which is acceptable because displayed
+    // quota is already fresh.
+    if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now) && takeUsageLock(lockPath, lockToken, now)) {
       spawnQuotaRefresh(cliVersion, lockToken);
     }
     return;
@@ -820,7 +848,7 @@ function refreshFlags(args: string[]): RefreshFlags {
 // version the loopback path's lock is not exclusive, so two children can get here, and only the one
 // whose token is in the lock may run /usage. Then a pending backoff, or a /usage cache younger than
 // the active floor, also skips it.
-function usageSkipReason(cachePath: string, lockPath: string, lockToken: string, now: Date): RefreshResult | null {
+function usageSkipReason(cachePath: string, cliVersion: string, lockPath: string, lockToken: string, now: Date): RefreshResult | null {
   let owner = "";
   try {
     owner = fs.readFileSync(lockPath, "utf8");
@@ -830,7 +858,7 @@ function usageSkipReason(cachePath: string, lockPath: string, lockToken: string,
   if (lockToken === "" || owner !== lockToken) {
     return { ok: false, message: "Skipped agy /usage: this refresh does not hold the lock." };
   }
-  const retryAt = Date.parse(readRejectionMarker(cachePath)?.usageRetryAt ?? "");
+  const retryAt = Date.parse(readRejectionMarker(cachePath, cliVersion)?.usageRetryAt ?? "");
   if (Number.isFinite(retryAt) && retryAt > now.getTime()) {
     return { ok: false, message: "Skipped agy /usage: backing off after a failure." };
   }
@@ -846,7 +874,7 @@ function usageRefreshDue(
   cache: Cache | null,
   payload: Payload | null,
   prevState: StatuslineRefreshState | null,
-  marker: RejectionMarker | null,
+  marker: RejectionEntry | null,
   now: Date
 ): boolean {
   const retryAt = Date.parse(marker?.usageRetryAt ?? "");
@@ -946,83 +974,326 @@ function parsePayload(input: string): Payload | null {
 // Antigravity CLI 1.2.x answers the loopback probe with 401 and never gives the status line the
 // CSRF token it wants, so every probe fails. The rejection is recorded against the CLI version from
 // the payload: the HUD stops probing for that version, and an upgrade retries on its own. A payload
-// without a version, or one that fails this check, is never treated as rejected.
+// without a version, or one that fails this check, is never treated as rejected. The version string
+// is also used as a filename under `<cache>.auth-rejected.d/`, so dots and path separators are
+// explicitly rejected before the character-set check.
 function safeCliVersion(raw: unknown): string {
-  return typeof raw === "string" && /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/.test(raw) ? raw : "";
+  if (typeof raw !== "string") {
+    return "";
+  }
+  if (raw === "." || raw === ".." || raw.includes("/") || raw.includes("\\") || path.basename(raw) !== raw) {
+    return "";
+  }
+  return /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/.test(raw) ? raw : "";
 }
 
-function authRejectedPath(cachePath: string): string {
+function authRejectedDir(cachePath: string): string {
+  return cachePath === "" ? "" : `${cachePath}.auth-rejected.d`;
+}
+
+function legacyAuthRejectedPath(cachePath: string): string {
   return cachePath === "" ? "" : `${cachePath}.auth-rejected.json`;
 }
 
-interface RejectionMarker {
+function authRejectedFilePath(cachePath: string, cliVersion: string): string {
+  const safe = safeCliVersion(cliVersion);
+  if (cachePath === "" || safe === "") {
+    return "";
+  }
+  // Hex-encode the UTF-8 version bytes so case-differing versions never collide on
+  // case-insensitive filesystems and reserved Windows device names (CON, NUL, etc.) are avoided.
+  const encoded = Buffer.from(safe, "utf8").toString("hex");
+  return path.join(authRejectedDir(cachePath), `${encoded}.json`);
+}
+
+const maxRejectionVersions = 8;
+const discoveryRetryMs = 30 * 60 * 1000;
+const staleMarkerTmpMs = 60 * 60 * 1000;
+
+type RejectionReason = "auth" | "discovery";
+
+interface RejectionEntry {
   cliVersion: string;
+  reason: RejectionReason;
   rejectedAt: string;
+  // For discovery failures, when a versioned quota refresh may probe loopback again.
+  retryLoopbackAt?: string;
   // Consecutive /usage failures and when the next run may start.
   usageFailures?: number;
   usageRetryAt?: string;
 }
 
-function readRejectionMarker(cachePath: string): RejectionMarker | null {
-  const markerPath = authRejectedPath(cachePath);
-  if (markerPath === "") {
+function parseRejectionEntry(raw: unknown, expectedVersion: string, forceAuthReason = false): RejectionEntry | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const entry = raw as Partial<RejectionEntry>;
+  if (typeof entry.cliVersion !== "string" || entry.cliVersion !== expectedVersion) {
+    return null;
+  }
+  const reason: RejectionReason = forceAuthReason ? "auth" : entry.reason === "discovery" ? "discovery" : "auth";
+  const parsed: RejectionEntry = {
+    cliVersion: expectedVersion,
+    reason,
+    rejectedAt: typeof entry.rejectedAt === "string" ? entry.rejectedAt : ""
+  };
+  if (reason === "discovery" && typeof entry.retryLoopbackAt === "string") {
+    parsed.retryLoopbackAt = entry.retryLoopbackAt;
+  }
+  if (Number.isInteger(entry.usageFailures) && (entry.usageFailures ?? 0) > 0) {
+    parsed.usageFailures = entry.usageFailures;
+  }
+  if (typeof entry.usageRetryAt === "string") {
+    parsed.usageRetryAt = entry.usageRetryAt;
+  }
+  return parsed;
+}
+
+// Reads the published pre-multi-version single-entry file `<cache>.auth-rejected.json`.
+// Unpublished intermediate shapes (without top-level `cliVersion`) return null without throwing.
+function readLegacyRejectionMarker(cachePath: string, cliVersion: string): RejectionEntry | null {
+  const legacyPath = legacyAuthRejectedPath(cachePath);
+  const safe = safeCliVersion(cliVersion);
+  if (legacyPath === "" || safe === "") {
     return null;
   }
   try {
-    const marker = JSON.parse(fs.readFileSync(markerPath, "utf8")) as Partial<RejectionMarker>;
-    if (typeof marker.cliVersion !== "string") {
-      return null;
-    }
-    return {
-      cliVersion: marker.cliVersion,
-      rejectedAt: typeof marker.rejectedAt === "string" ? marker.rejectedAt : "",
-      usageFailures: Number.isInteger(marker.usageFailures) && (marker.usageFailures ?? 0) > 0 ? marker.usageFailures : undefined,
-      usageRetryAt: typeof marker.usageRetryAt === "string" ? marker.usageRetryAt : undefined
-    };
+    const raw = JSON.parse(fs.readFileSync(legacyPath, "utf8")) as unknown;
+    return parseRejectionEntry(raw, safe, true);
   } catch {
     return null;
   }
 }
 
-function writeRejectionMarker(cachePath: string, marker: RejectionMarker): void {
-  const markerPath = authRejectedPath(cachePath);
-  fs.mkdirSync(path.dirname(markerPath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(markerPath, `${JSON.stringify(marker)}\n`, { encoding: "utf8", mode: 0o600 });
+// Each CLI version owns its own file under `<cache>.auth-rejected.d/<hex>.json`. Writers
+// publish via a unique temp file in the same directory plus atomic rename, so reads never need a
+// lock: readers always observe a complete JSON snapshot (or ENOENT). The stored `cliVersion` is
+// verified against the requested version on read; when no per-version file exists yet, reads fall
+// back to the published legacy single-version file.
+function readRejectionMarker(cachePath: string, cliVersion: string): RejectionEntry | null {
+  const safe = safeCliVersion(cliVersion);
+  const filePath = authRejectedFilePath(cachePath, safe);
+  if (filePath === "") {
+    return null;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    const entry = parseRejectionEntry(raw, safe);
+    if (entry !== null) {
+      return entry;
+    }
+  } catch {
+    // Fall back to the legacy single-version file below.
+  }
+  return readLegacyRejectionMarker(cachePath, safe);
+}
+
+// Best-effort pruning: concurrent writers may race and evict a just-updated version, which only
+// costs an extra loopback probe or a reset backoff (same trade-off as same-version last-writer-wins).
+// Also sweeps leftover `.tmp-*` files older than an hour (e.g. from a SIGKILL mid-write).
+function pruneRejectionDir(dir: string): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const nowMs = Date.now();
+  const files: Array<{ filePath: string; mtimeNs: bigint }> = [];
+  for (const name of names) {
+    const filePath = path.join(dir, name);
+    if (name.startsWith(".tmp-")) {
+      try {
+        const stat = fs.statSync(filePath);
+        if (stat.isFile() && nowMs - stat.mtimeMs > staleMarkerTmpMs) {
+          fs.rmSync(filePath, { force: true });
+        }
+      } catch {
+        // Already removed or renamed concurrently; not an error.
+      }
+      continue;
+    }
+    if (!name.endsWith(".json") || name.startsWith(".")) {
+      continue;
+    }
+    try {
+      const stat = fs.statSync(filePath, { bigint: true });
+      if (stat.isFile()) {
+        files.push({ filePath, mtimeNs: stat.mtimeNs });
+      }
+    } catch {
+      // Already removed concurrently; not an error.
+    }
+  }
+  if (files.length <= maxRejectionVersions) {
+    return;
+  }
+  files.sort((a, b) => (a.mtimeNs < b.mtimeNs ? -1 : a.mtimeNs > b.mtimeNs ? 1 : 0));
+  const excess = files.length - maxRejectionVersions;
+  for (let i = 0; i < excess; i += 1) {
+    try {
+      fs.rmSync(files[i].filePath, { force: true });
+    } catch {
+      // Already removed concurrently; not an error.
+    }
+  }
+}
+
+// Different CLI versions write independent files, so no cross-version lock is needed. Concurrent
+// writes for the same version are last-writer-wins; losing one update only costs an extra probe or
+// /usage run.
+function writeRejectionMarker(cachePath: string, cliVersion: string, entry: RejectionEntry): void {
+  const filePath = authRejectedFilePath(cachePath, cliVersion);
+  if (filePath === "") {
+    return;
+  }
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const tmpPath = path.join(dir, `.tmp-${randomUUID()}`);
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+  if (readLegacyRejectionMarker(cachePath, cliVersion) !== null) {
+    try {
+      fs.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+    } catch {
+      // ignore
+    }
+  }
+  pruneRejectionDir(dir);
+}
+
+function deleteRejectionMarker(cachePath: string, cliVersion: string): string | null {
+  if (cliVersion === "") {
+    const errors: string[] = [];
+    try {
+      fs.rmSync(authRejectedDir(cachePath), { recursive: true, force: true });
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+    try {
+      fs.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+    return errors.length > 0 ? errors.join("; ") : null;
+  }
+  const filePath = authRejectedFilePath(cachePath, cliVersion);
+  if (filePath !== "") {
+    fs.rmSync(filePath, { force: true });
+  }
+  if (readLegacyRejectionMarker(cachePath, cliVersion) !== null) {
+    fs.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+  }
+  return null;
 }
 
 function authRejectedFor(cachePath: string, cliVersion: string): boolean {
-  return cliVersion !== "" && readRejectionMarker(cachePath)?.cliVersion === cliVersion;
+  return readRejectionMarker(cachePath, cliVersion) !== null;
 }
 
-function recordAuthRejection(cachePath: string, result: RefreshResult, cliVersion: string): void {
-  if (authRejectedPath(cachePath) === "") {
-    return;
+function isDiscoveryRetryDue(entry: RejectionEntry, now: Date): boolean {
+  const retryAt = Date.parse(entry.retryLoopbackAt ?? "");
+  return !Number.isFinite(retryAt) || retryAt <= now.getTime();
+}
+
+function shouldFallbackToUsage(result: RefreshResult): boolean {
+  return !result.ok && (result.authRejected === true || result.discoveryFailed === true);
+}
+
+function recordAuthRejection(
+  cachePath: string,
+  result: RefreshResult,
+  cliVersion: string,
+  reprobingExpiredDiscovery = false
+): string | null {
+  if (cachePath === "") {
+    return null;
   }
   try {
     if (result.ok) {
-      fs.rmSync(authRejectedPath(cachePath), { force: true });
-    } else if (result.authRejected && cliVersion !== "" && !authRejectedFor(cachePath, cliVersion)) {
-      writeRejectionMarker(cachePath, { cliVersion, rejectedAt: new Date().toISOString() });
+      return deleteRejectionMarker(cachePath, cliVersion);
+    }
+    const safe = safeCliVersion(cliVersion);
+    if (safe === "") {
+      return null;
+    }
+    const existing = readRejectionMarker(cachePath, safe);
+    const now = new Date();
+    const backoffFields = {
+      ...(existing?.usageFailures ? { usageFailures: existing.usageFailures } : {}),
+      ...(existing?.usageRetryAt ? { usageRetryAt: existing.usageRetryAt } : {})
+    };
+
+    if (result.authRejected === true) {
+      if (existing?.reason === "auth") {
+        return null;
+      }
+      writeRejectionMarker(cachePath, safe, {
+        cliVersion: safe,
+        reason: "auth",
+        rejectedAt: now.toISOString(),
+        ...backoffFields
+      });
+      return null;
+    }
+
+    if (result.discoveryFailed === true || reprobingExpiredDiscovery) {
+      if (existing?.reason === "auth") {
+        return null;
+      }
+      writeRejectionMarker(cachePath, safe, {
+        cliVersion: safe,
+        reason: "discovery",
+        rejectedAt: existing?.rejectedAt || now.toISOString(),
+        retryLoopbackAt: new Date(now.getTime() + discoveryRetryMs).toISOString(),
+        ...backoffFields
+      });
     }
   } catch {
     // Losing the marker only costs another loopback probe; it can never suppress a refresh wrongly.
   }
+  return null;
 }
 
 // Backs /usage off after a failure: 60 s, doubling to a 10-minute cap. A success clears it.
 function recordUsageOutcome(cachePath: string, cliVersion: string, ok: boolean): void {
-  const marker = readRejectionMarker(cachePath);
-  if (!marker || cliVersion === "" || marker.cliVersion !== cliVersion) {
+  const safe = safeCliVersion(cliVersion);
+  if (safe === "") {
+    return;
+  }
+  const entry = readRejectionMarker(cachePath, safe);
+  if (!entry) {
     return;
   }
   try {
     if (ok) {
-      writeRejectionMarker(cachePath, { cliVersion: marker.cliVersion, rejectedAt: marker.rejectedAt });
+      writeRejectionMarker(cachePath, safe, {
+        cliVersion: safe,
+        reason: entry.reason,
+        rejectedAt: entry.rejectedAt,
+        ...(entry.retryLoopbackAt ? { retryLoopbackAt: entry.retryLoopbackAt } : {})
+      });
       return;
     }
-    const failures = (marker.usageFailures ?? 0) + 1;
+    const failures = (entry.usageFailures ?? 0) + 1;
     const delayMs = Math.min(60 * 1000 * 2 ** (failures - 1), 10 * 60 * 1000);
-    writeRejectionMarker(cachePath, { ...marker, usageFailures: failures, usageRetryAt: new Date(Date.now() + delayMs).toISOString() });
+    writeRejectionMarker(cachePath, safe, {
+      ...entry,
+      cliVersion: safe,
+      usageFailures: failures,
+      usageRetryAt: new Date(Date.now() + delayMs).toISOString()
+    });
   } catch {
     // Losing the backoff only costs an earlier retry.
   }

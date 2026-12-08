@@ -306,13 +306,17 @@ CLI 1.5.15 上当前的 Pro 和 Ultra 套餐已将 Gemini 4 Argon 并入共享 G
 
 #### Loopback 刷新与 `/usage` 回退
 
-在 CLI 1.1.x 及更早版本上,`agent_state` 从活跃回到 `idle` 时,会同步执行一次 loopback `quota refresh`。刷新先尝试 `agy` loopback 服务,再尝试旧版 `language_server --csrf_token`,重绘等待上限为 2 秒,单次请求上限为 1.5 秒。同步的 `ps` 和 `lsof` 查找各自限制在 1 秒以内并自行收尾,超时后先用缓存渲染再转入后台。缓存缺失、过期或全部显示 `100% left` 时,新会话或状态变化也会触发去抖后台刷新。
+在 CLI 1.1.x 及更早版本上,`agent_state` 从活跃回到 `idle` 时,可能在状态栏重绘前触发一次 loopback `quota refresh`。刷新先尝试 `agy` loopback 服务,再尝试旧版 `language_server --csrf_token`,单次请求上限为 1.5 秒。查找时异步执行 `ps` 和 `lsof`,每条命令上限为 1 秒。刷新达到 2 秒的重绘等待上限时会取消,状态栏先用现有缓存渲染。缓存缺失、过期或全部显示 `100% left` 时,新会话或状态变化也会触发去抖后台刷新。
 
 从 0.1.9 起,`quota_cache.json.server.json`(或 `<AGY_HUD_QUOTA_CACHE>.server.json`)会缓存 loopback 服务的 PID、端口、进程启动时间、可执行路径和发现时间,有效期 5 分钟。复用前会用定向 `ps` 校验进程身份,从而跳过全量进程扫描和 `lsof`。校验失败或响应异常时自动回退到全量发现,需要 CSRF 的旧服务不会被缓存。
 
-从 CLI 1.2.2 起,交互式 CLI 的 loopback 接口会返回 `401 missing CSRF token`。编辑器等宿主启动的 `agy acp` 可以免 token 应答,但可能属于另一个账号。`agy-hud` 会跳过它,在交互式接口拒绝探测时改用 `/usage`。Windows 没有查找 loopback 服务器所需的 `ps` 和 `lsof`,所以 `agy-hud` 在 Windows 上不探测它,一开始就按被拒绝处理。1.2.2+ 的边界由 [CodexBar](https://github.com/steipete/CodexBar/pull/3685) 测得,本项目在 1.2.11、1.2.14、1.2.16、1.3.5、1.4.5、1.5.1 和 1.5.14 上验证了拒答,并验证 `/usage` 输出与渲染至 1.5.21。由于 payload 在轮次内和空闲后会滞后(在 1.2.11 上实测落后过 25 分钟),`agy-hud` 会按 CLI 版本把拒答记入 `quota_cache.json.auth-rejected.json`(或 `<AGY_HUD_QUOTA_CACHE>.auth-rejected.json`)。CLI 升级后会重试一次 loopback,成功就删除该文件。没有版本号的 payload 不计为拒答,手动执行 `quota refresh` 始终先试 loopback,其他类型的 loopback 错误不会触发回退。
+从 CLI 1.2.2 起,交互式 CLI 的 loopback 接口会返回 `401 missing CSRF token`。编辑器等宿主启动的 `agy acp` 可以免 token 应答,也可能属于另一个账号。`agy-hud` 会跳过它,在交互式接口拒绝探测时改用 `/usage`。查找 loopback 服务需要 `ps` 和 `lsof`,所以 `agy-hud` 在 Windows 上直接使用 `/usage`。[CodexBar](https://github.com/steipete/CodexBar/pull/3685) 测得 1.2.2+ 的边界,本项目在 1.2.11、1.2.14、1.2.16、1.3.5、1.4.5、1.5.1 和 1.5.14 上验证了拒答,并验证 `/usage` 输出与渲染至 1.5.21。
 
-loopback 被拒后,`agy-hud` 仅在后台运行只读的 `agy -p /usage --output-format json` 来刷新。该命令不消耗配额或 token,大约耗时 7 秒、约 1 秒 CPU 和约 160 MB 瞬时内存。刷新节流为活跃或刚结束时每 60 秒一次、空闲时每 5 分钟一次,由带持有者标记的全局锁防并发,超过 2 分钟允许接管。连续失败时退避间隔从 60 秒翻倍至 10 分钟。
+如果对所有候选进程执行的 `lsof` 都超时、被终止或无法启动,`agy-hud` 也会回退到 `/usage`。`lsof` 正常退出却未找到监听端口时,仍按没有端口处理。30 分钟后,该版本下一次按计划进行的后台 `/usage` 刷新会先重试 loopback。
+
+由于 payload 在轮次内和空闲后会滞后(在 1.2.11 上实测落后过 25 分钟),拒答和查找失败记录按 CLI 版本保存在 `quota_cache.json.auth-rejected.d/`(或 `<AGY_HUD_QUOTA_CACHE>.auth-rejected.d/`),每个版本一个文件。旧的 `quota_cache.json.auth-rejected.json` 文件(或 `<AGY_HUD_QUOTA_CACHE>.auth-rejected.json`)仍可读取。CLI 升级后,新版本在需要刷新时会尝试 loopback。记录仅适用于带有 CLI 版本号的 payload。手动执行 `quota refresh` 始终先试 loopback,探测成功后会清空全部拒绝记录。
+
+`/usage` 自动刷新在后台通过只读命令 `agy -p /usage --output-format json` 进行。该命令不消耗配额或 token,大约耗时 7 秒、使用约 1 秒 CPU 时间和约 160 MB 瞬时内存。刷新节流为活跃或刚结束时每 60 秒一次、空闲时每 5 分钟一次,由带持有者标记的全局锁防并发,超过 2 分钟允许接管。连续失败时退避间隔从 60 秒翻倍至 10 分钟。
 
 `/usage` 子进程会设置 `AGY_HUD_NESTED=1`,让 CLI 1.2.2 至 1.4.6 中被嵌套触发的状态栏直接退出,不启动 Node 也不输出任何内容。CLI 1.4.7 及更高版本在 `-p` 模式下已不再调用自定义状态栏。子进程还会设置 `AGY_CLI_DISABLE_AUTO_UPDATE=true`,跳过 `agy` 的 15 分钟更新检查,防止 `agy --bg-updater` 在 Windows 上闪出终端窗口。正常的 `agy` 会话和 `agy update` 不受影响。
 

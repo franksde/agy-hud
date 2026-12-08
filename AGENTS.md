@@ -28,6 +28,37 @@ npm test
 
 `npm test` runs `npm run build`, `npm run build:test`, and then the compiled Node test suite. Because the plugin ships its bundled runtime, source changes that affect runtime behavior must include the rebuilt `dist/agy-hud.js`.
 
+## Review Across Environments
+
+The HUD runs on macOS, Linux and Windows, under Node and Bun, often with several agy sessions open
+at once. A review that only reads the diff on one Mac misses bugs that depend on the environment.
+#22 is an example. 0.1.15 gave each `lsof` its own 1 s limit and tested a single hanging candidate.
+Review round 2 noted that the limits add up across candidates. The finding was marked pre-existing,
+was not fixed, and was recorded only in the release notes. On a Linux host with a large
+`ulimit -n`, every `lsof` hit the limit, and five sessions took more than 5 s, which defeated the 2 s
+same-frame budget. Rules:
+
+- **List the environment assumptions.** Every review of a change to quota, spawning, timing, caches
+  or markers states what the change assumes about: platform; runtime; how many agy sessions or
+  candidate processes there are; whether open sessions run different CLI versions (an auto-update
+  leaves old sessions on the previous version); how long external commands (`ps`, `lsof`, `agy`)
+  take, and whether they exist at all; and concurrent writers to the shared cache files. For each
+  assumption, say whether a test covers it or why it does not apply.
+- **Test budgets and timeouts at the worst case.** A limit per call is not a limit on the total.
+  Test the total wall-clock time with several candidates that all stall, not one call being cut off.
+- **A timer cannot interrupt synchronous work.** Anything inside a `setTimeout` budget that calls
+  `execFileSync` or another blocking API is not bounded by that budget.
+- **Check every failure path for a way out.** When a discovery step fails, by timeout or because a
+  command is missing, check where the result goes next. It must not land in a state that no
+  fallback, marker or backoff covers. Otherwise the same expensive work repeats on every refresh
+  that the triggers allow, and quota may never update.
+- **Shared state keyed by one value must survive mixed sessions.** Markers and backoff state are
+  shared by every open session. Test them with two sessions that disagree, such as two CLI versions.
+- **Pre-existing is not a reason to defer.** Before deferring a finding, judge its impact on the
+  environments above, not only on the machine that ran the review. If it can kill the status line
+  or stop quota updates for some users, fix it now. Otherwise open a GitHub issue for it; a note in
+  the release notes is not enough.
+
 ## Local Plugin Verification
 
 Antigravity runs the installed plugin copy, not necessarily this working tree. After changing HUD rendering or quota behavior, rebuild and sync the bundle before asking the user to verify in the live CLI:
@@ -196,7 +227,7 @@ call at all over 90 s.
 From Antigravity CLI 1.2.2 on (verified on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5 and 1.5.14), the interactive `agy` loopback server answers `GetUserStatus`
 with `401 missing CSRF token`, and nothing the CLI hands a plugin carries that token: not the
 status-line environment, not hook environments or hook stdin (both measured 2026-09-25). The refusal
-is recorded per CLI version in `<cache>.auth-rejected.json`, and refreshes for that version run the
+is recorded per CLI version in `<cache>.auth-rejected.d/`, and refreshes for that version run the
 official `agy -p /usage --output-format json` instead (`src/usageCommand.ts`). The design and the
 measurements behind it are in `docs/superpowers/specs/2026-09-25-usage-command-quota-refresh-design.md`.
 
@@ -214,8 +245,30 @@ measurements behind it are in `docs/superpowers/specs/2026-09-25-usage-command-q
   Windows that grandchild flashes a terminal window (#19). agy reads only `true`: on CLI 1.5.3, `1`
   still spawned the updater. Do not replace this with touching `last_check.timestamp` in the user's
   profile, as dsh-agy-link does; the variable reaches only this run.
-- Fall back to `/usage` only on an authentication refusal. Any other loopback failure must behave as
-  before, so older CLIs are untouched.
+- Fall back to `/usage` on only two results. The first is an authentication refusal, which is a
+  lasting entry for that CLI version. The second is a discovery failure: candidates were found, but
+  `lsof` timed out, was killed or could not start for every one of them (#22). An `lsof` that exits
+  normally counts as success. The real `lsof` exits 1 when a process has no TCP socket or is gone,
+  and that means no ports, not a failure. Without an entry for the version, these keep their old
+  behavior: no ports found, a failed `ps`, any other loopback error, and a same-frame refresh cut
+  off by its budget.
+- A version with an entry never probes loopback in the same frame. Its background refreshes follow
+  the `/usage` schedule. When a `discovery` entry is 30 minutes old, that refresh tries loopback
+  first. Success deletes the entry and skips `/usage`. A refusal turns the entry into `auth`. Any
+  other result pushes the next try back 30 minutes and still runs `/usage`, so quota keeps moving.
+  While another version keeps the shared cache fresh, the retry can wait; the quota shown is fresh.
+- Entries live one file per CLI version in `<cache>.auth-rejected.d/`. The file name is the
+  version's bytes in lowercase hex, so versions that differ only in case stay apart on
+  case-insensitive disks and no version can form a reserved or traversing name. Sessions on two
+  versions stay open after an auto-update, and with one file per version there is no cross-version
+  read-modify-write, so there is no lock. Writes go through a temporary file and a rename. A lost
+  write costs only an extra probe or `/usage` run. Removing the oldest files by mtime above eight is
+  best effort: concurrent writers can leave a few more or fewer for a while.
+- The released single-version `<cache>.auth-rejected.json` is still read as an `auth` entry until
+  that version's first new write removes it. A manual `quota refresh` names no version; when its
+  loopback probe succeeds, it deletes the directory and the old file as an explicit reset and
+  reports any file it could not remove. A manual refresh that falls back to `/usage` clears
+  nothing.
 - Stamp the `/usage` cache with the query start time (`startedAt` before `queryUsage()`), not
   completion time. On CLI 1.5.15+, untouched buckets report Unix epoch 0 (`1970-01-01T00:00:00Z`),
   and `mergeQuotaBuckets` checks `payloadReset <= cacheTime <= now` before letting an untouched

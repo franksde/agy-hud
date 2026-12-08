@@ -6,6 +6,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import {
   buildQuotaCache, parseAgyServerInfos, parseLanguageServerInfo, parseListeningPorts, probeAuthRejected, queryLanguageServer,
   refreshQuota, loopbackRequestTimeoutMs
@@ -122,8 +123,8 @@ test("buildQuotaCache treats reset-only quota info as exhausted", () => {
 test("refreshQuota queries first working port and writes cache", async () => {
   const writes: Record<string, string> = {};
   const result = await refreshQuota("/tmp/quota_cache.json", {
-    ps: () => "user 56588 0.0 /path/language_server --csrf_token token-1",
-    lsof: () => "lang 56588 user 10u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nlang 56588 user 11u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)",
+    ps: async () => "user 56588 0.0 /path/language_server --csrf_token token-1",
+    lsof: async () => "lang 56588 user 10u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nlang 56588 user 11u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)",
     request: async port => port === 1111 ? null : {
       userStatus: {
         planStatus: { planInfo: { planName: "Pro" } },
@@ -146,8 +147,8 @@ test("refreshQuota queries first working port and writes cache", async () => {
 test("refreshQuota falls back to agy local server ports without csrf token", async () => {
   const writes: Record<string, string> = {};
   const result = await refreshQuota("/tmp/quota_cache.json", {
-    ps: () => "user 20331 0.0 0.0 agy --dangerously-skip-permissions\n",
-    lsof: () => "agy 20331 user 9u IPv4 0 TCP 127.0.0.1:57150 (LISTEN)\n",
+    ps: async () => "user 20331 0.0 0.0 agy --dangerously-skip-permissions\n",
+    lsof: async () => "agy 20331 user 9u IPv4 0 TCP 127.0.0.1:57150 (LISTEN)\n",
     request: async (port, csrfToken) => {
       assert.equal(port, 57150);
       assert.equal(csrfToken, "");
@@ -167,11 +168,11 @@ test("refreshQuota falls back to agy local server ports without csrf token", asy
 test("refreshQuota prefers agy local server over stale language_server when both are running", async () => {
   const writes: Record<string, string> = {};
   const result = await refreshQuota("/tmp/quota_cache.json", {
-    ps: () => [
+    ps: async () => [
       "user 11111 0.0 0.0 /Applications/Antigravity.app/Contents/Resources/bin/language_server --csrf_token token-1",
       "user 22222 0.0 0.0 agy --dangerously-skip-permissions"
     ].join("\n"),
-    lsof: pid => {
+    lsof: async pid => {
       if (pid === "11111") {
         return "lang 11111 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\n";
       }
@@ -201,11 +202,11 @@ test("refreshQuota prefers agy local server over stale language_server when both
 test("refreshQuota skips stale agy process candidates", async () => {
   const writes: Record<string, string> = {};
   const result = await refreshQuota("/tmp/quota_cache.json", {
-    ps: () => [
+    ps: async () => [
       "user 11111 0.0 0.0 /bin/zsh -c ps axww | rg agy",
       "user 22222 0.0 0.0 agy --dangerously-skip-permissions"
     ].join("\n"),
-    lsof: pid => {
+    lsof: async pid => {
       if (pid === "11111") {
         throw new Error("process disappeared");
       }
@@ -229,8 +230,8 @@ test("refreshQuota reports error branches without leaking csrf token", async () 
     {
       name: "no server",
       runtime: {
-        ps: () => "user 111 0.0 other",
-        lsof: () => "",
+        ps: async () => "user 111 0.0 other",
+        lsof: async () => "",
         request: async () => null
       },
       message: /No running language_server or agy quota server/
@@ -238,8 +239,8 @@ test("refreshQuota reports error branches without leaking csrf token", async () 
     {
       name: "no listening ports",
       runtime: {
-        ps: () => `user 56588 0.0 /path/language_server --csrf_token ${token}`,
-        lsof: () => "",
+        ps: async () => `user 56588 0.0 /path/language_server --csrf_token ${token}`,
+        lsof: async () => "",
         request: async () => null
       },
       message: /No listening ports/
@@ -247,8 +248,8 @@ test("refreshQuota reports error branches without leaking csrf token", async () 
     {
       name: "all ports fail",
       runtime: {
-        ps: () => `user 56588 0.0 /path/language_server --csrf_token ${token}`,
-        lsof: () => "lang 56588 user 10u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)",
+        ps: async () => `user 56588 0.0 /path/language_server --csrf_token ${token}`,
+        lsof: async () => "lang 56588 user 10u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)",
         request: async () => null
       },
       message: /Failed to query GetUserStatus/
@@ -256,8 +257,8 @@ test("refreshQuota reports error branches without leaking csrf token", async () 
     {
       name: "malformed response",
       runtime: {
-        ps: () => `user 56588 0.0 /path/language_server --csrf_token ${token}`,
-        lsof: () => "lang 56588 user 10u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)",
+        ps: async () => `user 56588 0.0 /path/language_server --csrf_token ${token}`,
+        lsof: async () => "lang 56588 user 10u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)",
         request: async () => ({ notUserStatus: true })
       },
       message: /malformed quota data/
@@ -294,10 +295,10 @@ function hintRuntime() {
   const files: Record<string, string> = {};
   const calls = { ps: 0, lsof: 0, requests: [] as number[] };
   const runtime = {
-    ps: () => { calls.ps++; return "user 222 0.0 /opt/bin/agy"; },
-    lsof: (_pid: string) => { calls.lsof++; return "agy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)"; },
-    processIdentity: (_pid: string): string | null => "Tue May 19 12:00:00 2026 /opt/bin/agy",
-    processCommand: (_pid: string): string => "/opt/bin/agy -i fix acp bug",
+    ps: async () => { calls.ps++; return "user 222 0.0 /opt/bin/agy"; },
+    lsof: async (_pid: string) => { calls.lsof++; return "agy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)"; },
+    processIdentity: async (_pid: string): Promise<string | null> => "Tue May 19 12:00:00 2026 /opt/bin/agy",
+    processCommand: async (_pid: string): Promise<string> => "/opt/bin/agy -i fix acp bug",
     request: async (port: number, csrfToken: string): Promise<unknown> => {
       calls.requests.push(port);
       assert.equal(csrfToken, "");
@@ -333,8 +334,8 @@ test("a dead or reused PID never receives a cached-port request", async () => {
     const cachePath = "/tmp/quota-restart-test.json";
     await refreshQuota(cachePath, runtime);
     calls.requests.length = 0;
-    runtime.processIdentity = () => identity;
-    runtime.ps = () => { calls.ps++; return ""; };
+    runtime.processIdentity = async () => identity;
+    runtime.ps = async () => { calls.ps++; return ""; };
     const result = await refreshQuota(cachePath, runtime);
     assert.equal(result.ok, false);
     assert.deepEqual(calls.requests, []);
@@ -350,7 +351,7 @@ test("a fresh hint pointing to agy acp falls back to discovery", async () => {
     pid: "111", port: 1111, identity: "Tue May 19 12:00:00 2026 /opt/bin/agy",
     discoveredAt: "2026-05-20T03:59:00Z"
   });
-  runtime.processCommand = pid => pid === "111" ? "/opt/bin/agy acp --gemini-dir /other-account" : "/opt/bin/agy";
+  runtime.processCommand = async pid => pid === "111" ? "/opt/bin/agy acp --gemini-dir /other-account" : "/opt/bin/agy";
 
   assert.equal((await refreshQuota(cachePath, runtime)).ok, true);
   assert.deepEqual(calls.requests, [2222]);
@@ -364,7 +365,7 @@ test("failed or malformed cached replies rediscover a working server in the same
     const cachePath = "/tmp/quota-fallback-test.json";
     await refreshQuota(cachePath, runtime);
     calls.requests.length = 0;
-    runtime.lsof = () => { calls.lsof++; return "agy 222 user 9u IPv4 0 TCP 127.0.0.1:3333 (LISTEN)"; };
+    runtime.lsof = async () => { calls.lsof++; return "agy 222 user 9u IPv4 0 TCP 127.0.0.1:3333 (LISTEN)"; };
     runtime.request = async port => {
       calls.requests.push(port);
       return port === 2222 ? reply : sampleRawStatus("Gemini 3.8 Flash (High)", 0.2);
@@ -402,7 +403,7 @@ test("hint storage failures do not prevent publishing fresh quota", async () => 
 
 test("discovery continues past a listener returning non-quota JSON", async () => {
   const { runtime, calls } = hintRuntime();
-  runtime.lsof = () => "agy 222 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nagy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)";
+  runtime.lsof = async () => "agy 222 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nagy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)";
   runtime.request = async port => {
     calls.requests.push(port);
     return port === 1111 ? { unrelated: true } : sampleRawStatus("Gemini 3.8 Flash (High)", 0.4);
@@ -412,7 +413,7 @@ test("discovery continues past a listener returning non-quota JSON", async () =>
 });
 
 test("unavailable process identity disables hints but not full quota discovery", async () => {
-  for (const inspect of [() => null, () => { throw new Error("ps timeout"); }]) {
+  for (const inspect of [async () => null, async () => { throw new Error("ps timeout"); }]) {
     const { runtime, calls, files } = hintRuntime();
     runtime.processIdentity = inspect;
     const result = await refreshQuota("/tmp/quota-no-identity-test.json", runtime);
@@ -428,7 +429,7 @@ test("unavailable process identity disables hints but not full quota discovery",
 // instead of reporting a generic query failure that reads like a network problem.
 test("reports an authentication rejection as its own cause", async () => {
   const { runtime } = hintRuntime();
-  runtime.lsof = () => "agy 222 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nagy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)";
+  runtime.lsof = async () => "agy 222 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nagy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)";
   runtime.request = async () => probeAuthRejected;
   const result = await refreshQuota("/tmp/quota-auth-test.json", runtime);
   assert.equal(result.ok, false);
@@ -442,11 +443,11 @@ for (const hasTui of [true, false]) {
   test(hasTui ? "agy acp does not mask the TUI authentication refusal" : "agy acp alone yields no quota server", async () => {
     const { runtime, files, calls } = hintRuntime();
     const pids: string[] = [];
-    runtime.ps = () => [
+    runtime.ps = async () => [
       "user 111 0.0 /opt/bin/agy acp --gemini-dir /other-account --app-data-dir antigravity-acp",
       ...(hasTui ? ["user 222 0.0 /opt/bin/agy -i fix acp bug"] : [])
     ].join("\n");
-    runtime.lsof = pid => {
+    runtime.lsof = async pid => {
       pids.push(pid);
       return `agy ${pid} user 9u IPv4 0 TCP 127.0.0.1:${pid}0 (LISTEN)`;
     };
@@ -480,7 +481,7 @@ test("on Windows the loopback is reported as refused without running ps or lsof"
 
 test("a rejecting listener does not hide quota from another port", async () => {
   const { runtime, calls } = hintRuntime();
-  runtime.lsof = () => "agy 222 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nagy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)";
+  runtime.lsof = async () => "agy 222 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nagy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)";
   runtime.request = async port => {
     calls.requests.push(port);
     return port === 1111 ? probeAuthRejected : sampleRawStatus("Gemini 3.8 Flash (High)", 0.4);
@@ -559,8 +560,8 @@ test("an aborted refresh stops walking remaining ports and candidates", async ()
   const { runtime, calls, files } = hintRuntime();
   const controller = new AbortController();
   let seenSignal: AbortSignal | undefined;
-  runtime.ps = () => { calls.ps++; return "user 222 0.0 /opt/bin/agy\nuser 333 0.0 /opt/bin/agy"; };
-  runtime.lsof = () => {
+  runtime.ps = async () => { calls.ps++; return "user 222 0.0 /opt/bin/agy\nuser 333 0.0 /opt/bin/agy"; };
+  runtime.lsof = async () => {
     calls.lsof++;
     return "agy 222 user 9u IPv4 0 TCP 127.0.0.1:1111 (LISTEN)\nagy 222 user 9u IPv4 0 TCP 127.0.0.1:2222 (LISTEN)";
   };
@@ -680,8 +681,8 @@ test("queryLanguageServer settles at once when the reply is cut off mid-body", {
   }
 });
 
-// ps and lsof run synchronously, so the same-frame budget timer cannot fire while one of them hangs.
-// They must be bounded on their own. Fake binaries on PATH stand in for a ps or lsof that hangs.
+// Each ps and lsof call enforces its own per-command timeout even when no caller AbortSignal is
+// supplied (such as in a background refresh). Fake binaries on PATH stand in for a hanging tool.
 async function withFakeDiscoveryTools(tools: Record<string, string>, run: () => Promise<void>): Promise<void> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-fake-tools-"));
   for (const [name, body] of Object.entries(tools)) {
@@ -716,6 +717,113 @@ test("a hanging lsof is cut off instead of blocking the refresh", { skip: proces
     const result = await refreshQuota(cachePath);
     const elapsed = performance.now() - started;
     assert.equal(result.ok, false);
+    assert.equal(result.discoveryFailed, true);
     assert.ok(elapsed < 3000, `took ${Math.round(elapsed)} ms`);
+  });
+});
+
+test("aborting refreshQuota cancels an in-flight discovery lsof process group without leaving leader or helper behind", { skip: process.platform === "win32" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-abort-lsof-"));
+  const pidsFile = path.join(dir, "lsof.pids");
+  const fakePs = [
+    'if [ "$1" = "auxww" ]; then',
+    '  printf "user 91001 0.0 /opt/bin/agy\\nuser 91002 0.0 /opt/bin/agy\\nuser 91003 0.0 /opt/bin/agy\\nuser 91004 0.0 /opt/bin/agy\\nuser 91005 0.0 /opt/bin/agy\\n"',
+    "else",
+    '  echo "Tue May 19 12:00:00 2026 /opt/bin/agy"',
+    "fi"
+  ].join("\n");
+  const fakeLsof = `/bin/sleep 5 &\nchild=$!\nprintf "%s %s\\n" "$$" "$child" >> "${pidsFile}"\nwait "$child"`;
+  const recordedPids = (): number[] => fs.existsSync(pidsFile)
+    ? fs.readFileSync(pidsFile, "utf8").trim().split(/\s+/).filter(Boolean).map(Number)
+    : [];
+  try {
+    await withFakeDiscoveryTools({ ps: fakePs, lsof: fakeLsof }, async () => {
+      const controller = new AbortController();
+      const pending = refreshQuota(path.join(dir, "quota_cache.json"), undefined, controller.signal);
+      for (let i = 0; i < 100 && recordedPids().length < 2; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.ok(recordedPids().length >= 2, "expected leader and helper pids to be recorded before abort");
+      const started = performance.now();
+      controller.abort();
+      const result = await pending;
+      const elapsed = performance.now() - started;
+      assert.equal(result.ok, false);
+      assert.notEqual(result.authRejected, true);
+      assert.notEqual(result.discoveryFailed, true);
+      assert.ok(elapsed < 900, `abort should interrupt lsof promptly, took ${Math.round(elapsed)} ms`);
+
+      const alive = await waitForPidsEnded(recordedPids());
+      assert.deepEqual(alive, [], "leader and helper pids must exit or become zombies after abort");
+    });
+  } finally {
+    for (const pid of recordedPids()) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function waitForPidsEnded(pids: number[], timeoutMs = 1000): Promise<Array<{ pid: number; state: string }>> {
+  const psBin = fs.existsSync("/bin/ps") ? "/bin/ps" : "/usr/bin/ps";
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    const alive = pids
+      .map(pid => ({
+        pid,
+        state: (spawnSync(psBin, ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "").trim()
+      }))
+      .filter(({ state }) => state !== "" && !state.startsWith("Z"));
+    if (alive.length === 0 || performance.now() >= deadline) {
+      return alive;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+test("when lsof succeeds with no ports for one candidate after another fails, it stays a normal no-ports result", async () => {
+  const result = await refreshQuota("/tmp/quota-mixed-lsof.json", {
+    ps: async () => [
+      "user 111 0.0 /opt/bin/agy",
+      "user 222 0.0 /opt/bin/agy"
+    ].join("\n"),
+    lsof: async pid => {
+      if (pid === "111") throw new Error("lsof timeout");
+      return "";
+    },
+    request: async () => null,
+    now: () => new Date("2026-05-20T04:00:00Z"),
+    writeFile: () => {},
+    mkdir: () => {}
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /No listening ports/);
+  assert.notEqual(result.authRejected, true);
+  assert.notEqual(result.discoveryFailed, true);
+});
+
+test("when lsof is missing from PATH for discovered candidates, refreshQuota reports discoveryFailed", { skip: process.platform === "win32" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-no-lsof-"));
+  writeFakeExecutable(dir, "ps", "echo 'user 4242 0.0 /opt/bin/agy'");
+  const savedPath = process.env.PATH;
+  process.env.PATH = dir;
+  try {
+    const result = await refreshQuota(path.join(dir, "quota_cache.json"));
+    assert.equal(result.ok, false);
+    assert.equal(result.discoveryFailed, true);
+  } finally {
+    process.env.PATH = savedPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("lsof exiting 1 with empty stdout is treated as no listening ports, not discoveryFailed", { skip: process.platform === "win32" }, async () => {
+  await withFakeDiscoveryTools({ ps: "echo 'user 4242 0.0 /opt/bin/agy'", lsof: "exit 1" }, async () => {
+    const cachePath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-lsof-exit1-")), "quota_cache.json");
+    const result = await refreshQuota(cachePath);
+    assert.equal(result.ok, false);
+    assert.match(result.message, /No listening ports/);
+    assert.notEqual(result.discoveryFailed, true);
+    assert.notEqual(result.authRejected, true);
   });
 });
