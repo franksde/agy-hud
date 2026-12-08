@@ -121,14 +121,17 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
   };
 }
 
-// Decode speed: output over the time after the first token, without the wait for it or for tools. The
-// first chunk brings many tokens at once, so a short duration reads far too fast and is not used.
-const minTimedSeconds = 2;
+// Decode speed: output over generation time plus firstChunkSeconds, without the wait for the first
+// token or for tools. The first streamed chunk carries about one second of output whose time is not
+// in genDurationSeconds, so adding firstChunkSeconds is the standard (tokens - first chunk) / decode-time
+// correction without a per-model table. Replies under minTimedSeconds are still too noisy to time.
+const firstChunkSeconds = 1;
+const minTimedSeconds = 0.5;
 
 function decodeSpeed(d: DecodedGenMetadata): number | undefined {
   const gen = d.genDurationSeconds;
   if (gen === undefined || gen < minTimedSeconds) return undefined;
-  const tps = d.outputTokens / gen;
+  const tps = d.outputTokens / (gen + firstChunkSeconds);
   return tps > 0 && tps <= 5000 ? tps : undefined;
 }
 

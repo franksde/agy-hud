@@ -85,7 +85,7 @@ test("collectTokenMetrics splits the current context and takes last-row TTFT and
   assert.equal(got.outputTokens, 5_000);
   assert.equal(got.cacheHitRatio, 117_000 / 124_000); // of the latest prompt, the only thing a cache read can be part of
   assert.ok(Math.abs((got.ttftSeconds ?? 0) - 3.9) < 0.01);
-  assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 175.44) < 0.05); // 1000 / 5.7, without the 3.9 s before the first token
+  assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 149.25) < 0.05); // 1000 / (5.7 + 1), without the 3.9 s before the first token
 
   const countsOnly = run(true, false);
   assert.equal(countsOnly?.inputTokens, 120_000);
@@ -95,7 +95,7 @@ test("collectTokenMetrics splits the current context and takes last-row TTFT and
   const speedOnly = run(false, true);
   assert.equal(speedOnly?.inputTokens, 0);
   assert.equal(speedOnly?.cacheHitRatio, undefined);
-  assert.ok(Math.abs((speedOnly?.tokensPerSecond ?? 0) - 175.44) < 0.05);
+  assert.ok(Math.abs((speedOnly?.tokensPerSecond ?? 0) - 149.25) < 0.05);
 });
 
 test("context counts never accumulate across requests and restart after a compaction", () => {
@@ -251,20 +251,22 @@ test("a closed database's URI keeps a UNC path in the path, where SQLite accepts
   assert.equal(immutableUri("file:///Users/me/c.db"), "file:///Users/me/c.db?immutable=1");
 });
 
-test("speed leaves out the wait for the first token", () => {
+test("speed leaves out the wait for the first token and accounts for the first chunk", () => {
   const convDir = makeStubDb("conv-decode");
   const speed = (o: Parameters<typeof encRow>[0]) => collectTokenMetrics({ conversation_id: "conv-decode" }, {
     includeCounts: true, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite([{ data: encRow(o) }])
   })?.tokensPerSecond;
-  // A real reply on CLI 1.5.20: 440 tokens, 5.33 s to the first one, 3.86 s of output. It read 48 tok/s.
-  assert.ok(Math.abs((speed({ inp: 2_673, cache: 29_169, out: 440, ttft: [5, 330_000_000], gen: [3, 860_000_000] }) ?? 0) - 113.99) < 0.05);
+  // A real reply on CLI 1.5.20: 440 tokens, 5.33 s to the first one, 3.86 s of output -> 440 / (3.86 + 1).
+  assert.ok(Math.abs((speed({ inp: 2_673, cache: 29_169, out: 440, ttft: [5, 330_000_000], gen: [3, 860_000_000] }) ?? 0) - 90.53) < 0.05);
+  // Short fast-model reply: 597 tokens in 1.65 s -> 597 / (1.65 + 1) ≈ 225.3 tok/s.
+  assert.ok(Math.abs((speed({ inp: 1_000, out: 597, ttft: [1, 0], gen: [1, 650_000_000] }) ?? 0) - 597 / 2.65) < 0.01);
   // However long the wait, or if it is missing, the speed is the same.
   for (const ttft of [[0, 500_000_000], [60, 0], [601, 0], undefined] as Array<[number, number] | undefined>) {
-    assert.equal(speed({ inp: 1_000, out: 500, ttft, gen: [4, 0] }), 125, String(ttft));
+    assert.equal(speed({ inp: 1_000, out: 500, ttft, gen: [4, 0] }), 100, String(ttft));
   }
 });
 
-// The first chunk brings many tokens at once, so output over a short duration reads far too fast.
+// The first chunk brings about one second of tokens at once; replies under 0.5 s are still too noisy to time.
 test("a reply too short to time shows the same model's latest timed speed, or none", () => {
   const convDir = makeStubDb("conv-short");
   const collect = (rows: Array<Parameters<typeof encRow>[0]>) => collectTokenMetrics({ conversation_id: "conv-short" }, {
@@ -272,19 +274,19 @@ test("a reply too short to time shows the same model's latest timed speed, or no
   });
   const row = (model: string | undefined, out: number, gen: [number, number] | undefined, ttft: [number, number] = [3, 0]) => ({ inp: 1_000, out, gen, ttft, model });
   const neon = "Gemini 4 Neon (Low)", hydrogen = "Gemini 4 Hydrogen (Low)";
-  assert.equal(collect([row(neon, 400, [2, 0])])?.tokensPerSecond, 200);
-  assert.equal(collect([row(neon, 400, [1, 999_000_000])])?.tokensPerSecond, undefined);
+  assert.equal(collect([row(neon, 300, [0, 500_000_000])])?.tokensPerSecond, 200);
+  assert.equal(collect([row(neon, 300, [0, 499_000_000])])?.tokensPerSecond, undefined);
   assert.equal(collect([row(neon, 49, undefined)])?.tokensPerSecond, undefined);
-  // TTFT stays the latest reply's own.
-  const after = collect([row(neon, 1_000, [10, 0]), row(neon, 600, [4, 0]), row(neon, 49, [0, 100_000_000], [2, 0])]);
-  assert.deepEqual([after?.tokensPerSecond, after?.ttftSeconds], [150, 2]);
+  // Under 0.5 s falls back to the same model's latest timed speed, while TTFT stays the latest reply's own.
+  const after = collect([row(neon, 1_000, [10, 0]), row(neon, 600, [4, 0]), row(neon, 49, [0, 400_000_000], [2, 0])]);
+  assert.deepEqual([after?.tokensPerSecond, after?.ttftSeconds], [120, 2]);
   // Another model's speed is never borrowed, nor one whose name cannot be read.
-  assert.equal(collect([row(neon, 600, [4, 0]), row(hydrogen, 49, [0, 100_000_000])])?.tokensPerSecond, undefined);
-  assert.equal(collect([row(neon, 600, [4, 0]), row(hydrogen, 49, [0, 100_000_000]), row(neon, 49, [0, 100_000_000])])?.tokensPerSecond, 150);
-  assert.equal(collect([row(undefined, 600, [4, 0]), row(undefined, 49, [0, 100_000_000])])?.tokensPerSecond, undefined);
-  assert.equal(collect([row(undefined, 600, [4, 0])])?.tokensPerSecond, 150);
+  assert.equal(collect([row(neon, 600, [4, 0]), row(hydrogen, 49, [0, 400_000_000])])?.tokensPerSecond, undefined);
+  assert.equal(collect([row(neon, 600, [4, 0]), row(hydrogen, 49, [0, 400_000_000]), row(neon, 49, [0, 400_000_000])])?.tokensPerSecond, 120);
+  assert.equal(collect([row(undefined, 600, [4, 0]), row(undefined, 49, [0, 400_000_000])])?.tokensPerSecond, undefined);
+  assert.equal(collect([row(undefined, 600, [4, 0])])?.tokensPerSecond, 120);
   // An implausible reading is neither shown nor remembered.
-  assert.equal(collect([row(neon, 600, [4, 0]), row(neon, 20_000, [2, 0])])?.tokensPerSecond, 150);
+  assert.equal(collect([row(neon, 600, [4, 0]), row(neon, 20_000, [2, 0])])?.tokensPerSecond, 120);
 });
 
 test("speed needs a generation duration and skips trailing zero-output rows", () => {
@@ -301,7 +303,7 @@ test("speed needs a generation duration and skips trailing zero-output rows", ()
   ];
   for (const includeCounts of [true, false]) {
     const got = collectTokenMetrics({ conversation_id: "conv-speed" }, { includeCounts, includeSpeed: true, conversationsDir: convDir, loadSqlite: () => fakeSqlite(rows) });
-    assert.ok(Math.abs((got?.tokensPerSecond ?? 0) - 100) < 0.01, `includeCounts=${includeCounts}`);
+    assert.ok(Math.abs((got?.tokensPerSecond ?? 0) - 500 / 6) < 0.01, `includeCounts=${includeCounts}`);
     assert.equal(got?.ttftSeconds, 2);
   }
   // A row without a prompt is not a response (0 of 17,999 real rows have output alone), so it moves
@@ -351,7 +353,7 @@ test("reads a real WAL-mode SQLite DB end-to-end", { skip: realSqlite === null }
     assert.equal(got.inputTokens, 35_800);
     assert.equal(got.cacheHitRatio, 24_000 / 36_000);
     assert.equal(got.outputTokens, 1_000);
-    assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 200) < 0.01); // 800 / 4
+    assert.ok(Math.abs((got.tokensPerSecond ?? 0) - 160) < 0.01); // 800 / (4 + 1)
     assert.ok(Math.abs((got.ttftSeconds ?? 0) - 4) < 0.01);
   } finally {
     writer.close();
@@ -436,7 +438,7 @@ test("an Orchestrator session names the model the token line is about", () => {
   for (const includeCounts of [true, false]) {
     const mixed = collect([neon, { ...hydrogen, out: 0 }], includeCounts);
     assert.equal(mixed?.model, undefined);
-    assert.equal(mixed?.tokensPerSecond, 25);
+    assert.equal(mixed?.tokensPerSecond, 50 / 3);
   }
   assert.equal(collect([neon, { ...hydrogen, out: 0 }, neon])?.model, "Gemini 4 Neon (Medium)");
   // Protobuf: the last occurrence of a field wins, also when it is no usable name.
@@ -516,7 +518,7 @@ test("runCli keeps defaults off and tolerates malformed payload types", async ()
 
   const on = (await run({ color: false, show_tokens: true, show_token_speed: true }, payload)).split("\n");
   assert.equal(on.length, 3);
-  assert.equal(on[2], "Tokens 429k [in 424k (75% cached) · out 5k] │ TTFT 3.9s │ 113 tok/s");
+  assert.equal(on[2], "Tokens 429k [in 424k (75% cached) · out 5k] │ TTFT 3.9s │ 111 tok/s");
   assert.equal(sqliteLoads, 1);
 
   const malformed = await run({ color: false, show_tokens: true, show_token_speed: true }, { ...payload, agent_state: 123, conversation_id: { bad: true } });

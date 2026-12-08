@@ -2043,11 +2043,12 @@ function collectTokenMetrics(payload, opts) {
     model
   };
 }
-var minTimedSeconds = 2;
+var firstChunkSeconds = 1;
+var minTimedSeconds = 0.5;
 function decodeSpeed(d) {
   const gen = d.genDurationSeconds;
   if (gen === void 0 || gen < minTimedSeconds) return void 0;
-  const tps = d.outputTokens / gen;
+  const tps = d.outputTokens / (gen + firstChunkSeconds);
   return tps > 0 && tps <= 5e3 ? tps : void 0;
 }
 function immutableUri(href) {
