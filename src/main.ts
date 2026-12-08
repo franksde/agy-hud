@@ -22,7 +22,7 @@ import {
 import { collectTokenMetrics, SqliteModule, TokenMetrics } from "./tokenMetrics";
 import { DoctorDeps, collectDoctorReport, formatDoctorReport } from "./doctor";
 
-export const version = "0.1.21";
+export const version = "0.1.22";
 export const sameFrameRefreshBudgetMs = 2000;
 // Antigravity CLI can leave the status line's stdin open after the payload, or never write one
 // (antigravity-cli#698), and kills a status line that has not exited within its timeout. So the
