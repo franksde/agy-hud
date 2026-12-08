@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
+import { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { strip } from "../src/ansi";
 import { defaultConfig } from "../src/config";
-import { RefreshResult } from "../src/quotaProbe";
+import { RefreshResult, refreshQuota } from "../src/quotaProbe";
 import {
   doctorDepsFromEnv,
   quotaCacheNeedsRefresh,
@@ -18,8 +20,9 @@ import {
   stdinTimeoutMs,
   version
 } from "../src/main";
-import childProcess, { execFileSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import { captureSpawn } from "./spawnCapture";
+import { writeFakeExecutable } from "./fakeExecutable";
 
 function withEnv(overrides: Record<string, string | undefined>, run: () => void): void {
   const saved: Record<string, string | undefined> = {};
@@ -270,6 +273,7 @@ test("a stalled same-frame refresh aborts within budget and the next idle frame 
       assert.match(strip(out), /40% left/, "render the pre-existing cache after timeout");
       assert.equal(fs.readFileSync(fixture.writePath, "utf8"), originalCache);
       assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "a timeout is not an authentication rejection");
+      assert.equal(fs.existsSync(authRejectedDirPath(fixture)), false, "a timeout must not create a per-version marker");
       assert.equal(JSON.parse(fs.readFileSync(`${fixture.writePath}.statusline.json`, "utf8")).agentState, "idle");
       assert.equal(await waitForSpawn(fixture.markerPath), true, "a timed-out same-frame refresh must still allow background refresh");
 
@@ -1249,6 +1253,14 @@ function authRejectedPath(fixture: HomeFixture): string {
   return `${fixture.writePath}.auth-rejected.json`;
 }
 
+function authRejectedDirPath(fixture: HomeFixture): string {
+  return `${fixture.writePath}.auth-rejected.d`;
+}
+
+function authRejectedVersionPath(fixture: HomeFixture, cliVersion: string): string {
+  return path.join(authRejectedDirPath(fixture), `${Buffer.from(cliVersion, "utf8").toString("hex")}.json`);
+}
+
 function writeAuthRejected(fixture: HomeFixture, cliVersion: string): void {
   fs.mkdirSync(path.dirname(fixture.writePath), { recursive: true });
   fs.writeFileSync(authRejectedPath(fixture), JSON.stringify({ cliVersion, rejectedAt: new Date().toISOString() }), "utf8");
@@ -1278,10 +1290,12 @@ test("a same-frame auth rejection is recorded against the CLI version", async ()
   const calls = await runIdleTransition(fixture, versionedPayload("1.2.11"), { ok: false, message: "rejected", authRejected: true });
 
   assert.equal(calls, 1);
-  const marker = JSON.parse(fs.readFileSync(authRejectedPath(fixture), "utf8"));
-  assert.equal(marker.cliVersion, "1.2.11");
-  assert.equal(Number.isNaN(Date.parse(marker.rejectedAt)), false);
-  assert.equal(fs.statSync(authRejectedPath(fixture)).mode & 0o077, 0, "the marker must stay private like the cache");
+  const versionPath = authRejectedVersionPath(fixture, "1.2.11");
+  const entry = JSON.parse(fs.readFileSync(versionPath, "utf8")) as { rejectedAt: string; reason: string };
+  assert.equal(entry.reason, "auth");
+  assert.equal(Number.isNaN(Date.parse(entry.rejectedAt)), false);
+  assert.equal(fs.statSync(authRejectedDirPath(fixture)).mode & 0o777, 0o700, "the marker dir must be 0700");
+  assert.equal(fs.statSync(versionPath).mode & 0o077, 0, "the marker must stay private like the cache");
 });
 
 test("a recorded rejection moves the running CLI version to background /usage refreshes", async () => {
@@ -1354,8 +1368,8 @@ async function runQuotaRefresh(fixture: HomeFixture, args: string[], loopback: O
   return { code, calls };
 }
 
-function readMarker(fixture: HomeFixture): Record<string, unknown> {
-  return JSON.parse(fs.readFileSync(authRejectedPath(fixture), "utf8"));
+function readMarker(fixture: HomeFixture, cliVersion = "1.2.11"): Record<string, unknown> {
+  return JSON.parse(fs.readFileSync(authRejectedVersionPath(fixture, cliVersion), "utf8")) as Record<string, unknown>;
 }
 
 const rejected: Outcome = { ok: false, message: "rejected", authRejected: true };
@@ -1371,12 +1385,14 @@ test("quota refresh falls back to /usage after a rejection and records it only f
   assert.equal(cache.quota["gemini-5h"].remaining_fraction, 0.7);
   assert.equal(fs.statSync(fixture.writePath).mode & 0o077, 0, "the cache must stay private");
   assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "without a version there is nothing to key the rejection on");
+  assert.equal(fs.existsSync(authRejectedDirPath(fixture)), false, "without a version there is nothing to key the rejection on");
 
   assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.2.11"], rejected)).code, 0);
-  assert.equal(readMarker(fixture).cliVersion, "1.2.11");
+  assert.equal(typeof readMarker(fixture, "1.2.11").rejectedAt, "string");
 
   assert.equal((await runQuotaRefresh(fixture, [], { ok: true, message: "refreshed" })).code, 0);
   assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "a successful loopback probe proves the rejection no longer holds");
+  assert.equal(fs.existsSync(authRejectedDirPath(fixture)), false, "a manual loopback success must remove the marker directory");
 });
 
 test("a recorded rejection sends quota refresh straight to /usage, but only for that CLI version", async () => {
@@ -1443,13 +1459,13 @@ test("a failing /usage keeps the cache and backs off from 60 s, doubling to a 10
   assert.equal(readMarker(fixture).usageFailures, 2);
   assert.ok(Math.abs(retryIn() - 120_000) < 5_000, String(retryIn()));
 
-  fs.writeFileSync(authRejectedPath(fixture), JSON.stringify({ ...readMarker(fixture), usageFailures: 6 }));
+  fs.writeFileSync(authRejectedVersionPath(fixture, "1.2.11"), JSON.stringify({ ...readMarker(fixture, "1.2.11"), usageFailures: 6 }));
   await runQuotaRefresh(fixture, ["--cli-version", "1.2.11"], rejected, usageFail);
   assert.ok(Math.abs(retryIn() - 600_000) < 5_000, String(retryIn()));
 
   assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.2.11"], rejected, usageOk)).code, 0);
-  const marker = readMarker(fixture);
-  assert.equal(marker.cliVersion, "1.2.11");
+  const marker = readMarker(fixture, "1.2.11");
+  assert.equal(typeof marker.rejectedAt, "string");
   assert.equal(marker.usageFailures, undefined);
   assert.equal(marker.usageRetryAt, undefined);
 });
@@ -1652,4 +1668,741 @@ test("a background refresh runs /usage only while it still owns the lock", async
   assert.deepEqual(winner.calls, { loopback: 1, usage: 1 });
   assert.equal(winner.code, 0);
   assert.equal(fs.existsSync(firstLock), false);
+});
+
+test("statusline stays within the same-frame budget and leaves no orphan lsof leader or helper when 5 candidates block lsof", { skip: process.platform === "win32" }, async () => {
+  const fixture = homeFixture();
+  writeCache(fixture.writePath, 0.4, 10_000);
+  writeRefreshState(fixture.writePath, "working");
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-e2e-bin-"));
+  const pidsFile = path.join(binDir, "lsof.pids");
+  writeFakeExecutable(binDir, "ps", [
+    'if [ "$1" = "auxww" ]; then',
+    '  printf "user 91001 0.0 /opt/bin/agy\\nuser 91002 0.0 /opt/bin/agy\\nuser 91003 0.0 /opt/bin/agy\\nuser 91004 0.0 /opt/bin/agy\\nuser 91005 0.0 /opt/bin/agy\\n"',
+    "else",
+    '  echo "Tue May 19 12:00:00 2026 /opt/bin/agy"',
+    "fi"
+  ].join("\n"));
+  writeFakeExecutable(binDir, "lsof", `/bin/sleep 5 &\nchild=$!\nprintf "%s %s\\n" "$$" "$child" >> "${pidsFile}"\nwait "$child"`);
+
+  const recordedPids = (): number[] => fs.existsSync(pidsFile)
+    ? fs.readFileSync(pidsFile, "utf8").trim().split(/\s+/).filter(Boolean).map(Number)
+    : [];
+
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${savedPath ?? ""}`;
+  try {
+    let out = "";
+    const started = performance.now();
+    await runInHome(fixture, async () => {
+      const code = await runCli(["statusline"], {
+        stdin: Readable.from([versionedPayload("1.5.21", "idle")]),
+        stdout: chunk => { out += chunk; },
+        stderr: () => {}
+      });
+      assert.equal(code, 0);
+    });
+    const elapsed = performance.now() - started;
+    assert.match(strip(out), /40% left/, "must still render existing cache after budget abort");
+    assert.ok(
+      elapsed <= sameFrameRefreshBudgetMs + 500,
+      `statusline must finish within sameFrameRefreshBudgetMs + 500 ms, took ${Math.round(elapsed)} ms`
+    );
+    assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "a same-frame budget timeout must not write a rejection marker");
+    assert.equal(fs.existsSync(authRejectedDirPath(fixture)), false, "a same-frame budget timeout must not write a per-version marker");
+
+    const pids = recordedPids();
+    assert.ok(pids.length >= 2, "expected fake lsof leader and helper pids");
+    const alive = await waitForPidsEnded(pids);
+    assert.deepEqual(alive, [], "orphan lsof leader and helper pids must exit or become zombies");
+  } finally {
+    process.env.PATH = savedPath;
+    for (const pid of recordedPids()) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+async function waitForPidsEnded(pids: number[], timeoutMs = 1000): Promise<Array<{ pid: number; state: string }>> {
+  const psBin = fs.existsSync("/bin/ps") ? "/bin/ps" : "/usr/bin/ps";
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    const alive = pids
+      .map(pid => ({
+        pid,
+        state: (spawnSync(psBin, ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "").trim()
+      }))
+      .filter(({ state }) => state !== "" && !state.startsWith("Z"));
+    if (alive.length === 0 || performance.now() >= deadline) {
+      return alive;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+test("when lsof fails for every candidate, quota refresh falls back to /usage and suppresses future same-frame probes", async () => {
+  const fixture = homeFixture();
+  const failingLsofProbe = (cachePath: string, signal?: AbortSignal) => refreshQuota(cachePath, {
+    ps: async () => "user 111 0.0 /opt/bin/agy\nuser 222 0.0 /opt/bin/agy",
+    lsof: async () => { throw new Error("lsof timed out"); },
+    request: async () => null,
+    now: () => new Date("2026-05-20T04:00:00Z"),
+    writeFile: () => {},
+    mkdir: () => {}
+  }, signal);
+
+  let usageCalls = 0;
+  const code = await runInHome(fixture, () => runCli(["quota", "refresh", "--cli-version", "1.5.21"], {
+    stdout: () => {},
+    stderr: () => {},
+    refreshQuota: failingLsofProbe,
+    usageQuota: async () => { usageCalls += 1; return usageOk; }
+  }));
+  assert.equal(code, 0, "quota refresh must fall back to /usage when every candidate's lsof fails");
+  assert.equal(usageCalls, 1);
+  assert.equal(fs.existsSync(authRejectedVersionPath(fixture, "1.5.21")), true, "discovery failure must record the CLI version marker");
+
+  writeCache(fixture.writePath, 0.4, 10_000);
+  writeRefreshState(fixture.writePath, "working");
+  const sameFrameCalls = await runIdleTransition(fixture, versionedPayload("1.5.21"), { ok: true, message: "refreshed" });
+  assert.equal(sameFrameCalls, 0, "same CLI version must skip same-frame loopback probe after lsof discovery failure");
+
+  const recovered = await runQuotaRefresh(fixture, [], { ok: true, message: "refreshed" });
+  assert.equal(recovered.code, 0);
+  assert.equal(fs.existsSync(authRejectedDirPath(fixture)), false, "a subsequent manual loopback success must clear all markers");
+});
+
+test("rejection markers and /usage backoff are stored independently per CLI version without overwriting", async () => {
+  const fixture = homeFixture();
+  // 1.5.21 is rejected and fails /usage once (enters backoff).
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21"], rejected, usageFail)).code, 2);
+  // 1.5.22 is rejected and succeeds /usage.
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.22"], rejected, usageOk)).code, 0);
+  assert.equal(fs.statSync(authRejectedVersionPath(fixture, "1.5.21")).mode & 0o077, 0, "marker file must stay 0600");
+  assert.equal(fs.statSync(authRejectedVersionPath(fixture, "1.5.22")).mode & 0o077, 0, "marker file must stay 0600");
+
+  // Both 1.5.21 and 1.5.22 skip loopback on subsequent runs; 1.5.23 still probes loopback.
+  const lockPath = `${fixture.writePath}.lock`;
+  writeUsageCache(fixture.writePath, 10 * 60_000);
+  fs.writeFileSync(lockPath, "tok-1");
+  const v21Bg = await runQuotaRefresh(fixture, ["--cli-version", "1.5.21", "--background", "--lock-token", "tok-1"], rejected, usageOk);
+  assert.deepEqual(v21Bg.calls, { loopback: 0, usage: 0 }, "1.5.21 must retain its rejection and backoff after 1.5.22 wrote");
+
+  fs.writeFileSync(lockPath, "tok-2");
+  const v22Bg = await runQuotaRefresh(fixture, ["--cli-version", "1.5.22", "--background", "--lock-token", "tok-2"], rejected, usageOk);
+  assert.deepEqual(v22Bg.calls, { loopback: 0, usage: 1 }, "1.5.22 must not be blocked by 1.5.21's backoff");
+
+  const v23 = await runQuotaRefresh(fixture, ["--cli-version", "1.5.23"], rejected, usageOk);
+  assert.deepEqual(v23.calls, { loopback: 1, usage: 1 }, "an unrecorded version must still probe loopback");
+
+  // statusline's own background /usage scheduler must also read backoff per version.
+  writeCache(fixture.writePath, 0.4, 10 * 60_000);
+  writeRefreshState(fixture.writePath, "working");
+  fs.rmSync(fixture.markerPath, { force: true });
+  await runStatuslineInHome(fixture, versionedPayload("1.5.21", "working"));
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(fs.existsSync(fixture.markerPath), false, "statusline for 1.5.21 must wait out 1.5.21's backoff");
+
+  await runStatuslineInHome(fixture, versionedPayload("1.5.22", "working"));
+  assert.equal(await waitForSpawn(fixture.markerPath), true, "statusline for 1.5.22 must still spawn /usage");
+});
+
+test("legacy single-version rejection marker is read and preserved when migrating to multi-version storage", async () => {
+  const fixture = homeFixture();
+  const future = new Date(Date.now() + 5 * 60_000).toISOString();
+  fs.mkdirSync(path.dirname(fixture.writePath), { recursive: true });
+  fs.writeFileSync(authRejectedPath(fixture), JSON.stringify({
+    cliVersion: "1.5.21",
+    rejectedAt: "2026-12-01T00:00:00.000Z",
+    usageFailures: 2,
+    usageRetryAt: future
+  }), "utf8");
+
+  // Adding 1.5.22 creates its own file without losing 1.5.21's legacy rejection or backoff.
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.22"], rejected, usageOk)).code, 0);
+  assert.equal(fs.statSync(authRejectedVersionPath(fixture, "1.5.22")).mode & 0o077, 0);
+
+  writeUsageCache(fixture.writePath, 10 * 60_000);
+  fs.writeFileSync(`${fixture.writePath}.lock`, "tok-legacy");
+  const v21Bg = await runQuotaRefresh(fixture, ["--cli-version", "1.5.21", "--background", "--lock-token", "tok-legacy"], rejected, usageOk);
+  assert.deepEqual(v21Bg.calls, { loopback: 0, usage: 0 }, "migrated 1.5.21 must keep its rejection and pending backoff");
+});
+
+test("rejection marker caps stored versions to the most recent 8", async () => {
+  const fixture = homeFixture();
+  const baseSec = Math.floor(Date.now() / 1000) - 20;
+  for (let i = 1; i <= 10; i += 1) {
+    assert.equal((await runQuotaRefresh(fixture, ["--cli-version", `1.5.${i}`], rejected, usageOk)).code, 0);
+    // Stamp distinct monotonic mtimes so pruning is deterministic even on coarse filesystems.
+    const t = new Date((baseSec + i) * 1000);
+    fs.utimesSync(authRejectedVersionPath(fixture, `1.5.${i}`), t, t);
+  }
+  // Oldest 2 (1.5.1, 1.5.2) should have been evicted so they probe loopback again.
+  assert.deepEqual((await runQuotaRefresh(fixture, ["--cli-version", "1.5.1"], { ok: false, message: "nope" }, usageOk)).calls, { loopback: 1, usage: 0 });
+  assert.deepEqual((await runQuotaRefresh(fixture, ["--cli-version", "1.5.2"], { ok: false, message: "nope" }, usageOk)).calls, { loopback: 1, usage: 0 });
+  // Recent 8 (1.5.3 .. 1.5.10) should still be remembered and skip loopback.
+  for (let i = 3; i <= 10; i += 1) {
+    assert.deepEqual(
+      (await runQuotaRefresh(fixture, ["--cli-version", `1.5.${i}`], rejected, usageOk)).calls,
+      { loopback: 0, usage: 1 },
+      `version 1.5.${i} must still be retained`
+    );
+  }
+});
+
+test("quota refresh does not write a marker or run /usage when lsof exits 1 with no ports", { skip: process.platform === "win32" }, async () => {
+  const fixture = homeFixture();
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-exit1-bin-"));
+  writeFakeExecutable(binDir, "ps", [
+    'if [ "$1" = "auxww" ]; then',
+    '  echo "user 4242 0.0 /opt/bin/agy"',
+    "else",
+    '  echo "Tue May 19 12:00:00 2026 /opt/bin/agy"',
+    "fi"
+  ].join("\n"));
+  writeFakeExecutable(binDir, "lsof", "exit 1");
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${savedPath ?? ""}`;
+  try {
+    let usageCalls = 0;
+    let err = "";
+    const code = await runInHome(fixture, () => runCli(["quota", "refresh", "--cli-version", "1.5.21"], {
+      stdout: () => {},
+      stderr: chunk => { err += chunk; },
+      usageQuota: async () => { usageCalls += 1; return usageOk; }
+    }));
+    assert.equal(code, 2, "lsof exiting 1 with empty stdout must stay a normal no-ports failure");
+    assert.match(err, /No listening ports/);
+    assert.equal(usageCalls, 0, "must not fall back to /usage");
+    assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "must not write a legacy rejection marker");
+    assert.equal(fs.existsSync(authRejectedDirPath(fixture)), false, "must not write a per-version rejection marker");
+  } finally {
+    process.env.PATH = savedPath;
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("discovery failure marker expires after 30 minutes for background re-probe while same-frame keeps skipping", async () => {
+  const fixture = homeFixture();
+  const lockPath = `${fixture.writePath}.lock`;
+  const v21Path = authRejectedVersionPath(fixture, "1.5.21");
+  const discoveryFail: RefreshResult = { ok: false, discoveryFailed: true, message: "lsof timed out" };
+
+  // 1. Initial discovery failure records reason="discovery" with ~30m retryLoopbackAt.
+  const first = await runInHome(fixture, () => {
+    let calls = 0;
+    return runCli(["quota", "refresh", "--cli-version", "1.5.21"], {
+      stdout: () => {},
+      stderr: () => {},
+      refreshQuota: async () => { calls += 1; return discoveryFail; },
+      usageQuota: async () => usageOk
+    }).then(code => ({ code, calls }));
+  });
+  assert.equal(first.code, 0);
+  const entry1 = JSON.parse(fs.readFileSync(v21Path, "utf8")) as { reason?: string; retryLoopbackAt?: string };
+  assert.equal(entry1.reason, "discovery");
+  const retryInMs = Date.parse(entry1.retryLoopbackAt ?? "") - Date.now();
+  assert.ok(Math.abs(retryInMs - 30 * 60_000) < 10_000, `expected ~30m retryLoopbackAt, got ${retryInMs} ms`);
+
+  // 2. Within 30 minutes, background quota refresh skips loopback and goes straight to /usage.
+  writeUsageCache(fixture.writePath, 10 * 60_000);
+  fs.writeFileSync(lockPath, "tok-fresh");
+  const withinWindow = await runQuotaRefresh(
+    fixture,
+    ["--cli-version", "1.5.21", "--background", "--lock-token", "tok-fresh"],
+    { ok: true, message: "refreshed" },
+    usageOk
+  );
+  assert.deepEqual(withinWindow.calls, { loopback: 0, usage: 1 }, "must skip loopback before 30m expiry");
+
+  // 3. Expire retryLoopbackAt -> same-frame statusline must STILL skip loopback.
+  const expireDiscovery = () => {
+    const item = JSON.parse(fs.readFileSync(v21Path, "utf8")) as { retryLoopbackAt?: string };
+    item.retryLoopbackAt = new Date(Date.now() - 1_000).toISOString();
+    fs.writeFileSync(v21Path, JSON.stringify(item), "utf8");
+  };
+  expireDiscovery();
+  writeCache(fixture.writePath, 0.4, 10_000);
+  writeRefreshState(fixture.writePath, "working");
+  assert.equal(await runIdleTransition(fixture, versionedPayload("1.5.21"), { ok: true, message: "refreshed" }), 0, "same-frame must still skip even after discovery entry expires");
+
+  // 4. Expired discovery + still failing discovery -> re-probes loopback, refreshes retryLoopbackAt to +30m, continues to /usage.
+  writeUsageCache(fixture.writePath, 10 * 60_000);
+  fs.writeFileSync(lockPath, "tok-still-fail");
+  let stillFailLoopback = 0;
+  let stillFailUsage = 0;
+  const stillFailCode = await runInHome(fixture, () => runCli(["quota", "refresh", "--cli-version", "1.5.21", "--background", "--lock-token", "tok-still-fail"], {
+    stdout: () => {},
+    stderr: () => {},
+    refreshQuota: async () => { stillFailLoopback += 1; return discoveryFail; },
+    usageQuota: async () => { stillFailUsage += 1; return usageOk; }
+  }));
+  assert.equal(stillFailCode, 0);
+  assert.deepEqual({ loopback: stillFailLoopback, usage: stillFailUsage }, { loopback: 1, usage: 1 });
+  const refreshedEntry = JSON.parse(fs.readFileSync(v21Path, "utf8")) as { reason?: string; retryLoopbackAt?: string };
+  assert.equal(refreshedEntry.reason, "discovery");
+  assert.ok(Date.parse(refreshedEntry.retryLoopbackAt ?? "") - Date.now() > 25 * 60_000, "retryLoopbackAt must be refreshed to +30m");
+
+  // 5. Expired discovery + loopback succeeds -> entry file is deleted!
+  expireDiscovery();
+  fs.writeFileSync(lockPath, "tok-recover");
+  const recovered = await runQuotaRefresh(
+    fixture,
+    ["--cli-version", "1.5.21", "--background", "--lock-token", "tok-recover"],
+    { ok: true, message: "refreshed" },
+    usageOk
+  );
+  assert.equal(recovered.code, 0);
+  assert.deepEqual(recovered.calls, { loopback: 1, usage: 0 });
+  assert.equal(fs.existsSync(v21Path), false, "successful loopback re-probe must remove the version entry");
+
+  // 6. Expired discovery + authRejected -> upgrades reason to "auth" and drops retryLoopbackAt.
+  await runInHome(fixture, () => runCli(["quota", "refresh", "--cli-version", "1.5.21"], {
+    stdout: () => {}, stderr: () => {}, refreshQuota: async () => discoveryFail, usageQuota: async () => usageOk
+  }));
+  expireDiscovery();
+  writeUsageCache(fixture.writePath, 10 * 60_000);
+  fs.writeFileSync(lockPath, "tok-upgrade-auth");
+  const upgraded = await runQuotaRefresh(
+    fixture,
+    ["--cli-version", "1.5.21", "--background", "--lock-token", "tok-upgrade-auth"],
+    rejected,
+    usageOk
+  );
+  assert.deepEqual(upgraded.calls, { loopback: 1, usage: 1 });
+  const authEntry = JSON.parse(fs.readFileSync(v21Path, "utf8")) as { reason?: string; retryLoopbackAt?: string };
+  assert.equal(authEntry.reason, "auth");
+  assert.equal(authEntry.retryLoopbackAt, undefined);
+});
+
+test("rejection marker evicts oldest version by mtime even for numeric version strings", async () => {
+  const fixture = homeFixture();
+  const baseSec = Math.floor(Date.now() / 1000) - 20;
+  const versions = ["100", "99", "98", "97", "96", "95", "94", "93", "1.5.21"];
+  for (let i = 0; i < versions.length; i += 1) {
+    const ver = versions[i];
+    assert.equal((await runQuotaRefresh(fixture, ["--cli-version", ver], rejected, usageOk)).code, 0);
+    const t = new Date((baseSec + i) * 1000);
+    fs.utimesSync(authRejectedVersionPath(fixture, ver), t, t);
+  }
+  assert.deepEqual(
+    (await runQuotaRefresh(fixture, ["--cli-version", "100"], { ok: false, message: "nope" }, usageOk)).calls,
+    { loopback: 1, usage: 0 },
+    "oldest numeric version 100 must be evicted"
+  );
+  for (const ver of ["99", "98", "97", "96", "95", "94", "93", "1.5.21"]) {
+    assert.deepEqual(
+      (await runQuotaRefresh(fixture, ["--cli-version", ver], rejected, usageOk)).calls,
+      { loopback: 0, usage: 1 },
+      `recent version ${ver} must be retained`
+    );
+  }
+});
+
+test("concurrent quota refreshes writing rejection markers do not overwrite each other", { skip: process.platform === "win32" }, async () => {
+  const fixture = homeFixture();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-marker-race-"));
+  const binDir = path.join(root, "bin");
+  const preload = path.join(root, "barrier.cjs");
+  writeFakeExecutable(binDir, "ps", [
+    'if [ "$1" = "auxww" ]; then',
+    '  echo "user 4242 0.0 /opt/bin/agy"',
+    "else",
+    '  echo "Tue May 19 12:00:00 2026 /opt/bin/agy"',
+    "fi"
+  ].join("\n"));
+  // Both children synchronize in fake lsof, then die by SIGKILL (discoveryFailed) at the same time;
+  // slot 1 pauses 15 ms so slot 0 enters the marker read/rename first while slot 0 holds rename for 60 ms.
+  writeFakeExecutable(binDir, "lsof", [
+    `touch "${root}/ready-$RACE_SLOT"`,
+    'i=0',
+    `while [ ! -f "${root}/ready-0" ] || [ ! -f "${root}/ready-1" ]; do`,
+    '  i=$((i + 1))',
+    '  [ "$i" -gt 200 ] && break',
+    '  sleep 0.01',
+    'done',
+    'if [ "$RACE_SLOT" = "1" ]; then sleep 0.02; fi',
+    'kill -9 $$'
+  ].join("\n"));
+  writeFakeExecutable(binDir, "agy", `printf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
+  fs.writeFileSync(preload, [
+    'const fs = require("node:fs");',
+    'const origRename = fs.renameSync;',
+    'const gate = new Int32Array(new SharedArrayBuffer(4));',
+    'let delayed = false;',
+    'fs.renameSync = (from, to) => {',
+    '  const dest = String(to);',
+    '  if (!delayed && process.env.RACE_SLOT === "0" && (dest.endsWith(".auth-rejected.json") || dest.includes(".auth-rejected.d"))) {',
+    '    delayed = true;',
+    '    Atomics.wait(gate, 0, 0, 80);',
+    '  }',
+    '  return origRename(from, to);',
+    '};'
+  ].join("\n"), "utf8");
+
+  const entry = path.join(__dirname, "..", "src", "main.js");
+  fs.mkdirSync(path.dirname(fixture.writePath), { recursive: true });
+  fs.writeFileSync(`${fixture.writePath}.lock`, "slot-1", "utf8");
+  const spawnChild = (ver: string, slot: string) => new Promise<number | null>((resolve, reject) => {
+    const child = childProcess.spawn(
+      process.execPath,
+      ["--require", preload, entry, "quota", "refresh", "--cli-version", ver, "--background", "--lock-token", `slot-${slot}`],
+      {
+        env: {
+          ...process.env,
+          HOME: fixture.home,
+          AGY_HUD_QUOTA_CACHE: fixture.writePath,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          RACE_SLOT: slot
+        },
+        stdio: "ignore"
+      }
+    );
+    child.on("error", reject);
+    child.on("close", code => resolve(code));
+  });
+
+  try {
+    await Promise.all([spawnChild("1.5.21", "0"), spawnChild("1.5.22", "1")]);
+    // Verify BOTH versions are present by checking neither probes loopback.
+    writeUsageCache(fixture.writePath, 10 * 60_000);
+    for (const ver of ["1.5.21", "1.5.22"]) {
+      const check = await runQuotaRefresh(fixture, ["--cli-version", ver], rejected, usageOk);
+      assert.deepEqual(check.calls, { loopback: 0, usage: 1 }, `version ${ver} must not be lost during concurrent writes`);
+    }
+    assert.equal(fs.statSync(authRejectedDirPath(fixture)).mode & 0o777, 0o700, "marker dir must stay 0700");
+    assert.equal(fs.statSync(authRejectedVersionPath(fixture, "1.5.21")).mode & 0o077, 0, "1.5.21 marker file must stay 0600");
+    assert.equal(fs.statSync(authRejectedVersionPath(fixture, "1.5.22")).mode & 0o077, 0, "1.5.22 marker file must stay 0600");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("per-version marker files use auth-rejected.d with 0700/0600 perms, reject unsafe version names, and clean up legacy file on write", async () => {
+  const fixture = homeFixture();
+  const dir = `${fixture.writePath}.auth-rejected.d`;
+  // Path-traversal / dot / separator version names must be rejected without creating any file.
+  for (const bad of [".", "..", "../escape", "1.2/3", "1.2\\3"]) {
+    await runQuotaRefresh(fixture, ["--cli-version", bad], rejected, usageOk);
+  }
+  assert.equal(fs.existsSync(dir), false, "unsafe version names must never create marker files");
+
+  // Unpublished round-1/2 formats in legacy path must not crash and are treated as absent.
+  fs.mkdirSync(path.dirname(fixture.writePath), { recursive: true });
+  fs.writeFileSync(authRejectedPath(fixture), JSON.stringify({ versions: [{ cliVersion: "1.5.21", reason: "auth" }] }), "utf8");
+  assert.deepEqual(
+    (await runQuotaRefresh(fixture, ["--cli-version", "1.5.21"], { ok: false, message: "nope" }, usageOk)).calls,
+    { loopback: 1, usage: 0 },
+    "unpublished array format in legacy file must be treated as absent without crashing"
+  );
+
+  // Published legacy single-version file is read as auth and removed on first new-file write for that version.
+  const future = new Date(Date.now() + 5 * 60_000).toISOString();
+  fs.writeFileSync(authRejectedPath(fixture), JSON.stringify({
+    cliVersion: "1.5.21",
+    rejectedAt: "2026-12-01T00:00:00.000Z",
+    usageFailures: 2,
+    usageRetryAt: future
+  }), "utf8");
+  // Writing 1.5.22 creates its own file in .d/ with 0700/0600 and leaves 1.5.21's legacy file intact.
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.22"], rejected, usageOk)).code, 0);
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700, "auth-rejected.d must be 0700");
+  assert.equal(fs.statSync(authRejectedVersionPath(fixture, "1.5.22")).mode & 0o777, 0o600, "per-version file must be 0600");
+  assert.equal(fs.existsSync(authRejectedPath(fixture)), true, "writing another version must not remove 1.5.21's legacy file");
+
+  // Once 1.5.21 writes its new file (e.g. manual /usage run updates outcome), legacy file is deleted.
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21"], rejected, usageOk)).code, 0);
+  assert.equal(fs.existsSync(authRejectedVersionPath(fixture, "1.5.21")), true, "1.5.21 must now have its per-version file");
+  assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "legacy file must be removed once that version writes its new file");
+});
+
+test("three consecutive real statusline runs with expired discovery and lsof exit 1 run /usage every time and renew retryLoopbackAt", { skip: process.platform === "win32" }, async () => {
+  const fixture = homeFixture();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-statusline-reprobe-"));
+  const binDir = path.join(root, "bin");
+  const lsofLog = path.join(root, "lsof.calls");
+  const agyLog = path.join(root, "agy.calls");
+  writeFakeExecutable(binDir, "ps", [
+    'if [ "$1" = "auxww" ]; then',
+    '  echo "user 4242 0.0 /opt/bin/agy"',
+    "else",
+    '  echo "Tue May 19 12:00:00 2026 /opt/bin/agy"',
+    "fi"
+  ].join("\n"));
+  writeFakeExecutable(binDir, "lsof", `echo "$*" >> "${lsofLog}"\nexit 1`);
+  writeFakeExecutable(binDir, "agy", `echo "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
+
+  const dir = authRejectedDirPath(fixture);
+  const v21File = authRejectedVersionPath(fixture, "1.5.21");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(v21File, JSON.stringify({
+    cliVersion: "1.5.21",
+    reason: "discovery",
+    rejectedAt: "2026-12-01T00:00:00.000Z",
+    retryLoopbackAt: new Date(Date.now() - 60_000).toISOString()
+  }), { encoding: "utf8", mode: 0o600 });
+
+  const entry = path.join(__dirname, "..", "src", "main.js");
+  const lockPath = `${fixture.writePath}.lock`;
+  const countLines = (file: string) => fs.existsSync(file)
+    ? fs.readFileSync(file, "utf8").trim().split(/\r?\n/).filter(Boolean).length
+    : 0;
+
+  try {
+    for (let round = 1; round <= 3; round += 1) {
+      writeUsageCache(fixture.writePath, 10 * 60_000);
+      writeRefreshState(fixture.writePath, "working");
+      const res = spawnSync(process.execPath, [entry, "statusline"], {
+        input: versionedPayload("1.5.21", "working"),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: fixture.home,
+          AGY_HUD_QUOTA_CACHE: fixture.writePath,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`
+        }
+      });
+      assert.equal(res.status, 0, `round ${round} statusline exited ${res.status}: ${res.stderr}`);
+      // Wait for the spawned background quota refresh to finish and release the lock.
+      for (let i = 0; i < 120 && (fs.existsSync(lockPath) || countLines(agyLog) < round); i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.equal(countLines(agyLog), round, `round ${round} must run /usage`);
+      assert.equal(countLines(lsofLog), 1, `round ${round}: lsof must run only once until the renewed 30m window expires`);
+    }
+    const updated = JSON.parse(fs.readFileSync(v21File, "utf8")) as { reason: string; rejectedAt: string; retryLoopbackAt?: string };
+    assert.equal(updated.reason, "discovery");
+    assert.equal(updated.rejectedAt, "2026-12-01T00:00:00.000Z");
+    assert.ok(Date.parse(updated.retryLoopbackAt ?? "") - Date.now() > 25 * 60_000, "retryLoopbackAt must be renewed to +30m");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("successful loopback re-probe deletes only that version's marker file and leaves other versions untouched", async () => {
+  const fixture = homeFixture();
+  const dir = authRejectedDirPath(fixture);
+  const v21File = authRejectedVersionPath(fixture, "1.5.21");
+  const v22File = authRejectedVersionPath(fixture, "1.5.22");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(v21File, JSON.stringify({
+    cliVersion: "1.5.21",
+    reason: "discovery",
+    rejectedAt: "2026-12-01T00:00:00.000Z",
+    retryLoopbackAt: new Date(Date.now() - 1_000).toISOString()
+  }), { encoding: "utf8", mode: 0o600 });
+  const v22Raw = `${JSON.stringify({
+    cliVersion: "1.5.22",
+    reason: "auth",
+    rejectedAt: "2026-12-02T00:00:00.000Z",
+    usageFailures: 2,
+    usageRetryAt: "2099-01-01T00:00:00.000Z"
+  })}\n`;
+  fs.writeFileSync(v22File, v22Raw, { encoding: "utf8", mode: 0o600 });
+
+  fs.writeFileSync(`${fixture.writePath}.lock`, "tok-v21");
+  const recovered = await runQuotaRefresh(
+    fixture,
+    ["--cli-version", "1.5.21", "--background", "--lock-token", "tok-v21"],
+    { ok: true, message: "refreshed" },
+    usageOk
+  );
+  assert.equal(recovered.code, 0);
+  assert.deepEqual(recovered.calls, { loopback: 1, usage: 0 });
+  assert.equal(fs.existsSync(v21File), false, "recovered version's marker file must be removed");
+  assert.equal(fs.readFileSync(v22File, "utf8"), v22Raw, "other versions' marker files must remain untouched");
+});
+
+test("three consecutive real statusline runs when expired re-probe throws on unwritable 0400 cache still renew retryLoopbackAt and enter /usage", { skip: process.platform === "win32" }, async () => {
+  const fixture = homeFixture();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-unwritable-reprobe-"));
+  const binDir = path.join(root, "bin");
+  const agyLog = path.join(root, "agy.calls");
+  let httpRequests = 0;
+  const server = http.createServer((_req, res) => {
+    httpRequests += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      userStatus: {
+        planStatus: { planInfo: { planName: "Pro" } },
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { label: "Gemini 3.5 Flash (High)", quotaInfo: { remainingFraction: 0.5, resetTime: "2099-01-01T00:00:00Z" } }
+          ]
+        }
+      }
+    }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  writeFakeExecutable(binDir, "ps", [
+    'if [ "$1" = "auxww" ]; then',
+    '  echo "user 4242 0.0 /opt/bin/agy"',
+    "else",
+    '  echo "Tue May 19 12:00:00 2026 /opt/bin/agy"',
+    "fi"
+  ].join("\n"));
+  writeFakeExecutable(binDir, "lsof", `echo "agy 4242 user 9u IPv4 0 TCP 127.0.0.1:${port} (LISTEN)"`);
+  writeFakeExecutable(binDir, "agy", `echo "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
+
+  // Seed an expired discovery entry for 1.5.21 through the real CLI path.
+  await runInHome(fixture, () => runCli(["quota", "refresh", "--cli-version", "1.5.21"], {
+    stdout: () => {},
+    stderr: () => {},
+    refreshQuota: async () => ({ ok: false, discoveryFailed: true, message: "lsof timed out" }),
+    usageQuota: async () => usageOk
+  }));
+  const dir = authRejectedDirPath(fixture);
+  const markerFiles = fs.readdirSync(dir).filter(n => n.endsWith(".json"));
+  assert.equal(markerFiles.length, 1);
+  const markerFile = path.join(dir, markerFiles[0]);
+  const seeded = JSON.parse(fs.readFileSync(markerFile, "utf8")) as Record<string, unknown>;
+  seeded.retryLoopbackAt = new Date(Date.now() - 60_000).toISOString();
+  fs.writeFileSync(markerFile, JSON.stringify(seeded), "utf8");
+
+  // Make the quota cache old AND read-only (0400) so loopback cache write throws EACCES.
+  writeUsageCache(fixture.writePath, 10 * 60_000);
+  fs.chmodSync(fixture.writePath, 0o400);
+
+  const entry = path.join(__dirname, "..", "src", "main.js");
+  const lockPath = `${fixture.writePath}.lock`;
+  const countLines = (file: string) => fs.existsSync(file)
+    ? fs.readFileSync(file, "utf8").trim().split(/\r?\n/).filter(Boolean).length
+    : 0;
+
+  try {
+    for (let round = 1; round <= 3; round += 1) {
+      writeRefreshState(fixture.writePath, "working");
+      const res = spawnSync(process.execPath, [entry, "statusline"], {
+        input: versionedPayload("1.5.21", "working"),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: fixture.home,
+          AGY_HUD_QUOTA_CACHE: fixture.writePath,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`
+        }
+      });
+      assert.equal(res.status, 0, `round ${round} statusline exited ${res.status}: ${res.stderr}`);
+      // Wait for spawned background refresh (round 1 runs loopback + /usage; rounds 2-3 skip via backoff).
+      if (round === 1) {
+        for (let i = 0; i < 120 && (fs.existsSync(lockPath) || countLines(agyLog) < 1); i += 1) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      } else {
+        for (let i = 0; i < 40 && fs.existsSync(lockPath); i += 1) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+    }
+    assert.equal(httpRequests, 1, "loopback must only be probed once across 3 rounds when cache write throws");
+    assert.equal(countLines(agyLog), 1, "round 1 must still enter /usage (which then backs off after 0400 write failure)");
+    const updated = JSON.parse(fs.readFileSync(markerFile, "utf8")) as {
+      reason?: string;
+      retryLoopbackAt?: string;
+      usageFailures?: number;
+      usageRetryAt?: string;
+    };
+    assert.equal(updated.reason, "discovery");
+    assert.ok(Date.parse(updated.retryLoopbackAt ?? "") - Date.now() > 25 * 60_000, "retryLoopbackAt must be renewed to +30m");
+    assert.equal(updated.usageFailures, 1, "/usage write failure must record failure backoff");
+    assert.ok(Date.parse(updated.usageRetryAt ?? "") > Date.now(), "usageRetryAt must be in the future");
+  } finally {
+    try { fs.chmodSync(fixture.writePath, 0o600); } catch {}
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("case-differing CLI versions do not collide on case-insensitive filesystems and mismatched cliVersion inside file is ignored", async () => {
+  const fixture = homeFixture();
+  // Record auth rejection + backoff for lowercase version.
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21-beta"], rejected, usageFail)).code, 2);
+
+  // Uppercase variant must NOT inherit the lowercase marker.
+  assert.deepEqual(
+    (await runQuotaRefresh(fixture, ["--cli-version", "1.5.21-BETA"], { ok: false, message: "nope" }, usageOk)).calls,
+    { loopback: 1, usage: 0 },
+    "1.5.21-BETA must not collide with 1.5.21-beta"
+  );
+
+  // Record rejection for uppercase too; both must live in distinct hex-encoded files.
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21-BETA"], rejected, usageOk)).code, 0);
+  const files = fs.readdirSync(authRejectedDirPath(fixture)).filter(n => n.endsWith(".json"));
+  assert.equal(files.length, 2, "beta and BETA must occupy two separate hex files");
+  const betaHex = `${Buffer.from("1.5.21-beta", "utf8").toString("hex")}.json`;
+  const upperHex = `${Buffer.from("1.5.21-BETA", "utf8").toString("hex")}.json`;
+  assert.ok(files.includes(betaHex), `expected ${betaHex}`);
+  assert.ok(files.includes(upperHex), `expected ${upperHex}`);
+
+  // Deleting uppercase via loopback success must leave lowercase untouched.
+  const upperPath = path.join(authRejectedDirPath(fixture), upperHex);
+  const betaPath = path.join(authRejectedDirPath(fixture), betaHex);
+  fs.writeFileSync(upperPath, JSON.stringify({
+    cliVersion: "1.5.21-BETA",
+    reason: "discovery",
+    rejectedAt: "2026-12-01T00:00:00.000Z",
+    retryLoopbackAt: new Date(Date.now() - 1_000).toISOString()
+  }), "utf8");
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21-BETA"], { ok: true, message: "refreshed" }, usageOk)).code, 0);
+  assert.equal(fs.existsSync(upperPath), false);
+  assert.equal(fs.existsSync(betaPath), true, "removing 1.5.21-BETA must leave 1.5.21-beta intact");
+
+  // Mismatched cliVersion inside a hex file must be treated as absent.
+  fs.writeFileSync(betaPath, JSON.stringify({
+    cliVersion: "other-version",
+    reason: "auth",
+    rejectedAt: "2026-12-01T00:00:00.000Z"
+  }), "utf8");
+  assert.deepEqual(
+    (await runQuotaRefresh(fixture, ["--cli-version", "1.5.21-beta"], { ok: false, message: "nope" }, usageOk)).calls,
+    { loopback: 1, usage: 0 },
+    "file whose embedded cliVersion does not match must be ignored"
+  );
+});
+
+test("manual reset reports cleanup failure to stderr and still deletes the other marker location", async t => {
+  const fixture = homeFixture();
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21"], rejected, usageOk)).code, 0);
+  writeAuthRejected(fixture, "1.5.20");
+  assert.equal(fs.existsSync(authRejectedDirPath(fixture)), true);
+  assert.equal(fs.existsSync(authRejectedPath(fixture)), true);
+
+  const realRmSync = fs.rmSync.bind(fs);
+  const targetDir = authRejectedDirPath(fixture);
+  t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+    if (String(target) === targetDir) {
+      throw new Error("EACCES: permission denied");
+    }
+    return realRmSync(target, options);
+  });
+
+  let err = "";
+  const code = await runInHome(fixture, () => runCli(["quota", "refresh"], {
+    stdout: () => {},
+    stderr: chunk => { err += chunk; },
+    refreshQuota: async () => ({ ok: true, message: "Successfully cached processed quota data" })
+  }));
+  assert.equal(code, 0, "exit code must remain 0 when quota was saved");
+  assert.match(err, /could not clear refusal records:.*EACCES/, "stderr must report the reset cleanup error");
+  assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "legacy file must still be deleted when directory removal fails");
+  assert.equal(fs.existsSync(targetDir), true);
+});
+
+test("pruning auth-rejected.d removes stale .tmp-* files older than 1 hour while keeping fresh ones", async () => {
+  const fixture = homeFixture();
+  const dir = authRejectedDirPath(fixture);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const staleTmp = path.join(dir, ".tmp-leftover-old");
+  const freshTmp = path.join(dir, ".tmp-inflight-new");
+  fs.writeFileSync(staleTmp, "{partial", "utf8");
+  fs.writeFileSync(freshTmp, "{partial", "utf8");
+  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  fs.utimesSync(staleTmp, twoHoursAgo, twoHoursAgo);
+
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21"], rejected, usageOk)).code, 0);
+  assert.equal(fs.existsSync(staleTmp), false, "stale .tmp-* older than 1 hour must be swept");
+  assert.equal(fs.existsSync(freshTmp), true, "fresh .tmp-* must not be touched");
 });

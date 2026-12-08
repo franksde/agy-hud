@@ -319,6 +319,7 @@ var import_node_path = __toESM(require("node:path"));
 var import_node_child_process = require("node:child_process");
 var loopbackRequestTimeoutMs = 1500;
 var discoveryCommandTimeoutMs = 1e3;
+var discoveryMaxBytes = 4 * 1024 * 1024;
 var probeAuthRejected = /* @__PURE__ */ Symbol("agy-hud.probeAuthRejected");
 function parseLanguageServerInfo(psOutput) {
   for (const line of psOutput.split(/\r?\n/)) {
@@ -414,7 +415,7 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
       message: "Loopback quota discovery needs ps and lsof, which Windows does not have, so quota comes from agy /usage."
     };
   }
-  const hint = loadServerHint(cachePath, runtime);
+  const hint = await loadServerHint(cachePath, runtime, signal);
   if (signal?.aborted) return aborted;
   if (hint) {
     const raw = await tryRequest(runtime, hint.port, "", signal);
@@ -425,27 +426,34 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
   }
   let psOutput;
   try {
-    psOutput = runtime.ps();
+    psOutput = await runtime.ps(signal);
   } catch (error) {
+    if (signal?.aborted) return aborted;
     return { ok: false, message: `Could not list running processes: ${error instanceof Error ? error.message : String(error)}` };
   }
+  if (signal?.aborted) return aborted;
   const languageServer = parseLanguageServerInfo(psOutput);
   const candidates = [...parseAgyServerInfos(psOutput), ...languageServer ? [languageServer] : []];
   if (candidates.length === 0) {
     return { ok: false, message: "No running language_server or agy quota server found." };
   }
   let sawPort = false;
+  let sawLsofSuccess = false;
   let sawResponse = false;
   let sawAuthRejection = false;
   for (const info of candidates) {
     if (signal?.aborted) return aborted;
-    const identity = info.kind === "agy" ? processIdentity(runtime, info.pid) : null;
+    const identity = info.kind === "agy" ? await processIdentity(runtime, info.pid, signal) : null;
+    if (signal?.aborted) return aborted;
     let ports;
     try {
-      ports = parseListeningPorts(runtime.lsof(info.pid));
+      ports = parseListeningPorts(await runtime.lsof(info.pid, signal));
     } catch {
+      if (signal?.aborted) return aborted;
       continue;
     }
+    if (signal?.aborted) return aborted;
+    sawLsofSuccess = true;
     if (ports.length > 0) {
       sawPort = true;
     }
@@ -469,6 +477,13 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
     }
   }
   if (!sawPort) {
+    if (!sawLsofSuccess) {
+      return {
+        ok: false,
+        discoveryFailed: true,
+        message: "Could not inspect listening ports with lsof; falling back to agy /usage."
+      };
+    }
     return { ok: false, message: "No listening ports found on quota server." };
   }
   if (!sawResponse && sawAuthRejection) {
@@ -494,7 +509,7 @@ function saveQuotaCache(cachePath, built, runtime) {
     summary: built.summary
   };
 }
-function loadServerHint(cachePath, runtime) {
+async function loadServerHint(cachePath, runtime, signal) {
   try {
     const raw = runtime.readFile?.(`${cachePath}.server.json`);
     if (!raw || raw.length > 4096) return null;
@@ -502,16 +517,17 @@ function loadServerHint(cachePath, runtime) {
     if (!hint || typeof hint.pid !== "string" || !/^[1-9]\d{0,9}$/.test(hint.pid) || Number(hint.pid) > 2147483647 || !Number.isInteger(hint.port) || hint.port < 1 || hint.port > 65535 || typeof hint.identity !== "string" || hint.identity === "" || typeof hint.discoveredAt !== "string") return null;
     const age = runtime.now().getTime() - Date.parse(hint.discoveredAt);
     if (!Number.isFinite(age) || age < 0 || age >= 5 * 60 * 1e3) return null;
-    if (processIdentity(runtime, hint.pid) !== hint.identity) return null;
-    const command = runtime.processCommand?.(hint.pid).trim().match(agyCommand);
+    if (await processIdentity(runtime, hint.pid, signal) !== hint.identity) return null;
+    if (signal?.aborted) return null;
+    const command = (await runtime.processCommand?.(hint.pid, signal))?.trim().match(agyCommand);
     return command?.index === 0 && command[1] !== "acp" ? hint : null;
   } catch {
     return null;
   }
 }
-function processIdentity(runtime, pid) {
+async function processIdentity(runtime, pid, signal) {
   try {
-    return runtime.processIdentity?.(pid) || null;
+    return await runtime.processIdentity?.(pid, signal) || null;
   } catch {
     return null;
   }
@@ -530,26 +546,101 @@ async function tryRequest(runtime, port, csrfToken, signal) {
     return null;
   }
 }
+function runDiscoveryCommand(file, args, options = {}) {
+  const { timeoutMs = discoveryCommandTimeoutMs, env, signal, acceptNonZeroExit = false } = options;
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`${file} aborted`));
+  }
+  return new Promise((resolve, reject) => {
+    const detached = process.platform !== "win32";
+    const child = (0, import_node_child_process.spawn)(file, args, {
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+      detached,
+      windowsHide: true
+    });
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const killChild = () => {
+      if (child.pid === void 0) return;
+      if (detached) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {
+        }
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      child.stdout?.destroy();
+      if (child.pid !== void 0) {
+        child.unref();
+      }
+      reject(error);
+    };
+    const onAbort = () => {
+      fail(new Error(`${file} aborted`));
+    };
+    const timer = setTimeout(() => {
+      fail(new Error(`${file} timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout?.on("data", (chunk) => {
+      if (settled) return;
+      if (size + chunk.length > discoveryMaxBytes) {
+        fail(new Error(`${file} output exceeded ${discoveryMaxBytes} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+      size += chunk.length;
+    });
+    child.on("error", (error) => {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    });
+    child.on("close", (code, sig) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (sig === null && (code === 0 || acceptNonZeroExit && code !== null)) {
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      } else {
+        reject(new Error(`${file} failed (${sig ? `signal ${sig}` : `exit ${code}`})`));
+      }
+    });
+  });
+}
 function defaultRuntime() {
   return {
-    ps: () => (0, import_node_child_process.execFileSync)("ps", ["auxww"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
-    lsof: (pid) => (0, import_node_child_process.execFileSync)("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
+    ps: (signal) => runDiscoveryCommand("ps", ["auxww"], { signal }),
+    // lsof exits 1 both when a process has no matching TCP sockets and when a pid disappears.
+    // Treat any normal exit as a completed lookup (parsing stdout, empty = no ports), and only
+    // classify timeouts, aborts, spawn errors (e.g. ENOENT), or signal kills as discovery failures.
+    lsof: (pid, signal) => runDiscoveryCommand("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { signal, acceptNonZeroExit: true }),
     request: queryLanguageServer,
     now: () => /* @__PURE__ */ new Date(),
     readFile: (filePath) => import_node_fs3.default.readFileSync(filePath, "utf8"),
-    processIdentity: (pid) => {
-      const identity = (0, import_node_child_process.execFileSync)("ps", ["-p", pid, "-o", "lstart=", "-o", "comm="], {
-        encoding: "utf8",
-        timeout: discoveryCommandTimeoutMs,
-        env: { ...process.env, LC_ALL: "C" }
-      }).trim();
+    processIdentity: async (pid, signal) => {
+      const identity = (await runDiscoveryCommand("ps", ["-p", pid, "-o", "lstart=", "-o", "comm="], {
+        env: { ...process.env, LC_ALL: "C" },
+        signal
+      })).trim();
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
       return match && import_node_path.default.basename(match[1]) === "agy" ? identity : null;
     },
-    processCommand: (pid) => (0, import_node_child_process.execFileSync)("ps", ["-ww", "-p", pid, "-o", "args="], {
-      encoding: "utf8",
-      timeout: discoveryCommandTimeoutMs
-    }),
+    processCommand: (pid, signal) => runDiscoveryCommand("ps", ["-ww", "-p", pid, "-o", "args="], { signal }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
     writeFile: (filePath, data) => import_node_fs3.default.writeFileSync(filePath, data, { encoding: "utf8", mode: 384 }),
@@ -2771,14 +2862,27 @@ async function runCli(args, deps = {}) {
       const flags = refreshFlags(args.slice(2));
       const cliVersion = flags.cliVersion;
       try {
+        const existingMarker = readRejectionMarker(cachePath, cliVersion);
+        const reprobingExpiredDiscovery = existingMarker !== null && existingMarker.reason === "discovery" && isDiscoveryRetryDue(existingMarker, /* @__PURE__ */ new Date());
         let result = null;
-        if (!authRejectedFor(cachePath, cliVersion)) {
-          result = await (deps.refreshQuota ?? refreshQuota)(cachePath);
-          recordAuthRejection(cachePath, result, cliVersion);
+        let resetWarning = null;
+        if (existingMarker === null || reprobingExpiredDiscovery) {
+          try {
+            result = await (deps.refreshQuota ?? refreshQuota)(cachePath);
+          } catch (error) {
+            if (!reprobingExpiredDiscovery) {
+              throw error;
+            }
+            result = {
+              ok: false,
+              message: `Loopback quota refresh threw: ${error instanceof Error ? error.message : String(error)}`
+            };
+          }
+          resetWarning = recordAuthRejection(cachePath, result, cliVersion, reprobingExpiredDiscovery);
         }
-        const usageNeeded = result === null || !result.ok && result.authRejected === true;
+        const usageNeeded = result === null || !result.ok && (reprobingExpiredDiscovery || shouldFallbackToUsage(result));
         if (usageNeeded && (!flags.background || cliVersion !== "")) {
-          const skip = flags.background ? usageSkipReason(cachePath, lockPath, flags.lockToken, /* @__PURE__ */ new Date()) : null;
+          const skip = flags.background ? usageSkipReason(cachePath, cliVersion, lockPath, flags.lockToken, /* @__PURE__ */ new Date()) : null;
           if (skip !== null) {
             result = skip;
           } else {
@@ -2789,7 +2893,8 @@ async function runCli(args, deps = {}) {
           }
         }
         result ??= { ok: false, message: "No quota source was tried." };
-        stderr(`[quota_probe] ${result.message}
+        const message = resetWarning !== null ? `${result.message} (could not clear refusal records: ${resetWarning})` : result.message;
+        stderr(`[quota_probe] ${message}
 `);
         if (result.ok && result.summary) {
           stdout(`${result.summary}
@@ -3036,7 +3141,7 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
   const lockPath = cachePath + ".lock";
   const lockToken = (0, import_node_crypto.randomUUID)();
   if (probeRejected) {
-    if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath), now) && takeUsageLock(lockPath, lockToken, now)) {
+    if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now) && takeUsageLock(lockPath, lockToken, now)) {
       spawnQuotaRefresh(cliVersion, lockToken);
     }
     return;
@@ -3098,7 +3203,7 @@ function refreshFlags(args) {
   }
   return flags;
 }
-function usageSkipReason(cachePath, lockPath, lockToken, now) {
+function usageSkipReason(cachePath, cliVersion, lockPath, lockToken, now) {
   let owner = "";
   try {
     owner = import_node_fs8.default.readFileSync(lockPath, "utf8");
@@ -3107,7 +3212,7 @@ function usageSkipReason(cachePath, lockPath, lockToken, now) {
   if (lockToken === "" || owner !== lockToken) {
     return { ok: false, message: "Skipped agy /usage: this refresh does not hold the lock." };
   }
-  const retryAt = Date.parse(readRejectionMarker(cachePath)?.usageRetryAt ?? "");
+  const retryAt = Date.parse(readRejectionMarker(cachePath, cliVersion)?.usageRetryAt ?? "");
   if (Number.isFinite(retryAt) && retryAt > now.getTime()) {
     return { ok: false, message: "Skipped agy /usage: backing off after a failure." };
   }
@@ -3204,66 +3309,265 @@ function parsePayload(input) {
   }
 }
 function safeCliVersion(raw) {
-  return typeof raw === "string" && /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/.test(raw) ? raw : "";
+  if (typeof raw !== "string") {
+    return "";
+  }
+  if (raw === "." || raw === ".." || raw.includes("/") || raw.includes("\\") || import_node_path7.default.basename(raw) !== raw) {
+    return "";
+  }
+  return /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/.test(raw) ? raw : "";
 }
-function authRejectedPath(cachePath) {
+function authRejectedDir(cachePath) {
+  return cachePath === "" ? "" : `${cachePath}.auth-rejected.d`;
+}
+function legacyAuthRejectedPath(cachePath) {
   return cachePath === "" ? "" : `${cachePath}.auth-rejected.json`;
 }
-function readRejectionMarker(cachePath) {
-  const markerPath = authRejectedPath(cachePath);
-  if (markerPath === "") {
+function authRejectedFilePath(cachePath, cliVersion) {
+  const safe = safeCliVersion(cliVersion);
+  if (cachePath === "" || safe === "") {
+    return "";
+  }
+  const encoded = Buffer.from(safe, "utf8").toString("hex");
+  return import_node_path7.default.join(authRejectedDir(cachePath), `${encoded}.json`);
+}
+var maxRejectionVersions = 8;
+var discoveryRetryMs = 30 * 60 * 1e3;
+var staleMarkerTmpMs = 60 * 60 * 1e3;
+function parseRejectionEntry(raw, expectedVersion, forceAuthReason = false) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const entry = raw;
+  if (typeof entry.cliVersion !== "string" || entry.cliVersion !== expectedVersion) {
+    return null;
+  }
+  const reason = forceAuthReason ? "auth" : entry.reason === "discovery" ? "discovery" : "auth";
+  const parsed = {
+    cliVersion: expectedVersion,
+    reason,
+    rejectedAt: typeof entry.rejectedAt === "string" ? entry.rejectedAt : ""
+  };
+  if (reason === "discovery" && typeof entry.retryLoopbackAt === "string") {
+    parsed.retryLoopbackAt = entry.retryLoopbackAt;
+  }
+  if (Number.isInteger(entry.usageFailures) && (entry.usageFailures ?? 0) > 0) {
+    parsed.usageFailures = entry.usageFailures;
+  }
+  if (typeof entry.usageRetryAt === "string") {
+    parsed.usageRetryAt = entry.usageRetryAt;
+  }
+  return parsed;
+}
+function readLegacyRejectionMarker(cachePath, cliVersion) {
+  const legacyPath = legacyAuthRejectedPath(cachePath);
+  const safe = safeCliVersion(cliVersion);
+  if (legacyPath === "" || safe === "") {
     return null;
   }
   try {
-    const marker = JSON.parse(import_node_fs8.default.readFileSync(markerPath, "utf8"));
-    if (typeof marker.cliVersion !== "string") {
-      return null;
-    }
-    return {
-      cliVersion: marker.cliVersion,
-      rejectedAt: typeof marker.rejectedAt === "string" ? marker.rejectedAt : "",
-      usageFailures: Number.isInteger(marker.usageFailures) && (marker.usageFailures ?? 0) > 0 ? marker.usageFailures : void 0,
-      usageRetryAt: typeof marker.usageRetryAt === "string" ? marker.usageRetryAt : void 0
-    };
+    const raw = JSON.parse(import_node_fs8.default.readFileSync(legacyPath, "utf8"));
+    return parseRejectionEntry(raw, safe, true);
   } catch {
     return null;
   }
 }
-function writeRejectionMarker(cachePath, marker) {
-  const markerPath = authRejectedPath(cachePath);
-  import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(markerPath), { recursive: true, mode: 448 });
-  import_node_fs8.default.writeFileSync(markerPath, `${JSON.stringify(marker)}
+function readRejectionMarker(cachePath, cliVersion) {
+  const safe = safeCliVersion(cliVersion);
+  const filePath = authRejectedFilePath(cachePath, safe);
+  if (filePath === "") {
+    return null;
+  }
+  try {
+    const raw = JSON.parse(import_node_fs8.default.readFileSync(filePath, "utf8"));
+    const entry = parseRejectionEntry(raw, safe);
+    if (entry !== null) {
+      return entry;
+    }
+  } catch {
+  }
+  return readLegacyRejectionMarker(cachePath, safe);
+}
+function pruneRejectionDir(dir) {
+  let names;
+  try {
+    names = import_node_fs8.default.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const nowMs = Date.now();
+  const files = [];
+  for (const name of names) {
+    const filePath = import_node_path7.default.join(dir, name);
+    if (name.startsWith(".tmp-")) {
+      try {
+        const stat = import_node_fs8.default.statSync(filePath);
+        if (stat.isFile() && nowMs - stat.mtimeMs > staleMarkerTmpMs) {
+          import_node_fs8.default.rmSync(filePath, { force: true });
+        }
+      } catch {
+      }
+      continue;
+    }
+    if (!name.endsWith(".json") || name.startsWith(".")) {
+      continue;
+    }
+    try {
+      const stat = import_node_fs8.default.statSync(filePath, { bigint: true });
+      if (stat.isFile()) {
+        files.push({ filePath, mtimeNs: stat.mtimeNs });
+      }
+    } catch {
+    }
+  }
+  if (files.length <= maxRejectionVersions) {
+    return;
+  }
+  files.sort((a, b) => a.mtimeNs < b.mtimeNs ? -1 : a.mtimeNs > b.mtimeNs ? 1 : 0);
+  const excess = files.length - maxRejectionVersions;
+  for (let i = 0; i < excess; i += 1) {
+    try {
+      import_node_fs8.default.rmSync(files[i].filePath, { force: true });
+    } catch {
+    }
+  }
+}
+function writeRejectionMarker(cachePath, cliVersion, entry) {
+  const filePath = authRejectedFilePath(cachePath, cliVersion);
+  if (filePath === "") {
+    return;
+  }
+  const dir = import_node_path7.default.dirname(filePath);
+  import_node_fs8.default.mkdirSync(dir, { recursive: true, mode: 448 });
+  import_node_fs8.default.chmodSync(dir, 448);
+  const tmpPath = import_node_path7.default.join(dir, `.tmp-${(0, import_node_crypto.randomUUID)()}`);
+  try {
+    import_node_fs8.default.writeFileSync(tmpPath, `${JSON.stringify(entry)}
 `, { encoding: "utf8", mode: 384 });
+    import_node_fs8.default.chmodSync(tmpPath, 384);
+    import_node_fs8.default.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      import_node_fs8.default.rmSync(tmpPath, { force: true });
+    } catch {
+    }
+    throw error;
+  }
+  if (readLegacyRejectionMarker(cachePath, cliVersion) !== null) {
+    try {
+      import_node_fs8.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+    } catch {
+    }
+  }
+  pruneRejectionDir(dir);
+}
+function deleteRejectionMarker(cachePath, cliVersion) {
+  if (cliVersion === "") {
+    const errors = [];
+    try {
+      import_node_fs8.default.rmSync(authRejectedDir(cachePath), { recursive: true, force: true });
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+    try {
+      import_node_fs8.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+    return errors.length > 0 ? errors.join("; ") : null;
+  }
+  const filePath = authRejectedFilePath(cachePath, cliVersion);
+  if (filePath !== "") {
+    import_node_fs8.default.rmSync(filePath, { force: true });
+  }
+  if (readLegacyRejectionMarker(cachePath, cliVersion) !== null) {
+    import_node_fs8.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+  }
+  return null;
 }
 function authRejectedFor(cachePath, cliVersion) {
-  return cliVersion !== "" && readRejectionMarker(cachePath)?.cliVersion === cliVersion;
+  return readRejectionMarker(cachePath, cliVersion) !== null;
 }
-function recordAuthRejection(cachePath, result, cliVersion) {
-  if (authRejectedPath(cachePath) === "") {
-    return;
+function isDiscoveryRetryDue(entry, now) {
+  const retryAt = Date.parse(entry.retryLoopbackAt ?? "");
+  return !Number.isFinite(retryAt) || retryAt <= now.getTime();
+}
+function shouldFallbackToUsage(result) {
+  return !result.ok && (result.authRejected === true || result.discoveryFailed === true);
+}
+function recordAuthRejection(cachePath, result, cliVersion, reprobingExpiredDiscovery = false) {
+  if (cachePath === "") {
+    return null;
   }
   try {
     if (result.ok) {
-      import_node_fs8.default.rmSync(authRejectedPath(cachePath), { force: true });
-    } else if (result.authRejected && cliVersion !== "" && !authRejectedFor(cachePath, cliVersion)) {
-      writeRejectionMarker(cachePath, { cliVersion, rejectedAt: (/* @__PURE__ */ new Date()).toISOString() });
+      return deleteRejectionMarker(cachePath, cliVersion);
+    }
+    const safe = safeCliVersion(cliVersion);
+    if (safe === "") {
+      return null;
+    }
+    const existing = readRejectionMarker(cachePath, safe);
+    const now = /* @__PURE__ */ new Date();
+    const backoffFields = {
+      ...existing?.usageFailures ? { usageFailures: existing.usageFailures } : {},
+      ...existing?.usageRetryAt ? { usageRetryAt: existing.usageRetryAt } : {}
+    };
+    if (result.authRejected === true) {
+      if (existing?.reason === "auth") {
+        return null;
+      }
+      writeRejectionMarker(cachePath, safe, {
+        cliVersion: safe,
+        reason: "auth",
+        rejectedAt: now.toISOString(),
+        ...backoffFields
+      });
+      return null;
+    }
+    if (result.discoveryFailed === true || reprobingExpiredDiscovery) {
+      if (existing?.reason === "auth") {
+        return null;
+      }
+      writeRejectionMarker(cachePath, safe, {
+        cliVersion: safe,
+        reason: "discovery",
+        rejectedAt: existing?.rejectedAt || now.toISOString(),
+        retryLoopbackAt: new Date(now.getTime() + discoveryRetryMs).toISOString(),
+        ...backoffFields
+      });
     }
   } catch {
   }
+  return null;
 }
 function recordUsageOutcome(cachePath, cliVersion, ok) {
-  const marker = readRejectionMarker(cachePath);
-  if (!marker || cliVersion === "" || marker.cliVersion !== cliVersion) {
+  const safe = safeCliVersion(cliVersion);
+  if (safe === "") {
+    return;
+  }
+  const entry = readRejectionMarker(cachePath, safe);
+  if (!entry) {
     return;
   }
   try {
     if (ok) {
-      writeRejectionMarker(cachePath, { cliVersion: marker.cliVersion, rejectedAt: marker.rejectedAt });
+      writeRejectionMarker(cachePath, safe, {
+        cliVersion: safe,
+        reason: entry.reason,
+        rejectedAt: entry.rejectedAt,
+        ...entry.retryLoopbackAt ? { retryLoopbackAt: entry.retryLoopbackAt } : {}
+      });
       return;
     }
-    const failures = (marker.usageFailures ?? 0) + 1;
+    const failures = (entry.usageFailures ?? 0) + 1;
     const delayMs = Math.min(60 * 1e3 * 2 ** (failures - 1), 10 * 60 * 1e3);
-    writeRejectionMarker(cachePath, { ...marker, usageFailures: failures, usageRetryAt: new Date(Date.now() + delayMs).toISOString() });
+    writeRejectionMarker(cachePath, safe, {
+      ...entry,
+      cliVersion: safe,
+      usageFailures: failures,
+      usageRetryAt: new Date(Date.now() + delayMs).toISOString()
+    });
   } catch {
   }
 }

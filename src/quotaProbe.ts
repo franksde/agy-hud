@@ -2,13 +2,15 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 // Wall-clock limit for one loopback request, from connect to the end of the reply. A socket
 // inactivity timeout is not enough: a TLS handshake that stalls is measured at about twice it.
 export const loopbackRequestTimeoutMs = 1500;
-// ps and lsof run synchronously, so no timer can interrupt them; each gets a limit of its own.
+// Wall-clock limit for each ps or lsof invocation during discovery, even when no caller AbortSignal
+// is provided (such as in a background refresh).
 export const discoveryCommandTimeoutMs = 1000;
+const discoveryMaxBytes = 4 * 1024 * 1024;
 
 export interface LanguageServerInfo {
   pid: string;
@@ -17,15 +19,15 @@ export interface LanguageServerInfo {
 }
 
 export interface ProbeRuntime {
-  ps(): string;
-  lsof(pid: string): string;
+  ps(signal?: AbortSignal): Promise<string>;
+  lsof(pid: string, signal?: AbortSignal): Promise<string>;
   request(port: number, csrfToken: string, signal?: AbortSignal): Promise<unknown | null>;
   now(): Date;
   writeFile(filePath: string, data: string): void;
   mkdir(dirPath: string): void;
   readFile?(filePath: string): string;
-  processIdentity?(pid: string): string | null;
-  processCommand?(pid: string): string;
+  processIdentity?(pid: string, signal?: AbortSignal): Promise<string | null>;
+  processCommand?(pid: string, signal?: AbortSignal): Promise<string>;
   platform?: string;
 }
 
@@ -47,6 +49,8 @@ export interface RefreshResult {
   summary?: string;
   // Every listener that answered refused the probe as unauthenticated; see probeAuthRejected.
   authRejected?: boolean;
+  // Candidates were found, but lsof failed for every one of them (timeout, missing binary, etc.).
+  discoveryFailed?: boolean;
 }
 
 export function parseLanguageServerInfo(psOutput: string): LanguageServerInfo | null {
@@ -153,7 +157,7 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
       message: "Loopback quota discovery needs ps and lsof, which Windows does not have, so quota comes from agy /usage."
     };
   }
-  const hint = loadServerHint(cachePath, runtime);
+  const hint = await loadServerHint(cachePath, runtime, signal);
   if (signal?.aborted) return aborted;
   if (hint) {
     const raw = await tryRequest(runtime, hint.port, "", signal);
@@ -166,10 +170,12 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
   }
   let psOutput: string;
   try {
-    psOutput = runtime.ps();
+    psOutput = await runtime.ps(signal);
   } catch (error) {
+    if (signal?.aborted) return aborted;
     return { ok: false, message: `Could not list running processes: ${error instanceof Error ? error.message : String(error)}` };
   }
+  if (signal?.aborted) return aborted;
   const languageServer = parseLanguageServerInfo(psOutput);
   const candidates = [...parseAgyServerInfos(psOutput), ...(languageServer ? [languageServer] : [])];
   if (candidates.length === 0) {
@@ -177,19 +183,24 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
   }
 
   let sawPort = false;
+  let sawLsofSuccess = false;
   let sawResponse = false;
   let sawAuthRejection = false;
   for (const info of candidates) {
     if (signal?.aborted) return aborted;
     // Identity is required only for hint reuse. If targeted inspection fails, full discovery
     // must remain available; the optional optimization must never disable quota refreshes.
-    const identity = info.kind === "agy" ? processIdentity(runtime, info.pid) : null;
+    const identity = info.kind === "agy" ? await processIdentity(runtime, info.pid, signal) : null;
+    if (signal?.aborted) return aborted;
     let ports: number[];
     try {
-      ports = parseListeningPorts(runtime.lsof(info.pid));
+      ports = parseListeningPorts(await runtime.lsof(info.pid, signal));
     } catch {
+      if (signal?.aborted) return aborted;
       continue;
     }
+    if (signal?.aborted) return aborted;
+    sawLsofSuccess = true;
     if (ports.length > 0) {
       sawPort = true;
     }
@@ -213,6 +224,13 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
     }
   }
   if (!sawPort) {
+    if (!sawLsofSuccess) {
+      return {
+        ok: false,
+        discoveryFailed: true,
+        message: "Could not inspect listening ports with lsof; falling back to agy /usage."
+      };
+    }
     return { ok: false, message: "No listening ports found on quota server." };
   }
   if (!sawResponse && sawAuthRejection) {
@@ -241,7 +259,7 @@ function saveQuotaCache(cachePath: string, built: NonNullable<ReturnType<typeof 
   };
 }
 
-function loadServerHint(cachePath: string, runtime: ProbeRuntime): ServerHint | null {
+async function loadServerHint(cachePath: string, runtime: ProbeRuntime, signal?: AbortSignal): Promise<ServerHint | null> {
   try {
     const raw = runtime.readFile?.(`${cachePath}.server.json`);
     if (!raw || raw.length > 4096) return null;
@@ -251,17 +269,18 @@ function loadServerHint(cachePath: string, runtime: ProbeRuntime): ServerHint | 
       typeof hint.identity !== "string" || hint.identity === "" || typeof hint.discoveredAt !== "string") return null;
     const age = runtime.now().getTime() - Date.parse(hint.discoveredAt);
     if (!Number.isFinite(age) || age < 0 || age >= 5 * 60 * 1000) return null;
-    if (processIdentity(runtime, hint.pid) !== hint.identity) return null;
-    const command = runtime.processCommand?.(hint.pid).trim().match(agyCommand);
+    if (await processIdentity(runtime, hint.pid, signal) !== hint.identity) return null;
+    if (signal?.aborted) return null;
+    const command = (await runtime.processCommand?.(hint.pid, signal))?.trim().match(agyCommand);
     return command?.index === 0 && command[1] !== "acp" ? hint : null;
   } catch {
     return null;
   }
 }
 
-function processIdentity(runtime: ProbeRuntime, pid: string): string | null {
+async function processIdentity(runtime: ProbeRuntime, pid: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    return runtime.processIdentity?.(pid) || null;
+    return (await runtime.processIdentity?.(pid, signal)) || null;
   } catch {
     return null;
   }
@@ -283,24 +302,118 @@ async function tryRequest(runtime: ProbeRuntime, port: number, csrfToken: string
   }
 }
 
+function runDiscoveryCommand(
+  file: string,
+  args: string[],
+  options: { timeoutMs?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal; acceptNonZeroExit?: boolean } = {}
+): Promise<string> {
+  const { timeoutMs = discoveryCommandTimeoutMs, env, signal, acceptNonZeroExit = false } = options;
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`${file} aborted`));
+  }
+  return new Promise((resolve, reject) => {
+    const detached = process.platform !== "win32";
+    const child = spawn(file, args, {
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+      detached,
+      windowsHide: true
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+
+    const killChild = () => {
+      if (child.pid === undefined) return;
+      if (detached) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {
+          // Fall back to direct kill if the process group is gone or unavailable.
+        }
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      child.stdout?.destroy();
+      if (child.pid !== undefined) {
+        child.unref();
+      }
+      reject(error);
+    };
+
+    const onAbort = () => {
+      fail(new Error(`${file} aborted`));
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`${file} timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      if (size + chunk.length > discoveryMaxBytes) {
+        fail(new Error(`${file} output exceeded ${discoveryMaxBytes} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+      size += chunk.length;
+    });
+
+    child.on("error", error => {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    });
+
+    child.on("close", (code, sig) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (sig === null && (code === 0 || (acceptNonZeroExit && code !== null))) {
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      } else {
+        reject(new Error(`${file} failed (${sig ? `signal ${sig}` : `exit ${code}`})`));
+      }
+    });
+  });
+}
+
 function defaultRuntime(): ProbeRuntime {
   return {
-    ps: () => execFileSync("ps", ["auxww"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
-    lsof: (pid: string) =>
-      execFileSync("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
+    ps: signal => runDiscoveryCommand("ps", ["auxww"], { signal }),
+    // lsof exits 1 both when a process has no matching TCP sockets and when a pid disappears.
+    // Treat any normal exit as a completed lookup (parsing stdout, empty = no ports), and only
+    // classify timeouts, aborts, spawn errors (e.g. ENOENT), or signal kills as discovery failures.
+    lsof: (pid: string, signal?: AbortSignal) =>
+      runDiscoveryCommand("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { signal, acceptNonZeroExit: true }),
     request: queryLanguageServer,
     now: () => new Date(),
     readFile: filePath => fs.readFileSync(filePath, "utf8"),
-    processIdentity: pid => {
-      const identity = execFileSync("ps", ["-p", pid, "-o", "lstart=", "-o", "comm="], {
-        encoding: "utf8", timeout: discoveryCommandTimeoutMs, env: { ...process.env, LC_ALL: "C" }
-      }).trim();
+    processIdentity: async (pid, signal) => {
+      const identity = (await runDiscoveryCommand("ps", ["-p", pid, "-o", "lstart=", "-o", "comm="], {
+        env: { ...process.env, LC_ALL: "C" },
+        signal
+      })).trim();
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
       return match && path.basename(match[1]) === "agy" ? identity : null;
     },
-    processCommand: pid => execFileSync("ps", ["-ww", "-p", pid, "-o", "args="], {
-      encoding: "utf8", timeout: discoveryCommandTimeoutMs
-    }),
+    processCommand: (pid, signal) => runDiscoveryCommand("ps", ["-ww", "-p", pid, "-o", "args="], { signal }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
     writeFile: (filePath: string, data: string) =>
