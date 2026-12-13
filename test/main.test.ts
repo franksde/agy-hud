@@ -2131,7 +2131,7 @@ test("three consecutive real statusline runs with expired discovery and lsof exi
     "fi"
   ].join("\n"));
   writeFakeExecutable(binDir, "lsof", `echo "$*" >> "${lsofLog}"\nexit 1`);
-  writeFakeExecutable(binDir, "agy", `echo "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
+  writeFakeExecutable(binDir, "agy", `if [ "$1" = "--version" ]; then echo 1.5.30; exit 0; fi\necho "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
 
   const dir = authRejectedDirPath(fixture);
   const v21File = authRejectedVersionPath(fixture, "1.5.21");
@@ -2169,6 +2169,8 @@ test("three consecutive real statusline runs with expired discovery and lsof exi
         await new Promise(resolve => setTimeout(resolve, 25));
       }
       assert.equal(countLines(agyLog), round, `round ${round} must run /usage`);
+      // The still-open 1.5.21 session has a newer binary on PATH.
+      assert.equal(fs.readFileSync(agyLog, "utf8").trim().split("\n").at(-1), "usage --json");
       assert.equal(countLines(lsofLog), 1, `round ${round}: lsof must run only once until the renewed 30m window expires`);
     }
     const updated = JSON.parse(fs.readFileSync(v21File, "utf8")) as { reason: string; rejectedAt: string; retryLoopbackAt?: string };
@@ -2245,7 +2247,7 @@ test("three consecutive real statusline runs when expired re-probe throws on unw
     "fi"
   ].join("\n"));
   writeFakeExecutable(binDir, "lsof", `echo "agy 4242 user 9u IPv4 0 TCP 127.0.0.1:${port} (LISTEN)"`);
-  writeFakeExecutable(binDir, "agy", `echo "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
+  writeFakeExecutable(binDir, "agy", `if [ "$1" = "--version" ]; then echo 1.5.21; exit 0; fi\necho "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
 
   // Seed an expired discovery entry for 1.5.21 through the real CLI path.
   await runInHome(fixture, () => runCli(["quota", "refresh", "--cli-version", "1.5.21"], {
@@ -2299,6 +2301,7 @@ test("three consecutive real statusline runs when expired re-probe throws on unw
     }
     assert.equal(httpRequests, 1, "loopback must only be probed once across 3 rounds when cache write throws");
     assert.equal(countLines(agyLog), 1, "round 1 must still enter /usage (which then backs off after 0400 write failure)");
+    assert.match(fs.readFileSync(agyLog, "utf8"), /^-p \/usage /);
     const updated = JSON.parse(fs.readFileSync(markerFile, "utf8")) as {
       reason?: string;
       retryLoopbackAt?: string;

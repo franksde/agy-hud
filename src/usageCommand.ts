@@ -1,3 +1,4 @@
+import { cliAtLeast } from "./cliVersion";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +18,7 @@ export interface UsageRunResult {
   error?: string;
 }
 
-export type UsageRunner = (args: string[], env: NodeJS.ProcessEnv) => Promise<UsageRunResult>;
+export type UsageRunner = (args: string[], env: NodeJS.ProcessEnv, options?: RunAgyOptions) => Promise<UsageRunResult>;
 
 export type UsageOutcome =
   | { ok: true; quota: Record<string, CachedQuotaBucket> }
@@ -31,7 +32,12 @@ export async function queryUsage(runner: UsageRunner = runAgy): Promise<UsageOut
   // grandchild flashes a terminal window that nothing set here can hide (#19). The check is skipped
   // only for this read-only run; the user's own sessions keep updating. agy reads only "true": on
   // CLI 1.5.3 a value of "1" still spawned the updater.
-  const result = await runner(usageArgs, { ...process.env, AGY_HUD_NESTED: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
+  const env = { ...process.env, AGY_HUD_NESTED: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  // Check the executable on PATH, not a potentially older open session. Only probe locally:
+  // after either quota request, never retry through the other route on an error.
+  const probe = await runner(["--version"], env, { timeoutMs: 2000, maxBytes: 1024 });
+  const modern = probe.code === 0 && !probe.timedOut && !probe.error && cliAtLeast(probe.stdout.trim(), 1, 5, 22);
+  const result = await runner(modern ? ["usage", "--json"] : usageArgs, env);
   // CLI error text can carry account URLs, so failures are described, never echoed.
   if (result.error !== undefined) {
     return { ok: false, message: "agy /usage failed: could not start agy." };
@@ -75,11 +81,12 @@ export function parseUsageOutput(stdout: string): Record<string, CachedQuotaBuck
         quota[id] = { disabled: true };
         continue;
       }
-      if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
+      if (reset !== undefined && (typeof reset !== "string" || !Number.isFinite(Date.parse(reset)))) continue;
+      const timing = reset === undefined ? {} : { reset_time: reset };
       if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
-        quota[id] = { remaining_fraction: fraction, reset_time: reset };
+        quota[id] = { remaining_fraction: fraction, ...timing };
       } else if (validQuotaAmount(amount)) {
-        quota[id] = { remaining_amount: amount, reset_time: reset };
+        quota[id] = { remaining_amount: amount, ...timing };
       }
     }
   }

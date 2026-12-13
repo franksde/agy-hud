@@ -734,6 +734,13 @@ function asRecord(value) {
   return isRecord(value) ? value : {};
 }
 
+// src/cliVersion.ts
+function cliAtLeast(version2, major, minor, patch) {
+  if (typeof version2 !== "string" || !/^v?\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version2)) return false;
+  const [a, b, c] = version2.replace(/^v/, "").split(".").map(Number);
+  return a !== major ? a > major : b !== minor ? b > minor : c >= patch;
+}
+
 // src/usageCommand.ts
 var import_node_fs4 = __toESM(require("node:fs"));
 var import_node_os = __toESM(require("node:os"));
@@ -741,7 +748,10 @@ var import_node_path2 = __toESM(require("node:path"));
 var import_node_child_process2 = require("node:child_process");
 var usageArgs = ["-p", "/usage", "--output-format", "json", "--print-timeout", "30s"];
 async function queryUsage(runner = runAgy) {
-  const result = await runner(usageArgs, { ...process.env, AGY_HUD_NESTED: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
+  const env = { ...process.env, AGY_HUD_NESTED: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  const probe = await runner(["--version"], env, { timeoutMs: 2e3, maxBytes: 1024 });
+  const modern = probe.code === 0 && !probe.timedOut && !probe.error && cliAtLeast(probe.stdout.trim(), 1, 5, 22);
+  const result = await runner(modern ? ["usage", "--json"] : usageArgs, env);
   if (result.error !== void 0) {
     return { ok: false, message: "agy /usage failed: could not start agy." };
   }
@@ -783,11 +793,12 @@ function parseUsageOutput(stdout) {
         quota[id] = { disabled: true };
         continue;
       }
-      if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
+      if (reset !== void 0 && (typeof reset !== "string" || !Number.isFinite(Date.parse(reset)))) continue;
+      const timing = reset === void 0 ? {} : { reset_time: reset };
       if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
-        quota[id] = { remaining_fraction: fraction, reset_time: reset };
+        quota[id] = { remaining_fraction: fraction, ...timing };
       } else if (validQuotaAmount(amount)) {
-        quota[id] = { remaining_amount: amount, reset_time: reset };
+        quota[id] = { remaining_amount: amount, ...timing };
       }
     }
   }
@@ -1290,7 +1301,7 @@ function render(payload, opts) {
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width;
   const modelDisplay = payload.model?.display_name || payload.model?.id || "Gemini";
   const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
-  const ctxPct = contextPercent(payload.context_window);
+  const ctxPct = contextPercent(payload);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
   const rawTitle = opts.resolvedTitle !== void 0 ? opts.resolvedTitle : payload.conversation_title;
@@ -1358,11 +1369,11 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   if (config.showProgressBar) {
     ctx += `${progressBar(ctxPct, 10, config.color)} `;
   }
-  ctx += contextValue(config, payload.context_window, ctxPct);
+  ctx += contextValue(config, payload, ctxPct);
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
   if (visibleLen(line2) > width) {
     const usageNoBar = usageLabel(config, quota, false);
-    line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
+    line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
     if (visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
     }
@@ -1386,8 +1397,8 @@ ${line2}`;
 }
 function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, tokenMetrics, rawTitle) {
   const coloredBadge = colorize(modelSegment, colorBlue, config.color);
-  const ctx = `Ctx ${contextValue(config, payload.context_window, ctxPct)}`;
-  let tokens = tokenDetail(payload.context_window);
+  const ctx = `Ctx ${contextValue(config, payload, ctxPct)}`;
+  let tokens = tokenDetail(payload);
   if (tokens !== "" && config.contextValue === "percent") {
     tokens = colorize(tokens, colorMuted, config.color);
   } else {
@@ -1578,9 +1589,14 @@ function liveCachedBuckets(cache, now) {
     const amount = bucket.remaining_amount;
     const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
     const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
-    if (!fractionValid && !validQuotaAmount(amount) || !Number.isFinite(reset)) {
+    if (!fractionValid && !validQuotaAmount(amount)) continue;
+    if (bucket.reset_time === void 0) {
+      if (cacheIsFresh(cache, now)) {
+        live[key] = fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount };
+      }
       continue;
     }
+    if (!Number.isFinite(reset)) continue;
     const reading = { ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }, reset_time: bucket.reset_time };
     if (isUnsetResetTime(reset)) {
       if (remaining === 1 || !fractionValid && cacheIsFresh(cache, now)) {
@@ -1608,6 +1624,7 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
       merged[key] = fromCache;
       continue;
     }
+    if (fromCache.reset_time === void 0) continue;
     const percentages = payloadAmount === void 0 && cacheAmount === void 0;
     const payloadRemaining = payloadAmount ?? fromPayload.remaining_fraction ?? 1;
     const cacheRemaining = cacheAmount ?? fromCache.remaining_fraction ?? 1;
@@ -1655,14 +1672,15 @@ function absoluteReading(bucket) {
   return bucket && !Number.isFinite(bucket.remaining_fraction) && validQuotaAmount(bucket.remaining_amount) ? bucket.remaining_amount : void 0;
 }
 function cacheIsFresh(cache, now) {
-  if (!cache?.timestamp) {
+  if (typeof cache?.timestamp !== "string") {
     return false;
   }
   const cacheTime = new Date(cache.timestamp);
   if (Number.isNaN(cacheTime.getTime())) {
     return false;
   }
-  return now.getTime() - cacheTime.getTime() <= 5 * 60 * 1e3;
+  const age = now.getTime() - cacheTime.getTime();
+  return age >= 0 && age <= 5 * 60 * 1e3;
 }
 function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
   if (!officialQuota) {
@@ -1770,8 +1788,8 @@ function formatResetDuration(seconds) {
   }
   return `${formatInt(minutes)}m`;
 }
-function contextValue(config, ctx, pct) {
-  const tokens = tokenDetail(ctx);
+function contextValue(config, payload, pct) {
+  const tokens = tokenDetail(payload);
   switch (config.contextValue) {
     case "tokens":
       if (tokens !== "") {
@@ -1786,7 +1804,14 @@ function contextValue(config, ctx, pct) {
   }
   return `${formatInt(pct)}%`;
 }
-function contextPercent(ctx) {
+function compactionPercent(payload) {
+  const pct = payload.context_window?.used_percentage;
+  return typeof pct === "number" && pct >= 0 && pct <= 100 && cliAtLeast(payload.version, 1, 5, 30) ? Math.round(pct) : void 0;
+}
+function contextPercent(payload) {
+  const effective = compactionPercent(payload);
+  if (effective !== void 0) return effective;
+  const ctx = payload.context_window;
   const inputTokens = ctx?.total_input_tokens ?? 0;
   const windowSize = ctx?.context_window_size ?? 0;
   if (Number.isFinite(inputTokens) && Number.isFinite(windowSize) && inputTokens > 0 && windowSize > 0) {
@@ -1824,13 +1849,15 @@ function usageBar(config, usagePct, width = 8) {
   const fillPct = config.usageValue === "remaining" ? 100 - usagePct : usagePct;
   return progressBarWithColor(fillPct, usagePct, width, config.color);
 }
-function tokenDetail(ctx) {
+function tokenDetail(payload) {
+  const ctx = payload.context_window;
   const total = ctx?.total_input_tokens;
   const windowSize = ctx?.context_window_size ?? 0;
   if (typeof total !== "number" || total <= 0 || windowSize <= 0) {
     return "";
   }
-  return `(${formatTokens(total)}/${formatTokens(windowSize)})`;
+  const suffix = compactionPercent(payload) === void 0 ? "" : " raw";
+  return `(${formatTokens(total)}/${formatTokens(windowSize)}${suffix})`;
 }
 function formatTokens(n) {
   if (n >= 999500) {

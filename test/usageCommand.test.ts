@@ -403,3 +403,49 @@ test("runAgy sweeps stale scratch directories before it runs", async t => {
   assert.equal(result.code, 0);
   assert.equal(fs.existsSync(stale), false);
 });
+
+test("usage keeps readings without a reset but never invents missing quota or accepts malformed times", () => {
+  const output = JSON.stringify({ command: { data: { groups: [{ buckets: [
+    { id: "3p-weekly", remaining_fraction: 1 },
+    { id: "3p-5h", remaining_fraction: 0 },
+    { id: "gemini-weekly", remaining_amount: 12.5 },
+    { id: "missing" }, { id: "invalid", remaining_fraction: 1, reset_time: "bad" },
+    { id: "null", remaining_fraction: 1, reset_time: null }
+  ] }] } } });
+  assert.deepEqual(parseUsageOutput(output), {
+    "3p-weekly": { remaining_fraction: 1 }, "3p-5h": { remaining_fraction: 0 },
+    "gemini-weekly": { remaining_amount: 12.5 }
+  });
+});
+
+test("probe PATH agy locally, then use only one quota command, including on failure", async () => {
+  for (const [version, modern] of [["1.5.22", true], ["1.5.30", true], ["1.6.0", true], ["1.5.21", false], ["1.5.3", false], ["unknown", false]] as const) {
+    for (const code of [0, 1]) {
+      const calls: string[][] = [];
+      const outcome = await queryUsage(async (args, env) => {
+        calls.push(args);
+        assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+        assert.equal(env.AGY_HUD_NESTED, "1");
+        if (args[0] === "--version") return { code: 0, stdout: version + "\n", timedOut: false };
+        return { code, stdout: code ? "sensitive" : usageJson(), timedOut: false };
+      });
+      assert.deepEqual(calls, [["--version"], modern ? ["usage", "--json"] : usageArgs]);
+      assert.equal(outcome.ok, code === 0);
+    }
+  }
+});
+
+test("a bounded, failed version check still allows one legacy read", async () => {
+  const calls: string[][] = [];
+  const outcome = await queryUsage(async (args, _env, options) => {
+    calls.push(args);
+    if (args[0] === "--version") {
+      assert.equal(options?.timeoutMs, 2000);
+      assert.equal(options.maxBytes, 1024);
+      return { code: null, stdout: "1.5.30", timedOut: true };
+    }
+    return { code: 0, stdout: usageJson(), timedOut: false };
+  });
+  assert.deepEqual(calls, [["--version"], usageArgs]);
+  assert.equal(outcome.ok, true);
+});

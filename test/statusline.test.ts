@@ -1375,3 +1375,37 @@ test("malformed non-string cache timestamp never crashes rendering, and negative
     assert.doesNotMatch(out, /Reset|↻|\d\d:\d\d/);
   }
 });
+
+test("CLI 1.5.30+ follows the auto-compaction percentage, keeping the raw token denominator explicit", () => {
+  const show = (version: string | undefined, used_percentage: number | undefined, multiline = true, contextValue = "both") =>
+    render({
+      version, terminal_width: 170,
+      context_window: { total_input_tokens: 400_000, context_window_size: 1_000_000, used_percentage }
+    }, { config: { ...defaultConfig(), multiline, contextValue, color: false } });
+  assert.match(show("1.5.30", 50), /Context █████░░░░░ 50% \(400k\/1M raw\)/);
+  assert.match(show("1.6.0", 0), /Context ░░░░░░░░░░ 0%/);
+  assert.match(show("2.0.0", 49.6, false, "percent"), /Ctx 50%\s+\(400k\/1M raw\)/);
+  assert.match(show("1.5.30", 50, false, "tokens"), /Ctx 400k\/1M raw/);
+  for (const v of ["1.5.29", "1.5.9", undefined, "unknown"]) {
+    assert.match(show(v, 50), /40% \(400k\/1M\)/);
+  }
+  for (const pct of [undefined, NaN, -1, 101]) {
+    assert.match(show("1.5.30", pct), /40% \(400k\/1M\)/);
+  }
+});
+
+test("buckets without reset are fresh-only gap fillers, never a replacement for live readings", () => {
+  const now = new Date("2026-12-13T22:00:00Z");
+  const view = (age: number | null, quota?: Payload["quota"]) => render({
+    model: { display_name: "Claude Sonnet" }, quota, terminal_width: 170
+  }, {
+    config: { ...defaultConfig(), showProgressBar: false, color: false }, now,
+    quota: { timestamp: age === null ? undefined : new Date(+now - age).toISOString(), models: {}, source: "usage",
+      quota: { "3p-5h": { remaining_fraction: 0.15 }, "3p-weekly": { remaining_amount: 0 } } }
+  });
+  assert.match(view(5_000), /Usage 15% \|  0 left$/);
+  for (const age of [300_001, -1, null]) assert.doesNotMatch(view(age), /Usage/);
+  assert.match(view(0, { "3p-5h": { remaining_fraction: 0.6 }, "3p-weekly": { disabled: true } }), /Usage 60% left$/);
+  assert.match(view(0, { "3p-5h": { remaining_fraction: 0.6, reset_time: "2026-12-13T23:00:00Z", reset_in_seconds: 3600 } }), /Usage 60% .*0 left$/);
+  assert.doesNotMatch(view(0, { "3p-5h": { disabled: true }, "3p-weekly": { disabled: true } }), /Usage/);
+});

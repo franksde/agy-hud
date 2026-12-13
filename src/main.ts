@@ -818,7 +818,7 @@ function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
 // no run at all while a failure backoff is pending.
 const usageActiveFloorMs = 60 * 1000;
 const usageIdleFloorMs = 5 * 60 * 1000;
-// Longer than the slowest refresh: a loopback probe on the first refusal, then the 45 s /usage run.
+// Longer than the slowest refresh: loopback discovery, a 2 s version check and the 45 s quota run.
 const usageLockStaleMs = 120 * 1000;
 
 interface RefreshFlags {

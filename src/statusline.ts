@@ -1,3 +1,4 @@
+import { cliAtLeast } from "./cliVersion";
 import { Config } from "./config";
 import { truncateColumns, visibleLen } from "./ansi";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent, validQuotaAmount } from "./quota";
@@ -164,7 +165,7 @@ export function render(payload: Payload, opts: RenderOptions): string {
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width!;
   const modelDisplay = payload.model?.display_name || payload.model?.id || "Gemini";
   const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
-  const ctxPct = contextPercent(payload.context_window);
+  const ctxPct = contextPercent(payload);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? new Date());
   const rawTitle = opts.resolvedTitle !== undefined ? opts.resolvedTitle : payload.conversation_title;
@@ -237,12 +238,12 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   if (config.showProgressBar) {
     ctx += `${progressBar(ctxPct, 10, config.color)} `;
   }
-  ctx += contextValue(config, payload.context_window, ctxPct);
+  ctx += contextValue(config, payload, ctxPct);
 
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
   if (visibleLen(line2) > width) {
     const usageNoBar = usageLabel(config, quota, false);
-    line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
+    line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
     if (visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
     }
@@ -264,8 +265,8 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
 
 function renderSingleLine(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
   const coloredBadge = colorize(modelSegment, colorBlue, config.color);
-  const ctx = `Ctx ${contextValue(config, payload.context_window, ctxPct)}`;
-  let tokens = tokenDetail(payload.context_window);
+  const ctx = `Ctx ${contextValue(config, payload, ctxPct)}`;
+  let tokens = tokenDetail(payload);
   if (tokens !== "" && config.contextValue === "percent") {
     tokens = colorize(tokens, colorMuted, config.color);
   } else {
@@ -491,9 +492,16 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
     const amount = bucket.remaining_amount;
     const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
     const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
-    if ((!fractionValid && !validQuotaAmount(amount)) || !Number.isFinite(reset)) {
+    if (!fractionValid && !validQuotaAmount(amount)) continue;
+    // A missing reset (observed on 1.5.30) is not a sentinel or a malformed timestamp.
+    // Without a window boundary the sample can only fill gaps for five minutes.
+    if (bucket.reset_time === undefined) {
+      if (cacheIsFresh(cache, now)) {
+        live[key] = fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount };
+      }
       continue;
     }
+    if (!Number.isFinite(reset)) continue;
     const reading = { ...(fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }), reset_time: bucket.reset_time };
     if (isUnsetResetTime(reset)) {
       if (remaining === 1 || (!fractionValid && cacheIsFresh(cache, now))) {
@@ -542,6 +550,8 @@ function mergeQuotaBuckets(
       merged[key] = fromCache;
       continue;
     }
+    // A reading with no known window cannot correct a live payload.
+    if (fromCache.reset_time === undefined) continue;
     const percentages = payloadAmount === undefined && cacheAmount === undefined;
     const payloadRemaining = payloadAmount ?? fromPayload.remaining_fraction ?? 1;
     const cacheRemaining = cacheAmount ?? fromCache.remaining_fraction ?? 1;
@@ -603,14 +613,15 @@ function absoluteReading(bucket: OfficialQuotaBucket | undefined): number | unde
 }
 
 function cacheIsFresh(cache: Cache | null | undefined, now: Date): boolean {
-  if (!cache?.timestamp) {
+  if (typeof cache?.timestamp !== "string") {
     return false;
   }
   const cacheTime = new Date(cache.timestamp);
   if (Number.isNaN(cacheTime.getTime())) {
     return false;
   }
-  return now.getTime() - cacheTime.getTime() <= 5 * 60 * 1000;
+  const age = now.getTime() - cacheTime.getTime();
+  return age >= 0 && age <= 5 * 60 * 1000;
 }
 
 // `plan` is the reading that decides which buckets apply to the model; it defaults to the buckets read.
@@ -741,8 +752,8 @@ function formatResetDuration(seconds: number): string {
   return `${formatInt(minutes)}m`;
 }
 
-function contextValue(config: Config, ctx: Payload["context_window"], pct: number): string {
-  const tokens = tokenDetail(ctx);
+function contextValue(config: Config, payload: Payload, pct: number): string {
+  const tokens = tokenDetail(payload);
   switch (config.contextValue) {
     case "tokens":
       if (tokens !== "") {
@@ -758,7 +769,18 @@ function contextValue(config: Config, ctx: Payload["context_window"], pct: numbe
   return `${formatInt(pct)}%`;
 }
 
-function contextPercent(ctx: Payload["context_window"]): number {
+// Since 1.5.30 the percentage uses the session's auto-compaction ceiling, while
+// context_window_size remains the raw model capacity. Older percentages included volatile output.
+function compactionPercent(payload: Payload): number | undefined {
+  const pct = payload.context_window?.used_percentage;
+  return typeof pct === "number" && pct >= 0 && pct <= 100 && cliAtLeast(payload.version, 1, 5, 30)
+    ? Math.round(pct) : undefined;
+}
+
+function contextPercent(payload: Payload): number {
+  const effective = compactionPercent(payload);
+  if (effective !== undefined) return effective;
+  const ctx = payload.context_window;
   const inputTokens = ctx?.total_input_tokens ?? 0;
   const windowSize = ctx?.context_window_size ?? 0;
   if (Number.isFinite(inputTokens) && Number.isFinite(windowSize) && inputTokens > 0 && windowSize > 0) {
@@ -803,13 +825,15 @@ function usageBar(config: Config, usagePct: number, width = 8): string {
   return progressBarWithColor(fillPct, usagePct, width, config.color);
 }
 
-function tokenDetail(ctx: Payload["context_window"]): string {
+function tokenDetail(payload: Payload): string {
+  const ctx = payload.context_window;
   const total = ctx?.total_input_tokens;
   const windowSize = ctx?.context_window_size ?? 0;
   if (typeof total !== "number" || total <= 0 || windowSize <= 0) {
     return "";
   }
-  return `(${formatTokens(total)}/${formatTokens(windowSize)})`;
+  const suffix = compactionPercent(payload) === undefined ? "" : " raw";
+  return `(${formatTokens(total)}/${formatTokens(windowSize)}${suffix})`;
 }
 
 function formatTokens(n: number): string {
