@@ -519,13 +519,12 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
 // with no reset_time of its own, only when the cache's query-start timestamp falls between the ended
 // window's reset_time and now). A consumed payload with only a sentinel reset_time and no live
 // countdown yields to a cached bucket that has a valid future reset_time. When both readings are
-// live and consumed (< 1) and the payload's reset_time is more than 60 s later than the cache's
-// (e.g. after a mid-window server reset), the payload wins; a cache with a later reset_time and
-// higher remaining fraction never raises a live payload, because the shared /usage cache carries no
-// account identity across account switches. Otherwise two live readings are the same window, and the
-// lower remainder wins. Absolute amounts follow the same rules, except that a live payload amount
-// stands against a cached amount with no valid reset. A live amount and a live percentage cannot be
-// compared, so there the payload stands.
+// live and consumed (< 1) and their reset_times differ by more than 60 s in either direction (e.g.
+// after a mid-window server reset or an account switch where the shared /usage cache belongs to
+// another account), the payload wins, because the shared cache carries no account identity.
+// Otherwise two live readings are the same window, and the lower remainder wins. Absolute amounts
+// follow the same rules, except that a live payload amount stands against a cached amount with no
+// valid reset. A live amount and a live percentage cannot be compared, so there the payload stands.
 function mergeQuotaBuckets(
   official: Record<string, OfficialQuotaBucket>,
   cached: Record<string, OfficialQuotaBucket>,
@@ -586,9 +585,11 @@ function mergeQuotaBuckets(
       continue;
     }
 
-    // An amount does not tell whether its window is consumed, so the later window wins on its reset alone.
+    // Consumed windows have a fixed reset_time, and amounts do not tell whether their window is
+    // consumed; if the two live readings' resets diverge beyond clock skew in either direction,
+    // they are different windows (or different accounts), so the active payload stands.
     const bothConsumed = !percentages || (payloadRemaining < 1 && cacheRemaining < 1);
-    if (bothConsumed && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
+    if (bothConsumed && payloadHasReset && cacheHasReset && Math.abs(payloadReset - cacheReset) > windowResetDriftMs) {
       continue;
     }
 
