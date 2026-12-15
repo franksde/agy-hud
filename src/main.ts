@@ -3,12 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { defaultConfig, loadFromPaths, Config } from "./config";
+import { defaultConfig, loadFromPaths, stripBom, Config } from "./config";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
 import { branch as gitBranch } from "./gitinfo";
-import { Payload, render } from "./statusline";
+import { OrchestratorConfig, Payload, render } from "./statusline";
 import {
   clearCustomTitle,
   getCustomTitle,
@@ -44,6 +44,46 @@ export interface SummaryRenderDeps {
   brainDir?: string;
   homedir?: string;
   envTitle?: string;
+}
+
+const maxSettingsBytes = 256 * 1024;
+
+function readOrchestratorSettings(homedir?: string): OrchestratorConfig | undefined {
+  const home = homedir ?? os.homedir();
+  if (!home) {
+    return undefined;
+  }
+  const settingsPath = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+  let raw: string;
+  try {
+    const stat = fs.statSync(settingsPath);
+    if (!stat.isFile() || stat.size > maxSettingsBytes) {
+      return undefined;
+    }
+    raw = fs.readFileSync(settingsPath, "utf8");
+  } catch {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripBom(raw));
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return undefined;
+  }
+  const orch = (parsed as Record<string, unknown>).orchestrator;
+  if (!orch || typeof orch !== "object") {
+    return undefined;
+  }
+  const rec = orch as Record<string, unknown>;
+  const planner = typeof rec.planner === "string" ? rec.planner.trim() : "";
+  const executor = typeof rec.executor === "string" ? rec.executor.trim() : "";
+  if (planner === "" && executor === "") {
+    return undefined;
+  }
+  return { planner, executor };
 }
 
 export function renderStatusline(
@@ -102,13 +142,18 @@ export function renderStatusline(
       source: cfg.titleSource
     });
   }
+  const sessionModel = payload.model?.display_name || payload.model?.id || "";
+  const orchestrator = /orchestrator/i.test(sessionModel)
+    ? readOrchestratorSettings(summaryDeps.homedir)
+    : undefined;
   try {
     return render(payload, {
       config: cfg,
       quota: cache,
       tokenMetrics,
       gitBranch: branch,
-      resolvedTitle
+      resolvedTitle,
+      orchestrator
     });
   } catch {
     return "agy-hud";
