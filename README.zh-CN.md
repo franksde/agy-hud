@@ -143,6 +143,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 | `color` | `true` | 启用 ANSI 终端着色。 |
 | `context_value` | `"percent"` | 设置上下文显示格式为 `percent`、`tokens` 或 `both`。 |
 | `usage_value` | `"remaining"` | 设置配额显示方式为 `remaining` 或 `percent`。 |
+| `show_quota_labels` | `false` | 空间允许时在配额窗口前显示短标签（`5h`、`7d`）。 |
 | `show_tokens` | `false` | 添加一行显示当前上下文的构成。 |
 | `show_token_speed` | `false` | 显示最近一次有输出的回复的首 token 延迟，以及该模型最近一次可用的生成速度。 |
 | `debug` | `false` | 输出调试信息,日常使用保持关闭。 |

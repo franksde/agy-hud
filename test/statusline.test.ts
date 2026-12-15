@@ -1375,3 +1375,84 @@ test("malformed non-string cache timestamp never crashes rendering, and negative
     assert.doesNotMatch(out, /Reset|↻|\d\d:\d\d/);
   }
 });
+
+test("show_quota_labels prefixes 5h and 7d labels in dual, single, and single-line layouts and degrades cleanly", () => {
+  const now = new Date("2026-06-15T03:52:00Z");
+  const dualQuota = {
+    "gemini-5h": { remaining_fraction: 0.82, reset_time: fiveHourReset, reset_in_seconds: 6720 },
+    "gemini-weekly": { remaining_fraction: 0.99, reset_time: weeklyReset, reset_in_seconds: 421200 }
+  };
+
+  // Default remains unchanged (no 5h / 7d prefixes).
+  const defaultOut = render({ ...fixturePayload(), terminal_width: 150, quota: dualQuota }, {
+    config: { ...defaultConfig(), color: false, showIcons: false },
+    now
+  }).split("\n")[1];
+  assert.doesNotMatch(defaultOut, /\b5h\b|\b7d\b/);
+
+  // Enabled in multiline layout with bars.
+  const labeledConfig = { ...defaultConfig(), color: false, showIcons: false, showQuotaLabels: true };
+  const dualWithBars = render({ ...fixturePayload(), terminal_width: 150, quota: dualQuota }, {
+    config: labeledConfig,
+    now
+  }).split("\n")[1];
+  assert.match(dualWithBars, /Usage 5h [█░]{10} 82% \(1h 52m\) \| 7d [█░]{10} 99% \(4d 21h\)$/);
+
+  // Enabled in multiline layout without progress bars.
+  const dualNoBars = render({ ...fixturePayload(), terminal_width: 150, quota: dualQuota }, {
+    config: { ...labeledConfig, showProgressBar: false },
+    now
+  }).split("\n")[1];
+  assert.match(dualNoBars, /Usage 5h 82% \(1h 52m\) \| 7d 99% \(4d 21h\)$/);
+
+  // Single weekly-only window gets the 7d prefix; legacy unlabeled cache omits prefix cleanly.
+  const singleWeekly = render({ ...fixturePayload(), terminal_width: 150, quota: { "gemini-weekly": dualQuota["gemini-weekly"] } }, {
+    config: { ...labeledConfig, showProgressBar: false },
+    now
+  }).split("\n")[1];
+  assert.match(singleWeekly, /Usage 7d 99% left Reset 4d 21h$/);
+
+  const legacyCache: Cache = {
+    timestamp: now.toISOString(),
+    models: { "Gemini 3.5 Flash (Medium)": { remainingFraction: 0.7, resetTime: fiveHourReset } }
+  };
+  const legacyLine = render({ ...fixturePayload(), terminal_width: 150 }, {
+    config: { ...labeledConfig, showProgressBar: false },
+    quota: legacyCache,
+    now
+  }).split("\n")[1];
+  assert.match(legacyLine, /Usage 70% left/);
+  assert.doesNotMatch(legacyLine, /Usage\s{2,}/);
+
+  // Single-line layout includes 5h / 7d when it fits and drops labels before dropping Usage.
+  const singleWide = render({ ...fixturePayload(), terminal_width: 160, quota: dualQuota }, {
+    config: { ...labeledConfig, multiline: false },
+    now
+  });
+  assert.match(singleWide, /Usage 5h 82% \(1h 52m\) \| 7d 99% \(4d 21h\)/);
+
+  // Width degradation in multiline drops window labels before dropping progress bars.
+  const fullWidth = visibleLen(dualWithBars);
+  const droppedLabelsKeepBars = render({ ...fixturePayload(), terminal_width: fullWidth - 1, quota: dualQuota }, {
+    config: labeledConfig,
+    now
+  }).split("\n")[1];
+  assert.ok(visibleLen(droppedLabelsKeepBars) <= fullWidth - 1);
+  assert.match(droppedLabelsKeepBars, /[█░]{10}/);
+  assert.doesNotMatch(droppedLabelsKeepBars, /\b5h\b|\b7d\b/);
+
+  // Width degradation in single-line drops window labels before dropping Usage.
+  const noTokenPayload = { ...fixturePayload(), context_window: { used_percentage: 12 }, quota: dualQuota };
+  const singleCompactNoLabels = render({ ...noTokenPayload, terminal_width: 160 }, {
+    config: { ...defaultConfig(), color: false, showIcons: false, multiline: false, showProgressBar: false, showCost: false },
+    now
+  });
+  const boundaryWidth = visibleLen(singleCompactNoLabels);
+  const singleDegraded = render({ ...noTokenPayload, terminal_width: boundaryWidth }, {
+    config: { ...labeledConfig, multiline: false, showProgressBar: false, showCost: false },
+    now
+  });
+  assert.ok(visibleLen(singleDegraded) <= boundaryWidth);
+  assert.match(singleDegraded, /Usage 82% \(1h 52m\) \|  99% \(4d 21h\)/);
+  assert.doesNotMatch(singleDegraded, /\b5h\b|\b7d\b/);
+});
