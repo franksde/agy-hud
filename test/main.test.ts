@@ -76,7 +76,7 @@ function writeCache(cachePath: string, remainingFraction: number, ageMs: number)
     models: {
       "Gemini 3.5 Flash (High)": {
         remainingFraction,
-        resetTime: "2026-05-20T08:00:00Z"
+        resetTime: new Date(Date.now() + 3600000).toISOString()
       }
     }
   }), "utf8");
@@ -1061,7 +1061,7 @@ test("statusline renders refreshed quota on the same idle transition", async () 
     models: {
       "Claude Opus 4.6 (Thinking)": {
         remainingFraction: 0.29,
-        resetTime: "2026-06-27T09:48:56Z"
+        resetTime: new Date(Date.now() + 3600000).toISOString()
       }
     }
   }), "utf8");
@@ -1085,7 +1085,7 @@ test("statusline renders refreshed quota on the same idle transition", async () 
       quota: {
         "3p-5h": {
           remaining_fraction: 0.29,
-          reset_time: "2026-06-27T09:48:56Z"
+          reset_time: new Date(Date.now() + 3600000).toISOString()
         }
       }
     });
@@ -1102,7 +1102,7 @@ test("statusline renders refreshed quota on the same idle transition", async () 
           models: {
             "Claude Opus 4.6 (Thinking)": {
               remainingFraction: 0.03,
-              resetTime: "2026-06-27T09:48:56Z"
+              resetTime: new Date(Date.now() + 3600000).toISOString()
             }
           }
         }), "utf8");
@@ -2408,4 +2408,71 @@ test("pruning auth-rejected.d removes stale .tmp-* files older than 1 hour while
   assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21"], rejected, usageOk)).code, 0);
   assert.equal(fs.existsSync(staleTmp), false, "stale .tmp-* older than 1 hour must be swept");
   assert.equal(fs.existsSync(freshTmp), true, "fresh .tmp-* must not be touched");
+});
+
+test("future cache timestamps cannot postpone discovery or either usage gate", async () => {
+  assert.equal(quotaCacheNeedsRefresh({ timestamp: new Date(Date.now() + 3600000).toISOString(), models: {} }), true);
+  assert.equal(await usageModeSpawns("idle", "idle", -3600000), true);
+  const f = homeFixture();
+  writeUsageCache(f.writePath, -3600000);
+  fs.writeFileSync(f.writePath + ".lock", "owner");
+  const result = await runQuotaRefresh(f, ["--background", "--cli-version", "1.5.31", "--lock-token", "owner"], rejected);
+  assert.equal(result.calls.usage, 1);
+});
+
+test("first discovery in a second CLI version respects the active fallback lock", async () => {
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  writeAuthRejected(f, "1.5.30");
+  await runStatuslineInHome(f, versionedPayload("1.5.30", "working"));
+  const lock = f.writePath + ".lock";
+  const owner = fs.readFileSync(lock, "utf8");
+  for (const age of [6100, 31000]) {
+    const when = new Date(Date.now() - age);
+    fs.utimesSync(lock, when, when);
+    writeRefreshState(f.writePath, "working");
+    await runStatuslineInHome(f, versionedPayload("1.5.31", "idle"));
+    assert.equal(fs.readFileSync(lock, "utf8"), owner);
+  }
+});
+
+test("a late usage result cannot overwrite a successor's cache or release its lock", async () => {
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  const lock = f.writePath + ".lock";
+  fs.writeFileSync(lock, "old");
+  await runInHome(f, () => runCli(["quota", "refresh", "--background", "--cli-version", "1.5.30", "--lock-token", "old"], {
+    stdout: () => {}, stderr: () => {}, refreshQuota: async () => rejected,
+    usageQuota: async () => {
+      fs.writeFileSync(lock, "new");
+      fs.writeFileSync(f.writePath, '{"models":{},"quota":{}}');
+      return usageOk;
+    }
+  }));
+  assert.equal(fs.readFileSync(f.writePath, "utf8"), '{"models":{},"quota":{}}');
+  assert.equal(fs.readFileSync(lock, "utf8"), "new");
+});
+
+test("a stale-lock contender cannot displace a fresh owner after observing the old lock", async t => {
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  writeAuthRejected(f, "1.5.31");
+  const lock = f.writePath + ".lock";
+  fs.writeFileSync(lock, "old");
+  const then = new Date(Date.now() - 180000);
+  fs.utimesSync(lock, then, then);
+  const stat = fs.statSync;
+  let replaced = false;
+  t.mock.method(fs, "statSync", (name: string, options: fs.StatOptions) => {
+    const result = stat(name, options);
+    if (name === lock && !replaced) {
+      replaced = true;
+      fs.unlinkSync(lock);
+      fs.writeFileSync(lock, "successor");
+    }
+    return result;
+  });
+  await runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
+  assert.equal(replaced, true);
+  assert.equal(fs.readFileSync(lock, "utf8"), "successor");
 });

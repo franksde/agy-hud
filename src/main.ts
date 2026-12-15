@@ -472,6 +472,10 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
             // started before a window ended can never look like a post-reset snapshot.
             const startedAt = new Date();
             const outcome = await (deps.usageQuota ?? (() => queryUsage()))();
+            if (flags.background && !ownsUsageLock(lockPath, flags.lockToken)) {
+              stderr("[quota_probe] Discarded stale quota result after lock takeover.\n");
+              return 2;
+            }
             result = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
             recordUsageOutcome(cachePath, cliVersion, result.ok);
           }
@@ -493,7 +497,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         // Only the refresh the lock was taken for may release it. After a stale-lock takeover the lock
         // belongs to a newer refresh, and a manual refresh never holds it at all.
         try {
-          if (flags.lockToken !== "" && fs.readFileSync(lockPath, "utf8") === flags.lockToken) {
+          if (ownsUsageLock(lockPath, flags.lockToken)) {
             fs.unlinkSync(lockPath);
           }
         } catch {
@@ -766,28 +770,13 @@ function triggerBackgroundRefreshIfNeeded(
     // background trigger: if another version keeps the shared quota cache fresh, loopback recovery
     // for this version waits until its own /usage run is due, which is acceptable because displayed
     // quota is already fresh.
-    if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now) && takeUsageLock(lockPath, lockToken, now)) {
-      spawnQuotaRefresh(cliVersion, lockToken);
-    }
+    if (!usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now)) return;
+  } else if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
     return;
   }
-  if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
-    return;
-  }
-
-  try {
-    if (fs.existsSync(lockPath)) {
-      const stat = fs.statSync(lockPath);
-      const minLockMs = activityRefresh ? 5 * 1000 : 30 * 1000;
-      if (now.getTime() - stat.mtimeMs < minLockMs) {
-        return;
-      }
-    }
-    fs.writeFileSync(lockPath, lockToken, { encoding: "utf8", mode: 0o600 });
-    spawnQuotaRefresh(cliVersion, lockToken);
-  } catch {
-    // ignore
-  }
+  // Discovery can fall through to the same slow quota command as a known refusal.
+  // Both paths must own the same exclusive lock for the whole background run.
+  if (takeUsageLock(lockPath, lockToken, now)) spawnQuotaRefresh(cliVersion, lockToken);
 }
 
 function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
@@ -844,18 +833,17 @@ function refreshFlags(args: string[]): RefreshFlags {
   return flags;
 }
 
-// The child's own check before it starts agy. It must still own the lock: on the first refusal of a
-// version the loopback path's lock is not exclusive, so two children can get here, and only the one
-// whose token is in the lock may run /usage. Then a pending backoff, or a /usage cache younger than
-// the active floor, also skips it.
-function usageSkipReason(cachePath: string, cliVersion: string, lockPath: string, lockToken: string, now: Date): RefreshResult | null {
-  let owner = "";
+function ownsUsageLock(lockPath: string, token: string): boolean {
   try {
-    owner = fs.readFileSync(lockPath, "utf8");
+    return token !== "" && fs.readFileSync(lockPath, "utf8") === token;
   } catch {
-    // No lock at all: this refresh does not own one.
+    return false;
   }
-  if (lockToken === "" || owner !== lockToken) {
+}
+
+// Check again in the child because launch may have been delayed.
+function usageSkipReason(cachePath: string, cliVersion: string, lockPath: string, lockToken: string, now: Date): RefreshResult | null {
+  if (!ownsUsageLock(lockPath, lockToken)) {
     return { ok: false, message: "Skipped agy /usage: this refresh does not hold the lock." };
   }
   const retryAt = Date.parse(readRejectionMarker(cachePath, cliVersion)?.usageRetryAt ?? "");
@@ -864,7 +852,7 @@ function usageSkipReason(cachePath: string, cliVersion: string, lockPath: string
   }
   const [cache, ok] = loadQuota(cachePath);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
-  if (ok && cache?.source === "usage" && Number.isFinite(cacheTime) && now.getTime() - cacheTime < usageActiveFloorMs) {
+  if (ok && cache?.source === "usage" && cacheTime <= now.getTime() && now.getTime() - cacheTime < usageActiveFloorMs) {
     return { ok: true, message: "Skipped agy /usage: the cached quota is fresh." };
   }
   return null;
@@ -887,12 +875,32 @@ function usageRefreshDue(
   const active = isActive(agentState) || isActive(prevAgentState);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
   const age = Number.isFinite(cacheTime) ? now.getTime() - cacheTime : Infinity;
-  return age > (active ? usageActiveFloorMs : usageIdleFloorMs);
+  return age < 0 || age > (active ? usageActiveFloorMs : usageIdleFloorMs);
 }
 
-// One /usage run at a time across every session. The lock holds the owner's token and is taken with
-// an exclusive create. One older than the slowest refresh belongs to a refresh that died; it is moved
-// aside under a unique name before retrying, so two status lines racing for it cannot both win.
+// Serialize stale removal separately. Otherwise two contenders can observe the
+// same old mtime and the slower one can rename the winner's newly created lock.
+function removeStaleLock(lockPath: string, now: Date): boolean {
+  const guard = lockPath + ".reaping";
+  const stale = (name: string) => now.getTime() - fs.statSync(name).mtimeMs > usageLockStaleMs;
+  if (!stale(lockPath)) return false;
+  try {
+    fs.mkdirSync(guard, { mode: 0o700 });
+  } catch (error) {
+    // A process can die while holding this short-lived guard. Only remove an
+    // empty, abandoned directory and leave acquisition for the next redraw.
+    if ((error as NodeJS.ErrnoException).code === "EEXIST" && stale(guard)) fs.rmdirSync(guard);
+    return false;
+  }
+  try {
+    if (!stale(lockPath)) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } finally {
+    fs.rmdirSync(guard);
+  }
+}
+
 function takeUsageLock(lockPath: string, token: string, now: Date): boolean {
   try {
     fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -908,12 +916,7 @@ function takeUsageLock(lockPath: string, token: string, now: Date): boolean {
         return false;
       }
       try {
-        if (now.getTime() - fs.statSync(lockPath).mtimeMs <= usageLockStaleMs) {
-          return false;
-        }
-        const aside = `${lockPath}.stale-${token}`;
-        fs.renameSync(lockPath, aside);
-        fs.rmSync(aside, { force: true });
+        if (attempt !== 0 || !removeStaleLock(lockPath, now)) return false;
       } catch (takeoverError) {
         // Someone else moved the stale lock first: try the exclusive create once more.
         if ((takeoverError as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -950,7 +953,7 @@ export function quotaCacheNeedsRefresh(cache: Cache | null, now: Date = new Date
   }
   try {
     const cacheTime = new Date(cache.timestamp);
-    if (Number.isNaN(cacheTime.getTime())) {
+    if (Number.isNaN(cacheTime.getTime()) || cacheTime > now) {
       return true;
     }
     const interval = cacheLooksUntouched(cache) ? untouchedQuotaRefreshMs : consumedQuotaRefreshMs;

@@ -438,13 +438,13 @@ function quotaInfo(cache: Cache | null | undefined, modelDisplay: string, offici
     // nothing about Argon, so then the cache is all there is.
     const merged = mergeQuotaBuckets(officialQuota ?? {}, cachedBuckets, now, cache?.timestamp);
     const plan = officialQuota && geminiPlanKeys.some(key => Object.prototype.hasOwnProperty.call(officialQuota, key)) ? officialQuota : merged;
-    const mergedInfo = officialQuotaInfo(merged, modelDisplay, plan);
+    const mergedInfo = officialQuotaInfo(merged, modelDisplay, now, plan);
     if (mergedInfo !== null) {
       return mergedInfo;
     }
   }
-  const cacheInfo = cacheQuotaInfo(cache, modelDisplay);
-  const official = officialQuotaInfo(officialQuota, modelDisplay);
+  const cacheInfo = cacheQuotaInfo(cache, modelDisplay, now);
+  const official = officialQuotaInfo(officialQuota, modelDisplay, now);
   if (official !== null) {
     const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota).some(({ key, label }) =>
       label === "5h" && officialQuota[key]?.disabled === true);
@@ -459,11 +459,13 @@ function quotaInfo(cache: Cache | null | undefined, modelDisplay: string, offici
   return noQuota();
 }
 
-function cacheQuotaInfo(cache: Cache | null | undefined, modelDisplay: string): QuotaDisplay | null {
+function cacheQuotaInfo(cache: Cache | null | undefined, modelDisplay: string, now: Date): QuotaDisplay | null {
   const [quota, ok] = matchModel(cache, modelDisplay);
   if (!ok || quota === null) {
     return null;
   }
+  const deadline = typeof quota.resetTime === "string" ? Date.parse(quota.resetTime) : NaN;
+  if (!(deadline > now.getTime() || (isUnsetResetTime(deadline) && quota.remainingFraction === 1))) return null;
   const usagePct = quotaUsagePercent(quota);
   const reset = usagePct > 0 ? formatResetClock(quota.resetTime) : "";
   return quotaDisplay([{ label: "", usagePct, reset }]);
@@ -493,14 +495,8 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
     const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
     const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
     if (!fractionValid && !validQuotaAmount(amount)) continue;
-    // A missing reset (observed on 1.5.30) is not a sentinel or a malformed timestamp.
-    // Without a window boundary the sample can only fill gaps for five minutes.
-    if (bucket.reset_time === undefined) {
-      if (cacheIsFresh(cache, now)) {
-        live[key] = fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount };
-      }
-      continue;
-    }
+    // The shared cache has no account identity. An undated reading cannot even
+    // establish the window it belongs to. Only use such readings from this session.
     if (!Number.isFinite(reset)) continue;
     const reading = { ...(fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }), reset_time: bucket.reset_time };
     if (isUnsetResetTime(reset)) {
@@ -550,8 +546,6 @@ function mergeQuotaBuckets(
       merged[key] = fromCache;
       continue;
     }
-    // A reading with no known window cannot correct a live payload.
-    if (fromCache.reset_time === undefined) continue;
     const percentages = payloadAmount === undefined && cacheAmount === undefined;
     const payloadRemaining = payloadAmount ?? fromPayload.remaining_fraction ?? 1;
     const cacheRemaining = cacheAmount ?? fromCache.remaining_fraction ?? 1;
@@ -628,6 +622,7 @@ function cacheIsFresh(cache: Cache | null | undefined, now: Date): boolean {
 function officialQuotaInfo(
   officialQuota: Record<string, OfficialQuotaBucket> | undefined,
   modelDisplay: string,
+  now: Date,
   plan: Record<string, OfficialQuotaBucket> | undefined = officialQuota
 ): QuotaDisplay | null {
   if (!officialQuota) {
@@ -643,6 +638,10 @@ function officialQuotaInfo(
     sawKnownBucket = true;
     const bucket = officialQuota[key];
     if (!bucket || bucket.disabled === true) continue;
+    // Filter after merging so a valid successor can replace an ended window.
+    // The relative countdown can be left over from the CLI's previous fetch.
+    const deadline = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : NaN;
+    if (deadline > 0 && deadline <= now.getTime()) continue;
     if (Number.isFinite(bucket.remaining_fraction)) {
       const usagePct = quotaUsagePercent({
         remainingFraction: bucket.remaining_fraction ?? 1,
