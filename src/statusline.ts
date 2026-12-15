@@ -74,12 +74,18 @@ interface QuotaDisplay {
   windows: QuotaWindowDisplay[];
 }
 
+export interface OrchestratorConfig {
+  planner?: string;
+  executor?: string;
+}
+
 export interface RenderOptions {
   config: Config;
   quota?: Cache | null;
   tokenMetrics?: TokenMetrics | null;
   gitBranch?: string;
   resolvedTitle?: string;
+  orchestrator?: OrchestratorConfig | null;
   now?: Date;
 }
 
@@ -160,23 +166,223 @@ function renderCost(cost: Payload["cost"], config: Config): string {
   return colorize(`${cost?.estimated === true ? "~" : ""}${formatCost(usd)}`, colorCyan, config.color);
 }
 
+interface RoleModelSpec {
+  short: string;
+  family: string;
+  effort?: string;
+}
+
+interface OrchestratorRoles {
+  fullBadge: string;
+  compactBadge: string;
+  plannerSpec: RoleModelSpec | null;
+  executorSpec: RoleModelSpec | null;
+  plannerFamily: string;
+  executorFamily: string;
+}
+
+function isOrchestratorSession(modelDisplay: string, modelId?: string): boolean {
+  return /orchestrator/i.test(modelDisplay) || /orchestrator/i.test(modelId ?? "");
+}
+
+function defaultOrchestratorPreset(modelDisplay: string, modelId?: string): { plannerFamily: string; executorFamily: string } | null {
+  const fromDisplay = modelDisplay.match(/orchestrator\s*\(([^)]+)\)/i);
+  if (fromDisplay) {
+    const family = sanitizeTitleText(fromDisplay[1]).trim();
+    if (family !== "" && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(family)) {
+      return { plannerFamily: family, executorFamily: "Hydrogen" };
+    }
+  }
+  const id = (modelId ?? "").trim().toLowerCase();
+  if (id === "gemini-pro-orchestrator") {
+    return { plannerFamily: "Carbon", executorFamily: "Hydrogen" };
+  }
+  const fromId = id.match(/^gemini-pro-orchestrator-([a-z0-9]+)$/);
+  if (fromId) {
+    return { plannerFamily: title(fromId[1]), executorFamily: "Hydrogen" };
+  }
+  return null;
+}
+
+function extractFamily(base: string): string {
+  const trimmed = base.trim();
+  const gemini4 = trimmed.match(/^4\s+(.+)$/);
+  return gemini4 ? gemini4[1].trim() : trimmed;
+}
+
+function parseRoleModelSpec(raw: string | undefined): RoleModelSpec | null {
+  if (typeof raw !== "string" || /[\x00-\x1f\x7f]/.test(raw)) return null;
+  let candidate = raw.trim();
+  if (candidate === "") return null;
+
+  if (/^gemini-api:\/\//i.test(candidate)) {
+    const uriMatch = candidate.match(/^gemini-api:\/\/[^?#\s]+\/models\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/i);
+    if (!uriMatch) return null;
+    candidate = uriMatch[1];
+  }
+
+  // Only accept plain model labels or IDs; never print paths, URLs, emails, or arbitrary text.
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/.test(candidate)) {
+    return null;
+  }
+
+  if (/^[a-z0-9][a-z0-9._-]*$/i.test(candidate) && candidate.includes("-")) {
+    let parts = candidate.split("-").filter(Boolean);
+    if (parts.length > 1 && /^(?:gemini|claude)$/i.test(parts[0])) {
+      parts = parts.slice(1);
+    }
+    let effort: string | undefined;
+    if (parts.length > 1) {
+      const tail = parts[parts.length - 1].toLowerCase();
+      const mapped = tail === "med" ? "Med" : effortLabels.get(tail);
+      if (mapped !== undefined) {
+        effort = mapped;
+        parts = parts.slice(0, -1);
+      }
+    }
+    const words: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const cur = parts[i].toLowerCase();
+      if (cur === "gpt" && parts[i + 1]?.toLowerCase() === "oss") {
+        words.push("GPT-OSS");
+        i += 1;
+        continue;
+      }
+      if (/^[0-9.]+$/.test(parts[i])) {
+        words.push(parts[i]);
+      } else if (cur === "gpt" || cur === "oss") {
+        words.push(cur.toUpperCase());
+      } else {
+        words.push(title(parts[i]));
+      }
+    }
+    const base = words.join(" ").trim();
+    if (base === "") return null;
+    const short = effort ? `${base} ${effort}` : base;
+    return { short, family: extractFamily(base), effort };
+  }
+
+  const short = shortModelName(candidate);
+  if (short === "") return null;
+  const effortMatch = short.match(/^(.*?)\s+(Low|Med|High|XHigh|Max)$/);
+  const base = effortMatch ? effortMatch[1].trim() : short;
+  const effort = effortMatch ? effortMatch[2] : undefined;
+  return { short, family: extractFamily(base), effort };
+}
+
+function compactFamilyName(family: string): string {
+  return /^hydrogen$/i.test(family.trim()) ? "Hydro" : family.trim();
+}
+
+function boundOrchBadge(badge: string): string {
+  return visibleLen(badge) <= 22 ? badge : `${truncateColumns(badge, 20)}…)`;
+}
+
+function boundCompactOrchBadge(badge: string): string {
+  return visibleLen(badge) <= 18 ? badge : `${truncateColumns(badge, 15)}...`;
+}
+
+function resolveOrchestratorRoles(modelDisplay: string, modelId: string | undefined, cfg?: OrchestratorConfig | null): OrchestratorRoles {
+  const plannerSpec = parseRoleModelSpec(cfg?.planner);
+  const executorSpec = parseRoleModelSpec(cfg?.executor);
+  const preset = defaultOrchestratorPreset(modelDisplay, modelId);
+  const plannerFamily = plannerSpec?.family || preset?.plannerFamily || "";
+  const executorFamily = executorSpec?.family || preset?.executorFamily || "";
+
+  let fullBadge = "Orch";
+  if (plannerFamily !== "" || executorFamily !== "") {
+    if (plannerFamily !== "" && executorFamily !== "" && plannerFamily.toLowerCase() === executorFamily.toLowerCase()) {
+      const fam = compactFamilyName(plannerFamily);
+      if (plannerSpec?.effort && executorSpec?.effort && plannerSpec.effort !== executorSpec.effort) {
+        fullBadge = boundOrchBadge(`Orch (${fam} ${plannerSpec.effort}/${executorSpec.effort})`);
+      } else {
+        fullBadge = boundOrchBadge(`Orch (${fam})`);
+      }
+    } else {
+      const p = compactFamilyName(plannerFamily || "?");
+      const e = compactFamilyName(executorFamily || "Hydrogen");
+      fullBadge = boundOrchBadge(`Orch (${p}/${e})`);
+    }
+  }
+
+  const compactBadge = plannerFamily !== ""
+    ? boundCompactOrchBadge(`Orch ${compactFamilyName(plannerFamily)}`)
+    : "Orch";
+
+  return { fullBadge, compactBadge, plannerSpec, executorSpec, plannerFamily, executorFamily };
+}
+
+function resolveSubmodelLabels(answeredModel: string, roles: OrchestratorRoles | null): { fullLabel: string; arrowLabel: string; plainLabel: string } {
+  const answered = parseRoleModelSpec(answeredModel);
+  const plainLabel = answered?.short || shortModelName(answeredModel);
+  let role: "Plan" | "Exec" | null = null;
+  if (roles && answered) {
+    if (roles.plannerSpec && roles.executorSpec) {
+      const ansShort = answered.short.toLowerCase();
+      const matchesPlan = ansShort === roles.plannerSpec.short.toLowerCase();
+      const matchesExec = ansShort === roles.executorSpec.short.toLowerCase();
+      if (matchesPlan && !matchesExec) {
+        role = "Plan";
+      } else if (matchesExec && !matchesPlan) {
+        role = "Exec";
+      } else if (
+        !matchesPlan &&
+        !matchesExec &&
+        roles.plannerFamily !== "" &&
+        roles.executorFamily !== "" &&
+        roles.plannerFamily.toLowerCase() !== roles.executorFamily.toLowerCase()
+      ) {
+        if (answered.family.toLowerCase() === roles.plannerFamily.toLowerCase()) {
+          role = "Plan";
+        } else if (answered.family.toLowerCase() === roles.executorFamily.toLowerCase()) {
+          role = "Exec";
+        }
+      }
+    } else if (
+      roles.plannerFamily !== "" &&
+      roles.executorFamily !== "" &&
+      roles.plannerFamily.toLowerCase() !== roles.executorFamily.toLowerCase()
+    ) {
+      if (answered.family.toLowerCase() === roles.plannerFamily.toLowerCase()) {
+        role = "Plan";
+      } else if (answered.family.toLowerCase() === roles.executorFamily.toLowerCase()) {
+        role = "Exec";
+      }
+    }
+  }
+  const arrowLabel = `↳ ${plainLabel}`;
+  const fullLabel = role ? `↳ ${role} · ${plainLabel}` : arrowLabel;
+  return { fullLabel, arrowLabel, plainLabel };
+}
+
 export function render(payload: Payload, opts: RenderOptions): string {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width!;
   const modelDisplay = payload.model?.display_name || payload.model?.id || "Gemini";
-  const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
+  const isOrch = isOrchestratorSession(modelDisplay, payload.model?.id);
+  const orchRoles = isOrch ? resolveOrchestratorRoles(modelDisplay, payload.model?.id, opts.orchestrator) : null;
+  const modeSuffix = renderMode(payload.cycle_mode, config);
+  const compactModelSegment = renderModelSegment(
+    orchRoles ? orchRoles.compactBadge : shortModelName(modelDisplay, payload.model?.effort),
+    payload.plan_tier ?? "",
+    config
+  ) + modeSuffix;
+  const fullModelSegment = orchRoles && orchRoles.fullBadge !== orchRoles.compactBadge
+    ? renderModelSegment(orchRoles.fullBadge, payload.plan_tier ?? "", config) + modeSuffix
+    : compactModelSegment;
   const ctxPct = contextPercent(payload);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? new Date());
   const rawTitle = opts.resolvedTitle !== undefined ? opts.resolvedTitle : payload.conversation_title;
   if (config.multiline) {
-    return renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle);
+    return renderMultiline(payload, config, width, compactModelSegment, fullModelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle, orchRoles);
   }
-  return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
+  return renderSingleLine(payload, config, width, compactModelSegment, fullModelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
 }
 
-function renderMultiline(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, branch: string, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
-  const modelPart = colorize(modelSegment, colorBlue, config.color);
+function renderMultiline(payload: Payload, config: Config, width: number, compactModelSegment: string, fullModelSegment: string, ctxPct: number, quota: QuotaDisplay, branch: string, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown, orchRoles: OrchestratorRoles | null): string {
+  const modelPart = colorize(compactModelSegment, colorBlue, config.color);
+  const fullModelPart = fullModelSegment !== compactModelSegment ? colorize(fullModelSegment, colorBlue, config.color) : modelPart;
   const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, " ", "") + path.basename(payload.cwd), colorYellow, config.color) : "";
   const gitPart = config.showGitBranch && branch !== "" ? colorize(renderGitSegment(branch, config), colorMagenta, config.color) : "";
   const line1Parts = [modelPart, cwdPart, gitPart].filter(Boolean);
@@ -232,6 +438,14 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
       line1 = modelPart;
     }
   }
+  // The expanded Orchestrator pair badge only uses spare columns, never
+  // displacing title, cost, cwd, or branch on narrower terminals.
+  if (fullModelPart !== modelPart && line1.startsWith(modelPart)) {
+    const upgraded = fullModelPart + line1.slice(modelPart.length);
+    if (visibleLen(upgraded) <= width) {
+      line1 = upgraded;
+    }
+  }
   line1 = fit(line1, width);
 
   let ctx = "Context ";
@@ -269,12 +483,13 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
     line2 = `${formatInt(ctxPct)}%`;
   }
   line2 = fit(line2, width);
-  const line3 = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "");
+  const line3 = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "", orchRoles);
   return line3 !== "" ? `${line1}\n${line2}\n${line3}` : `${line1}\n${line2}`;
 }
 
-function renderSingleLine(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
-  const coloredBadge = colorize(modelSegment, colorBlue, config.color);
+function renderSingleLine(payload: Payload, config: Config, width: number, compactModelSegment: string, fullModelSegment: string, ctxPct: number, quota: QuotaDisplay, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
+  const coloredBadge = colorize(compactModelSegment, colorBlue, config.color);
+  const fullColoredBadge = fullModelSegment !== compactModelSegment ? colorize(fullModelSegment, colorBlue, config.color) : coloredBadge;
   const ctx = `Ctx ${contextValue(config, payload, ctxPct)}`;
   let tokens = tokenDetail(payload);
   if (tokens !== "" && config.contextValue === "percent") {
@@ -282,18 +497,34 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
   } else {
     tokens = "";
   }
-  // Choose the normal layout first. Labels may use spare columns, never
-  // columns reserved for the title, bar, token details or countdowns.
+  // Choose the normal layout first. Labels and expanded Orchestrator pairs may use spare columns,
+  // never columns reserved for the title, bar, token details, speed, or countdowns.
   const usage = colorize(usageLabel(config, quota, false, false), colorMuted, config.color);
   const fitUsage = (parts: string[]): string | null => {
-    const line = join(...parts);
+    let line = join(...parts);
     if (visibleLen(line) > width) return null;
-    if (!config.showQuotaLabels || !usage) return line;
-    const index = parts.indexOf(usage);
-    if (index < 0) return line;
-    parts[index] = colorize(usageLabel(config, quota, false), colorMuted, config.color);
-    const labeled = join(...parts);
-    return visibleLen(labeled) <= width ? labeled : line;
+    const next = [...parts];
+    if (config.showQuotaLabels && usage) {
+      const index = next.indexOf(usage);
+      if (index >= 0) {
+        const candidateParts = [...next];
+        candidateParts[index] = colorize(usageLabel(config, quota, false), colorMuted, config.color);
+        const labeled = join(...candidateParts);
+        if (visibleLen(labeled) <= width) {
+          next[index] = candidateParts[index];
+          line = labeled;
+        }
+      }
+    }
+    if (fullColoredBadge !== coloredBadge && next[0] === coloredBadge) {
+      const candidateParts = [...next];
+      candidateParts[0] = fullColoredBadge;
+      const expanded = join(...candidateParts);
+      if (visibleLen(expanded) <= width) {
+        line = expanded;
+      }
+    }
+    return line;
   };
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
@@ -367,14 +598,22 @@ function hitColor(pct: number): string {
 }
 
 // Speed comes last so its changing width never shifts the other fields.
-function renderTokenLine(metrics: TokenMetrics | null, config: Config, width: number, sessionModel: string): string {
+function renderTokenLine(metrics: TokenMetrics | null, config: Config, width: number, sessionModel: string, orchRoles: OrchestratorRoles | null): string {
   const { full, short, bare, ttft, speed } = tokenParts(metrics, config);
   const line = joinHeader(full, ttft, speed);
   // An Orchestrator alternates two models with their own caches, so its numbers jump at each switch.
-  const label = line !== "" && config.showModel && metrics?.model && /orchestrator/i.test(sessionModel)
-    ? colorize(shortModelName(metrics.model), colorBlue, config.color) : "";
+  const subLabels = line !== "" && config.showModel && metrics?.model && (orchRoles !== null || /orchestrator/i.test(sessionModel))
+    ? resolveSubmodelLabels(metrics.model, orchRoles)
+    : null;
+  const fullLabel = subLabels ? colorize(subLabels.fullLabel, colorBlue, config.color) : "";
+  const arrowLabel = subLabels && subLabels.arrowLabel !== subLabels.fullLabel
+    ? colorize(subLabels.arrowLabel, colorBlue, config.color)
+    : "";
+  const plainLabel = subLabels ? colorize(subLabels.plainLabel, colorBlue, config.color) : "";
   const candidates = [
-    joinHeader(label, line),
+    fullLabel !== "" ? joinHeader(fullLabel, line) : "",
+    arrowLabel !== "" ? joinHeader(arrowLabel, line) : "",
+    plainLabel !== "" ? joinHeader(plainLabel, line) : "",
     line,
     joinHeader(short, ttft, speed),
     joinHeader(short, speed),
