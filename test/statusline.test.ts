@@ -1630,3 +1630,19 @@ test("multiline labels yield to token detail and both countdowns after bars disa
     assert.equal(actual, expected);
   }
 });
+
+test("single-line labels preserve token details with used percentages and absolute balances", () => {
+  const config = { ...defaultConfig(), multiline: false, color: false, showIcons: false,
+    showTokens: true, showTokenSpeed: true, usageValue: "percent" };
+  const tokenMetrics = { inputTokens: 90000, outputTokens: 10000, cacheHitRatio: 0.96, tokensPerSecond: 104 };
+  const payload = { ...fixturePayload(), quota: {
+    "gemini-5h": { remaining_fraction: 0.82, reset_in_seconds: 6720 },
+    "gemini-weekly": { remaining_amount: 12.5, reset_in_seconds: 421200 }
+  } };
+  const show = (width: number, showQuotaLabels: boolean) => render(
+    { ...payload, terminal_width: width }, { config: { ...config, showQuotaLabels }, tokenMetrics });
+  const full = show(200, false);
+  assert.match(full, /Tokens 100k \(96% hit\).*104 tok\/s/);
+  assert.equal(show(visibleLen(full), true), full);
+  assert.match(show(200, true), /Usage 5h 18% \(1h 52m\) \| 7d 12\.5 left \(4d 21h\).*104 tok\/s/);
+});
