@@ -1293,6 +1293,53 @@ test("a live consumed payload with a materially later reset_time beats a stale c
   assert.match(pastBoundary, /Usage \S+ 90% left/);
 });
 
+test("a live consumed cache with a materially later reset_time never lowers a live payload across accounts", () => {
+  const now = "2026-12-15T03:43:00Z";
+  const cacheTime = "2026-12-15T03:39:08Z";
+
+  // Mirror of account-switch safety: cache belongs to another account whose 5h reset is 108 s later
+  // with a lower remaining fraction (50% vs 96%) and whose weekly window is 24 h earlier (79% vs 99%).
+  // Neither window may bleed from the stale cache into the active account's live payload.
+  const dual = bucketRender(
+    {
+      "gemini-5h": { remaining_fraction: 0.9571, reset_time: "2026-12-15T04:06:29Z", reset_in_seconds: 1409 },
+      "gemini-weekly": { remaining_fraction: 0.9893, reset_time: "2026-12-21T23:06:29Z", reset_in_seconds: 588209 }
+    },
+    {
+      "gemini-5h": { remaining_fraction: 0.5035, reset_time: "2026-12-15T04:08:17Z" },
+      "gemini-weekly": { remaining_fraction: 0.7865, reset_time: "2026-12-20T23:05:15Z" }
+    },
+    now,
+    cacheTime
+  );
+  assert.match(dual, /96% \(↻ 23m\)/);
+  assert.match(dual, /99% \(↻ 6d 19h\)/);
+  assert.doesNotMatch(dual, /50%|79%/);
+
+  // Exact 60 s drift boundary in the reverse direction: +60 s stays same-window (lower cache wins);
+  // +61 s treats cache as a different window and keeps the live payload.
+  const atReverseBoundary = bucketRender(
+    { "gemini-5h": { remaining_fraction: 0.9, reset_time: fiveHourReset, reset_in_seconds: 16163 } },
+    { "gemini-5h": { remaining_fraction: 0.5, reset_time: "2026-06-15T08:22:23Z" } }
+  );
+  assert.match(atReverseBoundary, /Usage \S+ 50% left/);
+
+  const pastReverseBoundary = bucketRender(
+    { "gemini-5h": { remaining_fraction: 0.9, reset_time: fiveHourReset, reset_in_seconds: 16163 } },
+    { "gemini-5h": { remaining_fraction: 0.5, reset_time: "2026-06-15T08:22:24Z" } }
+  );
+  assert.match(pastReverseBoundary, /Usage \S+ 90% left/);
+  assert.doesNotMatch(pastReverseBoundary, /50%/);
+
+  // Absolute amounts follow the same symmetric drift rule.
+  const absLaterCache = bucketRender(
+    { "gemini-5h": { remaining_amount: 100, reset_time: fiveHourReset, reset_in_seconds: 16163 } },
+    { "gemini-5h": { remaining_amount: 20, reset_time: "2026-06-15T08:22:24Z" } }
+  );
+  assert.match(absLaterCache, /Usage 100 left/);
+  assert.doesNotMatch(absLaterCache, /20 left/);
+});
+
 test("epoch-0 and Go zero reset_time on a consumed payload never render fake clock times and yield to a live cache", () => {
   for (const sentinel of ["1970-01-01T00:00:00Z", "0001-01-01T00:00:00Z"]) {
     const payload = fixturePayload();

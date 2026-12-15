@@ -1642,7 +1642,7 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
       continue;
     }
     const bothConsumed = !percentages || payloadRemaining < 1 && cacheRemaining < 1;
-    if (bothConsumed && payloadHasReset && cacheHasReset && payloadReset - cacheReset > windowResetDriftMs) {
+    if (bothConsumed && payloadHasReset && cacheHasReset && Math.abs(payloadReset - cacheReset) > windowResetDriftMs) {
       continue;
     }
     if (cacheRemaining <= payloadRemaining) {
