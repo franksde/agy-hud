@@ -22,7 +22,7 @@ import {
 import { collectTokenMetrics, SqliteModule, TokenMetrics } from "./tokenMetrics";
 import { DoctorDeps, collectDoctorReport, formatDoctorReport } from "./doctor";
 
-export const version = "0.1.22";
+export const version = "0.1.23";
 export const sameFrameRefreshBudgetMs = 2000;
 // Antigravity CLI can leave the status line's stdin open after the payload, or never write one
 // (antigravity-cli#698), and kills a status line that has not exited within its timeout. So the
@@ -429,7 +429,15 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
       const lockPath = cachePath + ".lock";
       const flags = refreshFlags(args.slice(2));
       const cliVersion = flags.cliVersion;
+      const commit = <T>(save: () => T): T => {
+        if (!flags.background) return save();
+        return withLockGuard(lockPath, () => {
+          if (!ownsUsageLock(lockPath, flags.lockToken)) throw new Error("Quota refresh lost its lock.");
+          return save();
+        });
+      };
       try {
+        if (flags.background && !ownsUsageLock(lockPath, flags.lockToken)) return 2;
         // Loopback first, as it is cheaper. Only an auth refusal or a total lsof discovery failure
         // (timeout, ENOENT, signal kill on every candidate) records a marker and falls back to
         // /usage; fresh normal no-ports, ps failures, and same-frame cancellations stay off /usage.
@@ -446,7 +454,9 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         let resetWarning: string | null = null;
         if (existingMarker === null || reprobingExpiredDiscovery) {
           try {
-            result = await (deps.refreshQuota ?? refreshQuota)(cachePath);
+            result = deps.refreshQuota
+              ? await deps.refreshQuota(cachePath)
+              : await refreshQuota(cachePath, undefined, undefined, commit);
           } catch (error) {
             if (!reprobingExpiredDiscovery) {
               throw error;
@@ -456,7 +466,8 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
               message: `Loopback quota refresh threw: ${error instanceof Error ? error.message : String(error)}`
             };
           }
-          resetWarning = recordAuthRejection(cachePath, result, cliVersion, reprobingExpiredDiscovery);
+          const probeResult = result;
+          resetWarning = commit(() => recordAuthRejection(cachePath, probeResult, cliVersion, reprobingExpiredDiscovery));
         }
         // A background refresh needs the CLI version to key the backoff on, and paces /usage itself as
         // well, so a refresh reaching it by any route (the loopback path, a lock takeover) cannot run
@@ -471,9 +482,15 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
             // Stamp the cache with the query start time rather than completion time, so a run that
             // started before a window ended can never look like a post-reset snapshot.
             const startedAt = new Date();
+            // Many candidates can consume most of the lease before the CLI runs.
+            // Renew under the ownership check, leaving a full lease for both commands.
+            if (flags.background) commit(() => fs.utimesSync(lockPath, startedAt, startedAt));
             const outcome = await (deps.usageQuota ?? (() => queryUsage()))();
-            result = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
-            recordUsageOutcome(cachePath, cliVersion, result.ok);
+            result = commit(() => {
+              const saved = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
+              recordUsageOutcome(cachePath, cliVersion, saved.ok);
+              return saved;
+            });
           }
         }
         // Loopback is only skipped for a known version, which always reaches /usage above.
@@ -493,8 +510,10 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         // Only the refresh the lock was taken for may release it. After a stale-lock takeover the lock
         // belongs to a newer refresh, and a manual refresh never holds it at all.
         try {
-          if (flags.lockToken !== "" && fs.readFileSync(lockPath, "utf8") === flags.lockToken) {
-            fs.unlinkSync(lockPath);
+          if (ownsUsageLock(lockPath, flags.lockToken)) {
+            withLockGuard(lockPath, () => {
+              if (ownsUsageLock(lockPath, flags.lockToken)) fs.unlinkSync(lockPath);
+            });
           }
         } catch {
           // ignore
@@ -766,28 +785,13 @@ function triggerBackgroundRefreshIfNeeded(
     // background trigger: if another version keeps the shared quota cache fresh, loopback recovery
     // for this version waits until its own /usage run is due, which is acceptable because displayed
     // quota is already fresh.
-    if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now) && takeUsageLock(lockPath, lockToken, now)) {
-      spawnQuotaRefresh(cliVersion, lockToken);
-    }
+    if (!usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now)) return;
+  } else if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
     return;
   }
-  if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
-    return;
-  }
-
-  try {
-    if (fs.existsSync(lockPath)) {
-      const stat = fs.statSync(lockPath);
-      const minLockMs = activityRefresh ? 5 * 1000 : 30 * 1000;
-      if (now.getTime() - stat.mtimeMs < minLockMs) {
-        return;
-      }
-    }
-    fs.writeFileSync(lockPath, lockToken, { encoding: "utf8", mode: 0o600 });
-    spawnQuotaRefresh(cliVersion, lockToken);
-  } catch {
-    // ignore
-  }
+  // Discovery can fall through to the same slow quota command as a known refusal.
+  // Both paths must own the same exclusive lock for the whole background run.
+  if (takeUsageLock(lockPath, lockToken, now)) spawnQuotaRefresh(cliVersion, lockToken);
 }
 
 function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
@@ -818,7 +822,7 @@ function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
 // no run at all while a failure backoff is pending.
 const usageActiveFloorMs = 60 * 1000;
 const usageIdleFloorMs = 5 * 60 * 1000;
-// Longer than the slowest refresh: a loopback probe on the first refusal, then the 45 s /usage run.
+// Renewed after discovery, before the 2 s version check and 45 s quota run.
 const usageLockStaleMs = 120 * 1000;
 
 interface RefreshFlags {
@@ -844,18 +848,17 @@ function refreshFlags(args: string[]): RefreshFlags {
   return flags;
 }
 
-// The child's own check before it starts agy. It must still own the lock: on the first refusal of a
-// version the loopback path's lock is not exclusive, so two children can get here, and only the one
-// whose token is in the lock may run /usage. Then a pending backoff, or a /usage cache younger than
-// the active floor, also skips it.
-function usageSkipReason(cachePath: string, cliVersion: string, lockPath: string, lockToken: string, now: Date): RefreshResult | null {
-  let owner = "";
+function ownsUsageLock(lockPath: string, token: string): boolean {
   try {
-    owner = fs.readFileSync(lockPath, "utf8");
+    return token !== "" && fs.readFileSync(lockPath, "utf8") === token;
   } catch {
-    // No lock at all: this refresh does not own one.
+    return false;
   }
-  if (lockToken === "" || owner !== lockToken) {
+}
+
+// Check again in the child because launch may have been delayed.
+function usageSkipReason(cachePath: string, cliVersion: string, lockPath: string, lockToken: string, now: Date): RefreshResult | null {
+  if (!ownsUsageLock(lockPath, lockToken)) {
     return { ok: false, message: "Skipped agy /usage: this refresh does not hold the lock." };
   }
   const retryAt = Date.parse(readRejectionMarker(cachePath, cliVersion)?.usageRetryAt ?? "");
@@ -864,7 +867,7 @@ function usageSkipReason(cachePath: string, cliVersion: string, lockPath: string
   }
   const [cache, ok] = loadQuota(cachePath);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
-  if (ok && cache?.source === "usage" && Number.isFinite(cacheTime) && now.getTime() - cacheTime < usageActiveFloorMs) {
+  if (ok && cache?.source === "usage" && cacheTime <= now.getTime() && now.getTime() - cacheTime < usageActiveFloorMs) {
     return { ok: true, message: "Skipped agy /usage: the cached quota is fresh." };
   }
   return null;
@@ -887,42 +890,50 @@ function usageRefreshDue(
   const active = isActive(agentState) || isActive(prevAgentState);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
   const age = Number.isFinite(cacheTime) ? now.getTime() - cacheTime : Infinity;
-  return age > (active ? usageActiveFloorMs : usageIdleFloorMs);
+  return age < 0 || age > (active ? usageActiveFloorMs : usageIdleFloorMs);
 }
 
-// One /usage run at a time across every session. The lock holds the owner's token and is taken with
-// an exclusive create. One older than the slowest refresh belongs to a refresh that died; it is moved
-// aside under a unique name before retrying, so two status lines racing for it cannot both win.
+function staleLock(name: string, now: Date): boolean {
+  // Account for large clock rollbacks while tolerating small filesystem skew.
+  return Math.abs(now.getTime() - fs.statSync(name).mtimeMs) > usageLockStaleMs;
+}
+
+// Only synchronous file operations run under this guard. Creation, takeover,
+// publication and release must all cooperate: a check alone cannot protect the
+// gap between checking a token and removing the file or publishing a result.
+function withLockGuard<T>(lockPath: string, action: () => T): T {
+  const guard = lockPath + ".reaping";
+  try {
+    fs.mkdirSync(guard, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST" && staleLock(guard, new Date())) {
+      fs.rmdirSync(guard);
+    }
+    throw error;
+  }
+  try {
+    return action();
+  } finally {
+    fs.rmdirSync(guard);
+  }
+}
+
 function takeUsageLock(lockPath: string, token: string, now: Date): boolean {
   try {
     fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+    // Avoid competing with a live owner's short commit or release section.
+    if (fs.existsSync(lockPath) && !staleLock(lockPath, now)) return false;
+    return withLockGuard(lockPath, () => {
+      if (fs.existsSync(lockPath)) {
+        if (!staleLock(lockPath, new Date())) return false;
+        fs.unlinkSync(lockPath);
+      }
+      fs.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      return true;
+    });
   } catch {
     return false;
   }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      fs.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 0o600 });
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        return false;
-      }
-      try {
-        if (now.getTime() - fs.statSync(lockPath).mtimeMs <= usageLockStaleMs) {
-          return false;
-        }
-        const aside = `${lockPath}.stale-${token}`;
-        fs.renameSync(lockPath, aside);
-        fs.rmSync(aside, { force: true });
-      } catch (takeoverError) {
-        // Someone else moved the stale lock first: try the exclusive create once more.
-        if ((takeoverError as NodeJS.ErrnoException).code !== "ENOENT") {
-          return false;
-        }
-      }
-    }
-  }
-  return false;
 }
 
 function saveUsageCache(cachePath: string, quota: Record<string, CachedQuotaBucket>, timestamp: Date = new Date()): RefreshResult {
@@ -950,7 +961,7 @@ export function quotaCacheNeedsRefresh(cache: Cache | null, now: Date = new Date
   }
   try {
     const cacheTime = new Date(cache.timestamp);
-    if (Number.isNaN(cacheTime.getTime())) {
+    if (Number.isNaN(cacheTime.getTime()) || cacheTime > now) {
       return true;
     }
     const interval = cacheLooksUntouched(cache) ? untouchedQuotaRefreshMs : consumedQuotaRefreshMs;

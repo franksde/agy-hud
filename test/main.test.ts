@@ -76,7 +76,7 @@ function writeCache(cachePath: string, remainingFraction: number, ageMs: number)
     models: {
       "Gemini 3.5 Flash (High)": {
         remainingFraction,
-        resetTime: "2026-05-20T08:00:00Z"
+        resetTime: new Date(Date.now() + 3600000).toISOString()
       }
     }
   }), "utf8");
@@ -1061,7 +1061,7 @@ test("statusline renders refreshed quota on the same idle transition", async () 
     models: {
       "Claude Opus 4.6 (Thinking)": {
         remainingFraction: 0.29,
-        resetTime: "2026-06-27T09:48:56Z"
+        resetTime: new Date(Date.now() + 3600000).toISOString()
       }
     }
   }), "utf8");
@@ -1085,7 +1085,7 @@ test("statusline renders refreshed quota on the same idle transition", async () 
       quota: {
         "3p-5h": {
           remaining_fraction: 0.29,
-          reset_time: "2026-06-27T09:48:56Z"
+          reset_time: new Date(Date.now() + 3600000).toISOString()
         }
       }
     });
@@ -1102,7 +1102,7 @@ test("statusline renders refreshed quota on the same idle transition", async () 
           models: {
             "Claude Opus 4.6 (Thinking)": {
               remainingFraction: 0.03,
-              resetTime: "2026-06-27T09:48:56Z"
+              resetTime: new Date(Date.now() + 3600000).toISOString()
             }
           }
         }), "utf8");
@@ -1546,7 +1546,9 @@ function writeUsageCache(cachePath: string, ageMs: number): void {
 
 test("a background refresh without a CLI version never falls back to /usage", async () => {
   const fixture = homeFixture();
-  const result = await runQuotaRefresh(fixture, ["--background"], rejected);
+  fs.mkdirSync(path.dirname(fixture.writePath), { recursive: true });
+  fs.writeFileSync(fixture.writePath + ".lock", "owner");
+  const result = await runQuotaRefresh(fixture, ["--background", "--lock-token", "owner"], rejected);
   assert.equal(result.code, 2);
   assert.deepEqual(result.calls, { loopback: 1, usage: 0 });
 });
@@ -1641,8 +1643,7 @@ test("a /usage success whose cache write fails still backs off", async () => {
   assert.equal(readMarker(fixture).usageFailures, 1);
 });
 
-// On the first refusal of a version, the loopback path's lock is not exclusive, so two background
-// children can both reach /usage. Only the one whose token is still in the lock may run it.
+// A child can start after its lock has already been taken over.
 test("a background refresh runs /usage only while it still owns the lock", async () => {
   const fixture = homeFixture();
   const lockPath = `${fixture.writePath}.lock`;
@@ -1651,11 +1652,11 @@ test("a background refresh runs /usage only while it still owns the lock", async
 
   fs.writeFileSync(lockPath, "token-b");
   const displaced = await runQuotaRefresh(fixture, args, rejected);
-  assert.deepEqual(displaced.calls, { loopback: 1, usage: 0 }, "a refresh whose lock was taken over must not run /usage");
+  assert.deepEqual(displaced.calls, { loopback: 0, usage: 0 }, "a refresh whose lock was taken over must not run /usage");
   assert.equal(fs.readFileSync(lockPath, "utf8"), "token-b", "and must leave the new owner's lock alone");
 
   fs.writeFileSync(lockPath, "token-a");
-  assert.deepEqual((await runQuotaRefresh(fixture, args, rejected)).calls, { loopback: 0, usage: 1 });
+  assert.deepEqual((await runQuotaRefresh(fixture, args, rejected)).calls, { loopback: 1, usage: 1 });
   assert.equal(fs.existsSync(lockPath), false);
 
   // The winner of a first refusal: no marker yet, so it probes loopback, is refused, still owns the
@@ -2043,11 +2044,11 @@ test("concurrent quota refreshes writing rejection markers do not overwrite each
 
   const entry = path.join(__dirname, "..", "src", "main.js");
   fs.mkdirSync(path.dirname(fixture.writePath), { recursive: true });
-  fs.writeFileSync(`${fixture.writePath}.lock`, "slot-1", "utf8");
+  // Race the marker writers directly. Only one background child can own the lock.
   const spawnChild = (ver: string, slot: string) => new Promise<number | null>((resolve, reject) => {
     const child = childProcess.spawn(
       process.execPath,
-      ["--require", preload, entry, "quota", "refresh", "--cli-version", ver, "--background", "--lock-token", `slot-${slot}`],
+      ["--require", preload, entry, "quota", "refresh", "--cli-version", ver],
       {
         env: {
           ...process.env,
@@ -2131,7 +2132,7 @@ test("three consecutive real statusline runs with expired discovery and lsof exi
     "fi"
   ].join("\n"));
   writeFakeExecutable(binDir, "lsof", `echo "$*" >> "${lsofLog}"\nexit 1`);
-  writeFakeExecutable(binDir, "agy", `echo "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
+  writeFakeExecutable(binDir, "agy", `if [ "$1" = "--version" ]; then echo 1.5.30; exit 0; fi\necho "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
 
   const dir = authRejectedDirPath(fixture);
   const v21File = authRejectedVersionPath(fixture, "1.5.21");
@@ -2169,6 +2170,8 @@ test("three consecutive real statusline runs with expired discovery and lsof exi
         await new Promise(resolve => setTimeout(resolve, 25));
       }
       assert.equal(countLines(agyLog), round, `round ${round} must run /usage`);
+      // The still-open 1.5.21 session has a newer binary on PATH.
+      assert.equal(fs.readFileSync(agyLog, "utf8").trim().split("\n").at(-1), "usage --json");
       assert.equal(countLines(lsofLog), 1, `round ${round}: lsof must run only once until the renewed 30m window expires`);
     }
     const updated = JSON.parse(fs.readFileSync(v21File, "utf8")) as { reason: string; rejectedAt: string; retryLoopbackAt?: string };
@@ -2245,7 +2248,7 @@ test("three consecutive real statusline runs when expired re-probe throws on unw
     "fi"
   ].join("\n"));
   writeFakeExecutable(binDir, "lsof", `echo "agy 4242 user 9u IPv4 0 TCP 127.0.0.1:${port} (LISTEN)"`);
-  writeFakeExecutable(binDir, "agy", `echo "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
+  writeFakeExecutable(binDir, "agy", `if [ "$1" = "--version" ]; then echo 1.5.21; exit 0; fi\necho "$*" >> "${agyLog}"\nprintf '%s' '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.55,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'`);
 
   // Seed an expired discovery entry for 1.5.21 through the real CLI path.
   await runInHome(fixture, () => runCli(["quota", "refresh", "--cli-version", "1.5.21"], {
@@ -2299,6 +2302,7 @@ test("three consecutive real statusline runs when expired re-probe throws on unw
     }
     assert.equal(httpRequests, 1, "loopback must only be probed once across 3 rounds when cache write throws");
     assert.equal(countLines(agyLog), 1, "round 1 must still enter /usage (which then backs off after 0400 write failure)");
+    assert.match(fs.readFileSync(agyLog, "utf8"), /^-p \/usage /);
     const updated = JSON.parse(fs.readFileSync(markerFile, "utf8")) as {
       reason?: string;
       retryLoopbackAt?: string;
@@ -2405,4 +2409,171 @@ test("pruning auth-rejected.d removes stale .tmp-* files older than 1 hour while
   assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.21"], rejected, usageOk)).code, 0);
   assert.equal(fs.existsSync(staleTmp), false, "stale .tmp-* older than 1 hour must be swept");
   assert.equal(fs.existsSync(freshTmp), true, "fresh .tmp-* must not be touched");
+});
+
+test("future cache timestamps cannot postpone discovery or either usage gate", async () => {
+  assert.equal(quotaCacheNeedsRefresh({ timestamp: new Date(Date.now() + 3600000).toISOString(), models: {} }), true);
+  assert.equal(await usageModeSpawns("idle", "idle", -3600000), true);
+  const f = homeFixture();
+  writeUsageCache(f.writePath, -3600000);
+  fs.writeFileSync(f.writePath + ".lock", "owner");
+  const result = await runQuotaRefresh(f, ["--background", "--cli-version", "1.5.31", "--lock-token", "owner"], rejected);
+  assert.equal(result.calls.usage, 1);
+});
+
+test("first discovery in a second CLI version respects the active fallback lock", async t => {
+  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  writeAuthRejected(f, "1.5.30");
+  await runStatuslineInHome(f, versionedPayload("1.5.30", "working"));
+  const lock = f.writePath + ".lock";
+  const owner = fs.readFileSync(lock, "utf8");
+  for (const age of [6100, 31000]) {
+    const when = new Date(Date.now() - age);
+    fs.utimesSync(lock, when, when);
+    writeRefreshState(f.writePath, "working");
+    const probes = await runIdleTransition(f, versionedPayload("1.5.31", "idle"), { ok: false, message: "no ports" });
+    assert.equal(probes, 1);
+    assert.equal(fs.existsSync(authRejectedVersionPath(f, "1.5.31")), false);
+    assert.equal(calls.filter(call => call.args.includes("--background")).length, 1);
+    assert.equal(fs.readFileSync(lock, "utf8"), owner);
+  }
+});
+
+test("a late usage result cannot overwrite a successor's cache or release its lock", async () => {
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  const lock = f.writePath + ".lock";
+  fs.writeFileSync(lock, "old");
+  await runInHome(f, () => runCli(["quota", "refresh", "--background", "--cli-version", "1.5.30", "--lock-token", "old"], {
+    stdout: () => {}, stderr: () => {}, refreshQuota: async () => rejected,
+    usageQuota: async () => {
+      fs.writeFileSync(lock, "new");
+      fs.writeFileSync(f.writePath, '{"models":{},"quota":{}}');
+      return usageOk;
+    }
+  }));
+  assert.equal(fs.readFileSync(f.writePath, "utf8"), '{"models":{},"quota":{}}');
+  assert.equal(fs.readFileSync(lock, "utf8"), "new");
+});
+
+test("a stale-lock contender cannot displace a fresh owner after observing the old lock", async t => {
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  writeAuthRejected(f, "1.5.31");
+  const lock = f.writePath + ".lock";
+  fs.writeFileSync(lock, "old");
+  const then = new Date(Date.now() - 180000);
+  fs.utimesSync(lock, then, then);
+  const stat = fs.statSync;
+  let replaced = false;
+  t.mock.method(fs, "statSync", (name: string, options: fs.StatOptions) => {
+    const result = stat(name, options);
+    if (name === lock && !replaced) {
+      replaced = true;
+      fs.unlinkSync(lock);
+      fs.writeFileSync(lock, "successor");
+    }
+    return result;
+  });
+  await runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
+  assert.equal(replaced, true);
+  assert.equal(fs.readFileSync(lock, "utf8"), "successor");
+});
+
+test("clock rollback and abandoned cleanup guards cannot strand background refreshes", async t => {
+  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
+  for (const offset of [-180000, 3600000]) {
+    const f = homeFixture();
+    writeUsageCache(f.writePath, 600000);
+    writeAuthRejected(f, "1.5.31");
+    const lock = f.writePath + ".lock";
+    const guard = lock + ".reaping";
+    const redraw = () => runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
+    const before = calls.length;
+    fs.writeFileSync(lock, "old");
+    const when = new Date(Date.now() + offset);
+    fs.utimesSync(lock, when, when);
+    fs.mkdirSync(guard);
+    await redraw();
+    assert.equal(fs.existsSync(guard), true);
+    assert.equal(calls.length, before);
+    fs.utimesSync(guard, when, when);
+    await redraw();
+    assert.equal(fs.existsSync(guard), false);
+    await redraw();
+    assert.equal(calls.length, before + 1);
+    assert.notEqual(fs.readFileSync(lock, "utf8"), "old");
+    assert.equal(fs.existsSync(guard), false);
+  }
+});
+
+test("a new background owner cannot enter during the stale unlink window", async t => {
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  writeAuthRejected(f, "1.5.31");
+  const guard = f.writePath + ".lock.reaping";
+  // Old owner has released the file after the reaper's last stat.
+  fs.mkdirSync(guard);
+  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
+  await runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
+  assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(f.writePath + ".lock"), false);
+  fs.rmdirSync(guard);
+  await runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
+  assert.equal(calls.length, 1);
+});
+
+test("a displaced loopback response cannot overwrite the next owner's cache", { skip: process.platform === "win32" }, async t => {
+  const f = homeFixture();
+  const lock = f.writePath + ".lock";
+  writeUsageCache(f.writePath, 600000);
+  fs.writeFileSync(lock, "old");
+  const server = http.createServer((_req, res) => {
+    fs.writeFileSync(lock, "successor");
+    fs.writeFileSync(f.writePath, '{"models":{}}');
+    res.end(JSON.stringify({ userStatus: { cascadeModelConfigData: { clientModelConfigs: [
+      { label: "Gemini", quotaInfo: { remainingFraction: 0.4, resetTime: "2099-01-01T00:00:00Z" } }
+    ] } } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.close(); });
+  const port = (server.address() as AddressInfo).port;
+  writeFakeExecutable(f.home, "ps", 'echo "user 4242 0.0 /opt/bin/agy"');
+  writeFakeExecutable(f.home, "lsof", `echo "agy 4242 user 9u IPv4 0 TCP 127.0.0.1:${port} (LISTEN)"`);
+  const saved = process.env.PATH;
+  process.env.PATH = f.home;
+  try {
+    const code = await runInHome(f, () => runCli(["quota", "refresh", "--cli-version", "1.5.31", "--background", "--lock-token", "old"], {
+      stdout: () => {}, stderr: () => {}, usageQuota: async () => usageOk
+    }));
+    assert.equal(fs.readFileSync(lock, "utf8"), "successor");
+    assert.equal(fs.readFileSync(f.writePath, "utf8"), '{"models":{}}');
+    assert.equal(code, 2);
+  } finally {
+    process.env.PATH = saved;
+  }
+});
+
+test("a slow discovery renews ownership before starting the quota command", async () => {
+  const f = homeFixture();
+  writeUsageCache(f.writePath, 600000);
+  const lock = f.writePath + ".lock";
+  fs.writeFileSync(lock, "owner");
+  let age = Infinity;
+  const code = await runInHome(f, () => runCli(["quota", "refresh", "--background", "--cli-version", "1.5.31", "--lock-token", "owner"], {
+    stdout: () => {}, stderr: () => {},
+    refreshQuota: async () => {
+      const old = new Date(Date.now() - 115000);
+      fs.utimesSync(lock, old, old);
+      return rejected;
+    },
+    usageQuota: async () => {
+      age = Date.now() - fs.statSync(lock).mtimeMs;
+      return usageOk;
+    }
+  }));
+  assert.equal(code, 0);
+  assert.ok(age < 5000, `lock still ${age} ms old at usage start`);
 });

@@ -407,7 +407,7 @@ function buildQuotaCache(rawResponse, now) {
   lines.push("=====================");
   return { cache, summary: lines.join("\n") };
 }
-async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
+async function refreshQuota(cachePath, runtime = defaultRuntime(), signal, commit = (save) => save()) {
   const aborted = { ok: false, message: "Quota refresh aborted." };
   if (signal?.aborted) return aborted;
   if ((runtime.platform ?? process.platform) === "win32") {
@@ -423,7 +423,7 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
     const raw = await tryRequest(runtime, hint.port, "", signal);
     if (signal?.aborted) return aborted;
     const built = buildQuotaCache(raw, runtime.now());
-    if (built) return saveQuotaCache(cachePath, built, runtime);
+    if (built) return commit(() => saveQuotaCache(cachePath, built, runtime));
     saveServerHint(cachePath, null, runtime);
   }
   let psOutput;
@@ -470,11 +470,13 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
       if (rawResponse) sawResponse = true;
       const built = buildQuotaCache(rawResponse, runtime.now());
       if (built) {
-        const result = saveQuotaCache(cachePath, built, runtime);
-        if (identity) {
-          saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
-        }
-        return result;
+        return commit(() => {
+          const result = saveQuotaCache(cachePath, built, runtime);
+          if (identity) {
+            saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
+          }
+          return result;
+        });
       }
     }
   }
@@ -736,6 +738,13 @@ function asRecord(value) {
   return isRecord(value) ? value : {};
 }
 
+// src/cliVersion.ts
+function cliAtLeast(version2, major, minor, patch) {
+  if (typeof version2 !== "string" || !/^v?\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version2)) return false;
+  const [a, b, c] = version2.replace(/^v/, "").split(".").map(Number);
+  return a !== major ? a > major : b !== minor ? b > minor : c >= patch;
+}
+
 // src/usageCommand.ts
 var import_node_fs4 = __toESM(require("node:fs"));
 var import_node_os = __toESM(require("node:os"));
@@ -743,7 +752,10 @@ var import_node_path2 = __toESM(require("node:path"));
 var import_node_child_process2 = require("node:child_process");
 var usageArgs = ["-p", "/usage", "--output-format", "json", "--print-timeout", "30s"];
 async function queryUsage(runner = runAgy) {
-  const result = await runner(usageArgs, { ...process.env, AGY_HUD_NESTED: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
+  const env = { ...process.env, AGY_HUD_NESTED: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  const probe = await runner(["--version"], env, { timeoutMs: 2e3, maxBytes: 1024 });
+  const modern = probe.code === 0 && !probe.timedOut && !probe.error && cliAtLeast(probe.stdout.trim(), 1, 5, 22);
+  const result = await runner(modern ? ["usage", "--json"] : usageArgs, env);
   if (result.error !== void 0) {
     return { ok: false, message: "agy /usage failed: could not start agy." };
   }
@@ -785,11 +797,12 @@ function parseUsageOutput(stdout) {
         quota[id] = { disabled: true };
         continue;
       }
-      if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
+      if (reset !== void 0 && (typeof reset !== "string" || !Number.isFinite(Date.parse(reset)))) continue;
+      const timing = reset === void 0 ? {} : { reset_time: reset };
       if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
-        quota[id] = { remaining_fraction: fraction, reset_time: reset };
+        quota[id] = { remaining_fraction: fraction, ...timing };
       } else if (validQuotaAmount(amount)) {
-        quota[id] = { remaining_amount: amount, reset_time: reset };
+        quota[id] = { remaining_amount: amount, ...timing };
       }
     }
   }
@@ -1292,7 +1305,7 @@ function render(payload, opts) {
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width;
   const modelDisplay = payload.model?.display_name || payload.model?.id || "Gemini";
   const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
-  const ctxPct = contextPercent(payload.context_window);
+  const ctxPct = contextPercent(payload);
   const stateLabel = state(payload.agent_state ?? "");
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
   const rawTitle = opts.resolvedTitle !== void 0 ? opts.resolvedTitle : payload.conversation_title;
@@ -1360,7 +1373,7 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   if (config.showProgressBar) {
     ctx += `${progressBar(ctxPct, 10, config.color)} `;
   }
-  ctx += contextValue(config, payload.context_window, ctxPct);
+  ctx += contextValue(config, payload, ctxPct);
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
   if (visibleLen(line2) > width && config.showQuotaLabels) {
     line2 = joinHeader(ctx, usageLabel(config, quota, true, false));
@@ -1368,9 +1381,9 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   if (visibleLen(line2) > width) {
     const usageNoBar = usageLabel(config, quota, false);
     const usageNoBarNoLabels = config.showQuotaLabels ? usageLabel(config, quota, false, false) : usageNoBar;
-    line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
+    line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
     if (visibleLen(line2) > width && config.showQuotaLabels) {
-      line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBarNoLabels);
+      line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBarNoLabels);
     }
     if (visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
@@ -1398,8 +1411,8 @@ ${line2}`;
 }
 function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, tokenMetrics, rawTitle) {
   const coloredBadge = colorize(modelSegment, colorBlue, config.color);
-  const ctx = `Ctx ${contextValue(config, payload.context_window, ctxPct)}`;
-  let tokens = tokenDetail(payload.context_window);
+  const ctx = `Ctx ${contextValue(config, payload, ctxPct)}`;
+  let tokens = tokenDetail(payload);
   if (tokens !== "" && config.contextValue === "percent") {
     tokens = colorize(tokens, colorMuted, config.color);
   } else {
@@ -1548,13 +1561,13 @@ function quotaInfo(cache, modelDisplay, officialQuota, now) {
   if (cachedBuckets !== null) {
     const merged = mergeQuotaBuckets(officialQuota ?? {}, cachedBuckets, now, cache?.timestamp);
     const plan = officialQuota && geminiPlanKeys.some((key) => Object.prototype.hasOwnProperty.call(officialQuota, key)) ? officialQuota : merged;
-    const mergedInfo = officialQuotaInfo(merged, modelDisplay, plan);
+    const mergedInfo = officialQuotaInfo(merged, modelDisplay, now, plan);
     if (mergedInfo !== null) {
       return mergedInfo;
     }
   }
-  const cacheInfo = cacheQuotaInfo(cache, modelDisplay);
-  const official = officialQuotaInfo(officialQuota, modelDisplay);
+  const cacheInfo = cacheQuotaInfo(cache, modelDisplay, now);
+  const official = officialQuotaInfo(officialQuota, modelDisplay, now);
   if (official !== null) {
     const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota).some(({ key, label }) => label === "5h" && officialQuota[key]?.disabled === true);
     if (official.selected && cacheInfo?.selected && !blocksLegacy5h && cacheIsFresh(cache, now)) {
@@ -1567,11 +1580,13 @@ function quotaInfo(cache, modelDisplay, officialQuota, now) {
   }
   return noQuota();
 }
-function cacheQuotaInfo(cache, modelDisplay) {
+function cacheQuotaInfo(cache, modelDisplay, now) {
   const [quota, ok] = matchModel(cache, modelDisplay);
   if (!ok || quota === null) {
     return null;
   }
+  const deadline = typeof quota.resetTime === "string" ? Date.parse(quota.resetTime) : NaN;
+  if (!(deadline > now.getTime() || isUnsetResetTime(deadline) && quota.remainingFraction === 1)) return null;
   const usagePct = usagePercent(quota);
   const reset = usagePct > 0 ? formatResetClock(quota.resetTime) : "";
   return quotaDisplay([{ label: "", usagePct, reset }]);
@@ -1592,9 +1607,8 @@ function liveCachedBuckets(cache, now) {
     const amount = bucket.remaining_amount;
     const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
     const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
-    if (!fractionValid && !validQuotaAmount(amount) || !Number.isFinite(reset)) {
-      continue;
-    }
+    if (!fractionValid && !validQuotaAmount(amount)) continue;
+    if (!Number.isFinite(reset)) continue;
     const reading = { ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }, reset_time: bucket.reset_time };
     if (isUnsetResetTime(reset)) {
       if (remaining === 1 || !fractionValid && cacheIsFresh(cache, now)) {
@@ -1669,16 +1683,17 @@ function absoluteReading(bucket) {
   return bucket && !Number.isFinite(bucket.remaining_fraction) && validQuotaAmount(bucket.remaining_amount) ? bucket.remaining_amount : void 0;
 }
 function cacheIsFresh(cache, now) {
-  if (!cache?.timestamp) {
+  if (typeof cache?.timestamp !== "string") {
     return false;
   }
   const cacheTime = new Date(cache.timestamp);
   if (Number.isNaN(cacheTime.getTime())) {
     return false;
   }
-  return now.getTime() - cacheTime.getTime() <= 5 * 60 * 1e3;
+  const age = now.getTime() - cacheTime.getTime();
+  return age >= 0 && age <= 5 * 60 * 1e3;
 }
-function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
+function officialQuotaInfo(officialQuota, modelDisplay, now, plan = officialQuota) {
   if (!officialQuota) {
     return null;
   }
@@ -1692,6 +1707,8 @@ function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
     sawKnownBucket = true;
     const bucket = officialQuota[key];
     if (!bucket || bucket.disabled === true) continue;
+    const deadline = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : NaN;
+    if (deadline > 0 && deadline <= now.getTime()) continue;
     if (Number.isFinite(bucket.remaining_fraction)) {
       const usagePct = usagePercent({
         remainingFraction: bucket.remaining_fraction ?? 1,
@@ -1784,8 +1801,8 @@ function formatResetDuration(seconds) {
   }
   return `${formatInt(minutes)}m`;
 }
-function contextValue(config, ctx, pct) {
-  const tokens = tokenDetail(ctx);
+function contextValue(config, payload, pct) {
+  const tokens = tokenDetail(payload);
   switch (config.contextValue) {
     case "tokens":
       if (tokens !== "") {
@@ -1800,7 +1817,14 @@ function contextValue(config, ctx, pct) {
   }
   return `${formatInt(pct)}%`;
 }
-function contextPercent(ctx) {
+function compactionPercent(payload) {
+  const pct = payload.context_window?.used_percentage;
+  return typeof pct === "number" && pct >= 0 && pct <= 100 && cliAtLeast(payload.version, 1, 5, 30) ? Math.round(pct) : void 0;
+}
+function contextPercent(payload) {
+  const effective = compactionPercent(payload);
+  if (effective !== void 0) return effective;
+  const ctx = payload.context_window;
   const inputTokens = ctx?.total_input_tokens ?? 0;
   const windowSize = ctx?.context_window_size ?? 0;
   if (Number.isFinite(inputTokens) && Number.isFinite(windowSize) && inputTokens > 0 && windowSize > 0) {
@@ -1844,13 +1868,15 @@ function usageBar(config, usagePct, width = 8) {
   const fillPct = config.usageValue === "remaining" ? 100 - usagePct : usagePct;
   return progressBarWithColor(fillPct, usagePct, width, config.color);
 }
-function tokenDetail(ctx) {
+function tokenDetail(payload) {
+  const ctx = payload.context_window;
   const total = ctx?.total_input_tokens;
   const windowSize = ctx?.context_window_size ?? 0;
   if (typeof total !== "number" || total <= 0 || windowSize <= 0) {
     return "";
   }
-  return `(${formatTokens(total)}/${formatTokens(windowSize)})`;
+  const suffix = compactionPercent(payload) === void 0 ? "" : " raw";
+  return `(${formatTokens(total)}/${formatTokens(windowSize)}${suffix})`;
 }
 function formatTokens(n) {
   if (n >= 999500) {
@@ -2572,7 +2598,7 @@ function nerdFontLines(report) {
 }
 
 // src/main.ts
-var version = "0.1.22";
+var version = "0.1.23";
 var sameFrameRefreshBudgetMs = 2e3;
 var stdinTimeoutMs = 1e3;
 var consumedQuotaRefreshMs = 15 * 1e3;
@@ -2882,14 +2908,22 @@ async function runCli(args, deps = {}) {
       const lockPath = cachePath + ".lock";
       const flags = refreshFlags(args.slice(2));
       const cliVersion = flags.cliVersion;
+      const commit = (save) => {
+        if (!flags.background) return save();
+        return withLockGuard(lockPath, () => {
+          if (!ownsUsageLock(lockPath, flags.lockToken)) throw new Error("Quota refresh lost its lock.");
+          return save();
+        });
+      };
       try {
+        if (flags.background && !ownsUsageLock(lockPath, flags.lockToken)) return 2;
         const existingMarker = readRejectionMarker(cachePath, cliVersion);
         const reprobingExpiredDiscovery = existingMarker !== null && existingMarker.reason === "discovery" && isDiscoveryRetryDue(existingMarker, /* @__PURE__ */ new Date());
         let result = null;
         let resetWarning = null;
         if (existingMarker === null || reprobingExpiredDiscovery) {
           try {
-            result = await (deps.refreshQuota ?? refreshQuota)(cachePath);
+            result = deps.refreshQuota ? await deps.refreshQuota(cachePath) : await refreshQuota(cachePath, void 0, void 0, commit);
           } catch (error) {
             if (!reprobingExpiredDiscovery) {
               throw error;
@@ -2899,7 +2933,8 @@ async function runCli(args, deps = {}) {
               message: `Loopback quota refresh threw: ${error instanceof Error ? error.message : String(error)}`
             };
           }
-          resetWarning = recordAuthRejection(cachePath, result, cliVersion, reprobingExpiredDiscovery);
+          const probeResult = result;
+          resetWarning = commit(() => recordAuthRejection(cachePath, probeResult, cliVersion, reprobingExpiredDiscovery));
         }
         const usageNeeded = result === null || !result.ok && (reprobingExpiredDiscovery || shouldFallbackToUsage(result));
         if (usageNeeded && (!flags.background || cliVersion !== "")) {
@@ -2908,9 +2943,13 @@ async function runCli(args, deps = {}) {
             result = skip;
           } else {
             const startedAt = /* @__PURE__ */ new Date();
+            if (flags.background) commit(() => import_node_fs8.default.utimesSync(lockPath, startedAt, startedAt));
             const outcome = await (deps.usageQuota ?? (() => queryUsage()))();
-            result = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
-            recordUsageOutcome(cachePath, cliVersion, result.ok);
+            result = commit(() => {
+              const saved = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
+              recordUsageOutcome(cachePath, cliVersion, saved.ok);
+              return saved;
+            });
           }
         }
         result ??= { ok: false, message: "No quota source was tried." };
@@ -2928,8 +2967,10 @@ async function runCli(args, deps = {}) {
         return 2;
       } finally {
         try {
-          if (flags.lockToken !== "" && import_node_fs8.default.readFileSync(lockPath, "utf8") === flags.lockToken) {
-            import_node_fs8.default.unlinkSync(lockPath);
+          if (ownsUsageLock(lockPath, flags.lockToken)) {
+            withLockGuard(lockPath, () => {
+              if (ownsUsageLock(lockPath, flags.lockToken)) import_node_fs8.default.unlinkSync(lockPath);
+            });
           }
         } catch {
         }
@@ -3162,26 +3203,11 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
   const lockPath = cachePath + ".lock";
   const lockToken = (0, import_node_crypto.randomUUID)();
   if (probeRejected) {
-    if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now) && takeUsageLock(lockPath, lockToken, now)) {
-      spawnQuotaRefresh(cliVersion, lockToken);
-    }
+    if (!usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now)) return;
+  } else if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
     return;
   }
-  if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
-    return;
-  }
-  try {
-    if (import_node_fs8.default.existsSync(lockPath)) {
-      const stat = import_node_fs8.default.statSync(lockPath);
-      const minLockMs = activityRefresh ? 5 * 1e3 : 30 * 1e3;
-      if (now.getTime() - stat.mtimeMs < minLockMs) {
-        return;
-      }
-    }
-    import_node_fs8.default.writeFileSync(lockPath, lockToken, { encoding: "utf8", mode: 384 });
-    spawnQuotaRefresh(cliVersion, lockToken);
-  } catch {
-  }
+  if (takeUsageLock(lockPath, lockToken, now)) spawnQuotaRefresh(cliVersion, lockToken);
 }
 function spawnQuotaRefresh(cliVersion, lockToken) {
   try {
@@ -3224,13 +3250,15 @@ function refreshFlags(args) {
   }
   return flags;
 }
-function usageSkipReason(cachePath, cliVersion, lockPath, lockToken, now) {
-  let owner = "";
+function ownsUsageLock(lockPath, token) {
   try {
-    owner = import_node_fs8.default.readFileSync(lockPath, "utf8");
+    return token !== "" && import_node_fs8.default.readFileSync(lockPath, "utf8") === token;
   } catch {
+    return false;
   }
-  if (lockToken === "" || owner !== lockToken) {
+}
+function usageSkipReason(cachePath, cliVersion, lockPath, lockToken, now) {
+  if (!ownsUsageLock(lockPath, lockToken)) {
     return { ok: false, message: "Skipped agy /usage: this refresh does not hold the lock." };
   }
   const retryAt = Date.parse(readRejectionMarker(cachePath, cliVersion)?.usageRetryAt ?? "");
@@ -3239,7 +3267,7 @@ function usageSkipReason(cachePath, cliVersion, lockPath, lockToken, now) {
   }
   const [cache, ok] = load(cachePath);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
-  if (ok && cache?.source === "usage" && Number.isFinite(cacheTime) && now.getTime() - cacheTime < usageActiveFloorMs) {
+  if (ok && cache?.source === "usage" && cacheTime <= now.getTime() && now.getTime() - cacheTime < usageActiveFloorMs) {
     return { ok: true, message: "Skipped agy /usage: the cached quota is fresh." };
   }
   return null;
@@ -3255,37 +3283,42 @@ function usageRefreshDue(cache, payload, prevState, marker, now) {
   const active = isActive(agentState) || isActive(prevAgentState);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
   const age = Number.isFinite(cacheTime) ? now.getTime() - cacheTime : Infinity;
-  return age > (active ? usageActiveFloorMs : usageIdleFloorMs);
+  return age < 0 || age > (active ? usageActiveFloorMs : usageIdleFloorMs);
+}
+function staleLock(name, now) {
+  return Math.abs(now.getTime() - import_node_fs8.default.statSync(name).mtimeMs) > usageLockStaleMs;
+}
+function withLockGuard(lockPath, action) {
+  const guard = lockPath + ".reaping";
+  try {
+    import_node_fs8.default.mkdirSync(guard, { mode: 448 });
+  } catch (error) {
+    if (error.code === "EEXIST" && staleLock(guard, /* @__PURE__ */ new Date())) {
+      import_node_fs8.default.rmdirSync(guard);
+    }
+    throw error;
+  }
+  try {
+    return action();
+  } finally {
+    import_node_fs8.default.rmdirSync(guard);
+  }
 }
 function takeUsageLock(lockPath, token, now) {
   try {
     import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(lockPath), { recursive: true, mode: 448 });
+    if (import_node_fs8.default.existsSync(lockPath) && !staleLock(lockPath, now)) return false;
+    return withLockGuard(lockPath, () => {
+      if (import_node_fs8.default.existsSync(lockPath)) {
+        if (!staleLock(lockPath, /* @__PURE__ */ new Date())) return false;
+        import_node_fs8.default.unlinkSync(lockPath);
+      }
+      import_node_fs8.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
+      return true;
+    });
   } catch {
     return false;
   }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      import_node_fs8.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
-      return true;
-    } catch (error) {
-      if (error.code !== "EEXIST") {
-        return false;
-      }
-      try {
-        if (now.getTime() - import_node_fs8.default.statSync(lockPath).mtimeMs <= usageLockStaleMs) {
-          return false;
-        }
-        const aside = `${lockPath}.stale-${token}`;
-        import_node_fs8.default.renameSync(lockPath, aside);
-        import_node_fs8.default.rmSync(aside, { force: true });
-      } catch (takeoverError) {
-        if (takeoverError.code !== "ENOENT") {
-          return false;
-        }
-      }
-    }
-  }
-  return false;
 }
 function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()) {
   try {
@@ -3310,7 +3343,7 @@ function quotaCacheNeedsRefresh(cache, now = /* @__PURE__ */ new Date()) {
   }
   try {
     const cacheTime = new Date(cache.timestamp);
-    if (Number.isNaN(cacheTime.getTime())) {
+    if (Number.isNaN(cacheTime.getTime()) || cacheTime > now) {
       return true;
     }
     const interval = cacheLooksUntouched(cache) ? untouchedQuotaRefreshMs : consumedQuotaRefreshMs;

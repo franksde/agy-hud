@@ -222,6 +222,7 @@ test("an absolute cache without a live reset cannot override a live absolute pay
 test("an absolute sentinel cache still shows by itself or wins a comparison without a live payload reset", () => {
   for (const cacheReset of amountCacheResets) {
     assert.equal(renderUsageWithCachedAmount(undefined, cacheReset), "Usage 0 left");
+    assert.equal(renderUsageWithCachedAmount(undefined, cacheReset, "2026-12-01T12:01:00Z"), undefined);
     assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100 }, cacheReset), "Usage 0 left");
   }
 });
@@ -230,8 +231,8 @@ test("an absolute sentinel cache can replace an ended payload only if sampled af
   const ended = { remaining_amount: 100, reset_time: "2026-12-01T11:57:00Z" };
   for (const cacheReset of amountCacheResets) {
     assert.equal(renderUsageWithCachedAmount(ended, cacheReset), "Usage 0 left");
-    assert.match(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T11:56:00Z"), /^Usage 100 left Reset /);
-    assert.match(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T12:01:00Z"), /^Usage 100 left Reset /);
+    assert.equal(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T11:56:00Z"), undefined);
+    assert.equal(renderUsageWithCachedAmount(ended, cacheReset, "2026-12-01T12:01:00Z"), undefined);
   }
 });
 
@@ -1219,7 +1220,7 @@ test("an untouched epoch-0 cached bucket replaces an ended payload window only w
     "2026-06-15T03:30:00Z",
     "2026-06-14T21:00:00Z"
   );
-  assert.match(staleBeforeReset, /Usage \S+ 20% left/);
+  assert.doesNotMatch(staleBeforeReset, /Usage/);
   assert.doesNotMatch(staleBeforeReset, /100%/);
 
   // A future cache timestamp (> now) is untrustworthy and must not replace an ended payload either.
@@ -1229,7 +1230,7 @@ test("an untouched epoch-0 cached bucket replaces an ended payload window only w
     "2026-06-15T03:30:00Z",
     "2026-06-15T04:00:00Z"
   );
-  assert.match(futureCacheTimestamp, /Usage \S+ 20% left/);
+  assert.doesNotMatch(futureCacheTimestamp, /Usage/);
   assert.doesNotMatch(futureCacheTimestamp, /100%/);
 
   // Live consumed payload window must not be overwritten by an older untouched epoch-0 cache.
@@ -1455,4 +1456,65 @@ test("show_quota_labels prefixes 5h and 7d labels in dual, single, and single-li
   assert.ok(visibleLen(singleDegraded) <= boundaryWidth);
   assert.match(singleDegraded, /Usage 82% \(1h 52m\) \|  99% \(4d 21h\)/);
   assert.doesNotMatch(singleDegraded, /\b5h\b|\b7d\b/);
+});
+
+test("CLI 1.5.30+ follows the auto-compaction percentage, keeping the raw token denominator explicit", () => {
+  const show = (version: string | undefined, used_percentage: number | undefined, multiline = true, contextValue = "both") =>
+    render({
+      version, terminal_width: 170,
+      context_window: { total_input_tokens: 400_000, context_window_size: 1_000_000, used_percentage }
+    }, { config: { ...defaultConfig(), multiline, contextValue, color: false } });
+  assert.match(show("1.5.30", 50), /Context █████░░░░░ 50% \(400k\/1M raw\)/);
+  assert.match(show("1.5.31", 100), /Context ██████████ 100%/);
+  assert.match(show("1.6.0", 0), /Context ░░░░░░░░░░ 0%/);
+  assert.match(show("2.0.0", 49.6, false, "percent"), /Ctx 50%\s+\(400k\/1M raw\)/);
+  assert.match(show("1.5.30", 50, false, "tokens"), /Ctx 400k\/1M raw/);
+  for (const v of ["1.5.29", "1.5.9", undefined, "unknown"]) {
+    assert.match(show(v, 50), /40% \(400k\/1M\)/);
+  }
+  for (const pct of [undefined, NaN, -1, 101]) {
+    assert.match(show("1.5.30", pct), /40% \(400k\/1M\)/);
+  }
+});
+
+test("undated shared readings cannot fill gaps after an account switch", () => {
+  const now = new Date("2026-12-13T22:00:00Z");
+  const view = (age: number | null, quota?: Payload["quota"]) => render({
+    model: { display_name: "Claude Sonnet" }, quota, terminal_width: 170
+  }, {
+    config: { ...defaultConfig(), showProgressBar: false, color: false }, now,
+    quota: { timestamp: age === null ? undefined : new Date(+now - age).toISOString(), models: {}, source: "usage",
+      quota: { "3p-5h": { remaining_fraction: 0.15 }, "3p-weekly": { remaining_amount: 0 } } }
+  });
+  for (const quota of [undefined, {}, { "3p-5h": {} }] as Payload["quota"][]) assert.doesNotMatch(view(5_000, quota), /Usage/);
+  assert.match(view(0, { "3p-weekly": { remaining_amount: 0 } }), /Usage 0 left$/);
+  for (const age of [300_001, -1, null]) assert.doesNotMatch(view(age), /Usage/);
+  assert.match(view(0, { "3p-5h": { remaining_fraction: 0.6 }, "3p-weekly": { disabled: true } }), /Usage 60% left$/);
+  assert.match(view(0, { "3p-5h": { remaining_fraction: 0.6, reset_time: "2026-12-13T23:00:00Z", reset_in_seconds: 3600 } }), /Usage 60% left .*1h 0m$/);
+  assert.doesNotMatch(view(0, { "3p-5h": { disabled: true }, "3p-weekly": { disabled: true } }), /Usage/);
+});
+
+test("hide an ended payload even with no cache and keep its live sibling", () => {
+  const now = new Date("2026-12-15T00:00:00Z");
+  for (const reset_in_seconds of [undefined, 0, 90]) {
+    const view = render({ model: { display_name: "Claude Sonnet" }, terminal_width: 180,
+      quota: { "3p-5h": { remaining_fraction: 0.09, reset_time: now.toISOString(), reset_in_seconds },
+        "3p-weekly": { remaining_fraction: 0.72 } }
+    }, { now, config: { ...defaultConfig(), color: false, showProgressBar: false } });
+    assert.match(view, /Usage 72% left$/);
+  }
+});
+
+test("an expired or undated loopback reading cannot supply or lower session quota", () => {
+  const config = { ...defaultConfig(), color: false, showProgressBar: false };
+  const now = new Date("2026-12-15T00:00:00Z");
+  const model = { display_name: "Claude Sonnet" };
+  const quota = { timestamp: now.toISOString(), models: {
+    "Claude Sonnet": { remainingFraction: 0.09, resetTime: "2026-12-14T23:59:59Z" }
+  }};
+  for (const resetTime of ["", "bad", "2026-12-14T23:59:59Z"]) {
+    quota.models["Claude Sonnet"].resetTime = resetTime;
+    assert.doesNotMatch(render({ model }, { config, now, quota }), /Usage/);
+  }
+  assert.match(render({ model, quota: { "3p-5h": { remaining_fraction: 0.72 } } }, { config, now, quota }), /72% left/);
 });
