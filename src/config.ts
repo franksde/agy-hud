@@ -22,6 +22,7 @@ export interface Config {
   showTokenSpeed: boolean;
   contextValue: string;
   usageValue: string;
+  showQuotaLabels: boolean;
   debug: boolean;
 }
 
@@ -45,6 +46,7 @@ export function defaultConfig(): Config {
     showTokenSpeed: false,
     contextValue: "percent",
     usageValue: "remaining",
+    showQuotaLabels: false,
     debug: false
   };
 }
@@ -110,6 +112,7 @@ function merge(base: Config, patch: Record<string, unknown>): Config {
   if (typeof patch.show_token_speed === "boolean") base.showTokenSpeed = patch.show_token_speed;
   if (typeof patch.context_value === "string" && patch.context_value !== "") base.contextValue = patch.context_value;
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
+  if (typeof patch.show_quota_labels === "boolean") base.showQuotaLabels = patch.show_quota_labels;
   if (typeof patch.debug === "boolean") base.debug = patch.debug;
   return base;
 }

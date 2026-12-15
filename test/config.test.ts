@@ -98,6 +98,12 @@ test("token metrics options default to off and honor boolean overrides", () => {
   assert.equal(partial.showTokenSpeed, false);
 });
 
+test("show_quota_labels defaults to off and honors boolean overrides", () => {
+  assert.equal(defaultConfig().showQuotaLabels, false);
+  assert.equal(parseConfig(JSON.stringify({ show_quota_labels: true })).showQuotaLabels, true);
+  assert.equal(parseConfig(JSON.stringify({ show_quota_labels: "yes" })).showQuotaLabels, false);
+});
+
 // Notepad and Windows PowerShell's Set-Content -Encoding utf8 write a UTF-8 BOM. JSON.parse rejects
 // it, which used to drop the whole file silently and render with the defaults.
 test("a config file that starts with a UTF-8 byte order mark is still read", () => {

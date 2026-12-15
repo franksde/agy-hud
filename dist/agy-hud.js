@@ -192,6 +192,7 @@ function defaultConfig() {
     showTokenSpeed: false,
     contextValue: "percent",
     usageValue: "remaining",
+    showQuotaLabels: false,
     debug: false
   };
 }
@@ -242,6 +243,7 @@ function merge(base, patch) {
   if (typeof patch.show_token_speed === "boolean") base.showTokenSpeed = patch.show_token_speed;
   if (typeof patch.context_value === "string" && patch.context_value !== "") base.contextValue = patch.context_value;
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
+  if (typeof patch.show_quota_labels === "boolean") base.showQuotaLabels = patch.show_quota_labels;
   if (typeof patch.debug === "boolean") base.debug = patch.debug;
   return base;
 }
@@ -1373,11 +1375,21 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   }
   ctx += contextValue(config, payload, ctxPct);
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
+  if (visibleLen(line2) > width && config.showQuotaLabels) {
+    line2 = joinHeader(ctx, usageLabel(config, quota, true, false));
+  }
   if (visibleLen(line2) > width) {
     const usageNoBar = usageLabel(config, quota, false);
+    const usageNoBarNoLabels = config.showQuotaLabels ? usageLabel(config, quota, false, false) : usageNoBar;
     line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
+    if (visibleLen(line2) > width && config.showQuotaLabels) {
+      line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBarNoLabels);
+    }
     if (visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
+    }
+    if (visibleLen(line2) > width && config.showQuotaLabels) {
+      line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBarNoLabels);
     }
   }
   if (visibleLen(line2) > width) {
@@ -1407,6 +1419,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
     tokens = "";
   }
   const usage2 = colorize(usageLabel(config, quota, false), colorMuted, config.color);
+  const usageNoLabels = config.showQuotaLabels ? colorize(usageLabel(config, quota, false, false), colorMuted, config.color) : usage2;
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
   const titleText = renderTitle(rawTitle, config);
@@ -1440,6 +1453,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
     [coloredBadge, ctx, tokens, bar, usage2, stateText],
     [coloredBadge, ctx, bar, usage2, stateText],
     [coloredBadge, ctx, usage2, stateText],
+    ...config.showQuotaLabels ? [[coloredBadge, ctx, usageNoLabels, stateText]] : [],
     [coloredBadge, ctx, stateText],
     [ctx, stateText],
     [`${formatInt(ctxPct)}%`, stateLabel]
@@ -1822,17 +1836,23 @@ function contextPercent(payload) {
   }
   return clampInt(Math.trunc(upstream + 0.5));
 }
-function usageLabel(config, quota, withBar) {
+function usageLabel(config, quota, withBar, withWindowLabels = config.showQuotaLabels) {
   if (quota.windows.length > 1) {
-    return `Usage ${quota.windows.map((window2) => usageWindowLabel(config, window2, withBar)).join(" |  ")}`;
+    const separator2 = withWindowLabels ? " | " : " |  ";
+    return `Usage ${quota.windows.map((window2) => usageWindowLabel(config, window2, withBar, withWindowLabels)).join(separator2)}`;
   }
   const window = quota.selected;
   if (window === null) return "";
   const reset = window.reset === "" ? "" : resetSuffix(config, window.reset);
-  return `Usage ${quotaBar(config, window, withBar)}${usageValue(config, window)}${reset}`;
+  return `Usage ${quotaWindowPrefix(window, withWindowLabels)}${quotaBar(config, window, withBar)}${usageValue(config, window)}${reset}`;
 }
-function usageWindowLabel(config, window, withBar) {
-  return quotaBar(config, window, withBar, 10) + usageValue(config, window, true) + inlineResetSuffix(config, window.reset);
+function usageWindowLabel(config, window, withBar, withWindowLabels) {
+  return quotaWindowPrefix(window, withWindowLabels) + quotaBar(config, window, withBar, 10) + usageValue(config, window, true) + inlineResetSuffix(config, window.reset);
+}
+function quotaWindowPrefix(window, enabled) {
+  if (!enabled || window.label === "") return "";
+  const label = window.label === "W" ? "7d" : window.label;
+  return `${label} `;
 }
 function quotaBar(config, window, withBar, width) {
   return withBar && config.showProgressBar && window.usagePct !== void 0 ? `${usageBar(config, window.usagePct, width)} ` : "";

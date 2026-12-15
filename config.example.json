@@ -17,5 +17,6 @@
   "show_tokens": false,
   "show_token_speed": false,
   "context_value": "percent",
-  "usage_value": "remaining"
+  "usage_value": "remaining",
+  "show_quota_labels": false
 }
