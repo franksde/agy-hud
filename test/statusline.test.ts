@@ -1596,3 +1596,37 @@ test("reset drift compares exact timestamps per window and preserves an untouche
     }
   }
 });
+
+test("single-line labels never shorten a priority title or displace a progress bar", () => {
+  const now = new Date("2026-06-15T03:52:00Z");
+  const payload = { ...fixturePayload(), conversation_title: "Fix login timeout", context_window: { used_percentage: 12 },
+    quota: { "gemini-5h": { remaining_fraction: 0.82 }, "gemini-weekly": { remaining_fraction: 0.99 } } };
+  for (const showTitle of [true, false]) {
+    const config = { ...defaultConfig(), color: false, multiline: false, showTitle, titlePriority: "high" as const };
+    const wide = render({ ...payload, terminal_width: 180 }, { config, now });
+    assert.match(wide, /[█░]{10}/);
+    if (showTitle) assert.match(wide, /Fix login timeout/);
+    const labeled = { ...config, showQuotaLabels: true };
+    assert.equal(render({ ...payload, terminal_width: visibleLen(wide) }, { config: labeled, now }), wide);
+  }
+});
+
+test("multiline labels yield to token detail and both countdowns after bars disappear", () => {
+  const now = new Date("2026-06-15T03:52:00Z");
+  const payload = { ...fixturePayload(), quota: {
+    "gemini-5h": { remaining_fraction: 0.82, reset_in_seconds: 6720 },
+    "gemini-weekly": { remaining_fraction: 0.99, reset_in_seconds: 421200 }
+  } };
+  const config = { ...defaultConfig(), color: false, showIcons: false, contextValue: "both" };
+  for (const contextValue of ["both", "percent"]) {
+    const expected = render({ ...payload, terminal_width: 180 }, {
+      config: { ...config, showProgressBar: false, contextValue }, now
+    }).split("\n")[1];
+    assert.match(expected, /82% \(1h 52m\).*99% \(4d 21h\)/);
+    if (contextValue === "both") assert.match(expected, /\//);
+    const actual = render({ ...payload, terminal_width: visibleLen(expected) }, {
+      config: { ...config, showQuotaLabels: true }, now
+    }).split("\n")[1];
+    assert.equal(actual, expected);
+  }
+});

@@ -282,8 +282,19 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
   } else {
     tokens = "";
   }
-  const usage = colorize(usageLabel(config, quota, false), colorMuted, config.color);
-  const usageNoLabels = config.showQuotaLabels ? colorize(usageLabel(config, quota, false, false), colorMuted, config.color) : usage;
+  // Choose the normal layout first. Labels may use spare columns, never
+  // columns reserved for the title, bar, token details or countdowns.
+  const usage = colorize(usageLabel(config, quota, false, false), colorMuted, config.color);
+  const fitUsage = (parts: string[]): string | null => {
+    const line = join(...parts);
+    if (visibleLen(line) > width) return null;
+    if (!config.showQuotaLabels || !usage) return line;
+    const index = parts.indexOf(usage);
+    if (index < 0) return line;
+    parts[index] = colorize(usageLabel(config, quota, false), colorMuted, config.color);
+    const labeled = join(...parts);
+    return visibleLen(labeled) <= width ? labeled : line;
+  };
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
   const titleText = renderTitle(rawTitle, config);
@@ -304,12 +315,11 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
       [18, [coloredBadge, ctx, bar, usage], [stateText]],
       [12, [coloredBadge, ctx, usage], [stateText]]
     ];
-    if (usageNoLabels !== usage) high.push([12, [coloredBadge, ctx, usageNoLabels], [stateText]]);
     for (const [minCols, before, after] of high) {
       const avail = width - visibleLen(join(...before, ...after)) - 2;
       if (avail < Math.min(minCols, natural)) continue;
-      const line = join(...before, renderTitle(rawTitle, config, Math.min(config.titleMaxColumns, avail)), ...after);
-      if (visibleLen(line) <= width) return line;
+      const line = fitUsage([...before, renderTitle(rawTitle, config, Math.min(config.titleMaxColumns, avail)), ...after]);
+      if (line !== null) return line;
     }
   }
   const levels = [
@@ -320,16 +330,13 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
     [coloredBadge, ctx, tokens, bar, usage, stateText],
     [coloredBadge, ctx, bar, usage, stateText],
     [coloredBadge, ctx, usage, stateText],
-    ...(config.showQuotaLabels ? [[coloredBadge, ctx, usageNoLabels, stateText]] : []),
     [coloredBadge, ctx, stateText],
     [ctx, stateText],
     [`${formatInt(ctxPct)}%`, stateLabel]
   ];
   for (const parts of levels) {
-    const line = join(...parts);
-    if (visibleLen(line) <= width) {
-      return line;
-    }
+    const line = fitUsage(parts);
+    if (line !== null) return line;
   }
   return fit(`${formatInt(ctxPct)}% ${stateLabel}`, width);
 }

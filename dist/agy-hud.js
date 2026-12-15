@@ -1418,8 +1418,17 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   } else {
     tokens = "";
   }
-  const usage2 = colorize(usageLabel(config, quota, false), colorMuted, config.color);
-  const usageNoLabels = config.showQuotaLabels ? colorize(usageLabel(config, quota, false, false), colorMuted, config.color) : usage2;
+  const usage2 = colorize(usageLabel(config, quota, false, false), colorMuted, config.color);
+  const fitUsage = (parts) => {
+    const line = join(...parts);
+    if (visibleLen(line) > width) return null;
+    if (!config.showQuotaLabels || !usage2) return line;
+    const index = parts.indexOf(usage2);
+    if (index < 0) return line;
+    parts[index] = colorize(usageLabel(config, quota, false), colorMuted, config.color);
+    const labeled = join(...parts);
+    return visibleLen(labeled) <= width ? labeled : line;
+  };
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
   const titleText = renderTitle(rawTitle, config);
@@ -1438,12 +1447,11 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
       [18, [coloredBadge, ctx, bar, usage2], [stateText]],
       [12, [coloredBadge, ctx, usage2], [stateText]]
     ];
-    if (usageNoLabels !== usage2) high.push([12, [coloredBadge, ctx, usageNoLabels], [stateText]]);
     for (const [minCols, before, after] of high) {
       const avail = width - visibleLen(join(...before, ...after)) - 2;
       if (avail < Math.min(minCols, natural)) continue;
-      const line = join(...before, renderTitle(rawTitle, config, Math.min(config.titleMaxColumns, avail)), ...after);
-      if (visibleLen(line) <= width) return line;
+      const line = fitUsage([...before, renderTitle(rawTitle, config, Math.min(config.titleMaxColumns, avail)), ...after]);
+      if (line !== null) return line;
     }
   }
   const levels = [
@@ -1454,16 +1462,13 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
     [coloredBadge, ctx, tokens, bar, usage2, stateText],
     [coloredBadge, ctx, bar, usage2, stateText],
     [coloredBadge, ctx, usage2, stateText],
-    ...config.showQuotaLabels ? [[coloredBadge, ctx, usageNoLabels, stateText]] : [],
     [coloredBadge, ctx, stateText],
     [ctx, stateText],
     [`${formatInt(ctxPct)}%`, stateLabel]
   ];
   for (const parts of levels) {
-    const line = join(...parts);
-    if (visibleLen(line) <= width) {
-      return line;
-    }
+    const line = fitUsage(parts);
+    if (line !== null) return line;
   }
   return fit(`${formatInt(ctxPct)}% ${stateLabel}`, width);
 }

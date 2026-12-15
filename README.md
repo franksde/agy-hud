@@ -143,7 +143,7 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `color` | `true` | Enables ANSI terminal colors. |
 | `context_value` | `"percent"` | Sets the context readout to `percent`, `tokens`, or `both`. |
 | `usage_value` | `"remaining"` | Sets the quota readout to `remaining` or `percent`. |
-| `show_quota_labels` | `false` | Prefixes quota windows with short labels (`5h`, `7d`) when space permits. Labels can disappear on narrow lines. Countdown rules stay unchanged. |
+| `show_quota_labels` | `false` | Prefixes quota windows with short labels (`5h`, `7d`) when space permits. Single-line mode uses only spare columns for labels. Countdown rules stay unchanged. |
 | `show_tokens` | `false` | Adds a line showing what the current context is made of. |
 | `show_token_speed` | `false` | Shows TTFT for the latest response with output and the latest valid decode speed for that model, when available. |
 | `debug` | `false` | Prints debug output; keep off in normal use. |
