@@ -941,8 +941,7 @@ test("single-line shows the conversation title before state and drops it first",
   assert.equal(render({ ...payload, terminal_width: 45 }, { config }), "Sonnet 4.6 | Pro  Ctx 12%  █░░░░░░░░░  Idle");
 });
 
-// A `/usage` cache carries the payload's bucket shape. Each window takes the fresher of the two
-// readings: a later reset_time is a newer window, and within one window the lower remainder is newer.
+// The payload and cache carry the same bucket shape. Compare each window independently.
 function bucketRender(
   payloadQuota: Payload["quota"],
   cacheQuota: Cache["quota"],
@@ -1564,4 +1563,36 @@ test("an expired or undated loopback reading cannot supply or lower session quot
     assert.doesNotMatch(render({ model }, { config, now, quota }), /Usage/);
   }
   assert.match(render({ model, quota: { "3p-5h": { remaining_fraction: 0.72 } } }, { config, now, quota }), /72% left/);
+});
+
+test("single-line labels yield to a high-priority title without losing either countdown", () => {
+  const now = new Date("2026-06-15T03:52:00Z");
+  const config = { ...defaultConfig(), multiline: false, color: false, showIcons: false, showTitle: true,
+    titlePriority: "high" as const, showProgressBar: false };
+  const payload = { ...fixturePayload(), conversation_title: "Fix login", context_window: { used_percentage: 12 },
+    quota: {
+      "gemini-5h": { remaining_fraction: 0.82, reset_time: fiveHourReset, reset_in_seconds: 6720 },
+      "gemini-weekly": { remaining_fraction: 0.99, reset_time: weeklyReset, reset_in_seconds: 421200 }
+    } };
+  const wide = render({ ...payload, terminal_width: 180 }, { config, now });
+  assert.match(wide, /Usage 82% \(1h 52m\).*99% \(4d 21h\).*Fix login/);
+  const labeled = { ...config, showQuotaLabels: true };
+  assert.equal(render({ ...payload, terminal_width: visibleLen(wide) }, { config: labeled, now }), wide);
+  assert.match(render({ ...payload, terminal_width: 180 }, { config: labeled, now }), /Usage 5h .*7d .*Fix login/);
+});
+
+test("reset drift compares exact timestamps per window and preserves an untouched payload correction", () => {
+  const at = (delta: number) => new Date(Date.parse(fiveHourReset) + delta).toISOString();
+  for (const direction of [-1, 1]) {
+    for (const delta of [60000, 60001]) {
+      const out = bucketRender(
+        { "gemini-5h": { remaining_amount: 12, reset_time: fiveHourReset },
+          "gemini-weekly": { remaining_fraction: 1, reset_time: weeklyReset } },
+        { "gemini-5h": { remaining_amount: 0, reset_time: at(direction * delta) },
+          "gemini-weekly": { remaining_fraction: 0.71, reset_time: at(3600000) } }
+      );
+      assert.match(out, delta === 60000 ? /Usage 0 left/ : /Usage 12 left/);
+      assert.match(out, /71%/);
+    }
+  }
 });

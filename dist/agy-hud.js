@@ -1375,20 +1375,20 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   }
   ctx += contextValue(config, payload, ctxPct);
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
-  if (visibleLen(line2) > width && config.showQuotaLabels) {
+  if (config.showQuotaLabels && visibleLen(line2) > width) {
     line2 = joinHeader(ctx, usageLabel(config, quota, true, false));
   }
   if (visibleLen(line2) > width) {
     const usageNoBar = usageLabel(config, quota, false);
     const usageNoBarNoLabels = config.showQuotaLabels ? usageLabel(config, quota, false, false) : usageNoBar;
     line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
-    if (visibleLen(line2) > width && config.showQuotaLabels) {
+    if (config.showQuotaLabels && visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBarNoLabels);
     }
     if (visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
     }
-    if (visibleLen(line2) > width && config.showQuotaLabels) {
+    if (config.showQuotaLabels && visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBarNoLabels);
     }
   }
@@ -1438,6 +1438,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
       [18, [coloredBadge, ctx, bar, usage2], [stateText]],
       [12, [coloredBadge, ctx, usage2], [stateText]]
     ];
+    if (usageNoLabels !== usage2) high.push([12, [coloredBadge, ctx, usageNoLabels], [stateText]]);
     for (const [minCols, before, after] of high) {
       const avail = width - visibleLen(join(...before, ...after)) - 2;
       if (avail < Math.min(minCols, natural)) continue;
@@ -1669,8 +1670,8 @@ function mergeQuotaBuckets(official, cached, now, cacheTimestamp) {
     if (!percentages && !cacheHasReset && (payloadHasReset || payloadHasLiveSeconds)) {
       continue;
     }
-    const bothConsumed = !percentages || payloadRemaining < 1 && cacheRemaining < 1;
-    if (bothConsumed && payloadHasReset && cacheHasReset && Math.abs(payloadReset - cacheReset) > windowResetDriftMs) {
+    const compareResets = !percentages || payloadRemaining < 1 && cacheRemaining < 1;
+    if (compareResets && payloadHasReset && cacheHasReset && Math.abs(payloadReset - cacheReset) > windowResetDriftMs) {
       continue;
     }
     if (cacheRemaining <= payloadRemaining) {

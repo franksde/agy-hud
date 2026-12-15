@@ -287,10 +287,10 @@ measurements behind it are in `docs/superpowers/specs/2026-09-25-usage-command-q
 - Stamp the `/usage` cache with the query start time (`startedAt` before `queryUsage()`), not
   completion time. On CLI 1.5.15+, untouched buckets report Unix epoch 0 (`1970-01-01T00:00:00Z`),
   and `mergeQuotaBuckets` checks `payloadReset <= cacheTime <= now` before letting an untouched
-  sentinel cache replace an ended payload window. Keep the cross-window reset guard one-way
-  (a newer live consumed payload beats a stale cache, never the reverse): the shared `/usage` cache
-  carries no account identity, so a previous account's cache must never raise the active account's
-  live payload.
+  sentinel cache replace an ended payload window. For two live consumed percentages or two live absolute
+  balances, preserve the session reading when positive resets differ by more than 60 seconds
+  in either direction. Keep the lower balance at exactly 60 seconds. Untouched percentages
+  can have floating deadlines. Reset times alone cannot identify the account.
 - Do not scrape the token from the CLI binary, its memory or another process's environment. CodexBar
   and its community looked hard for a sanctioned route (steipete/CodexBar#3586) and found none.
 

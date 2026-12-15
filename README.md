@@ -143,7 +143,7 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `color` | `true` | Enables ANSI terminal colors. |
 | `context_value` | `"percent"` | Sets the context readout to `percent`, `tokens`, or `both`. |
 | `usage_value` | `"remaining"` | Sets the quota readout to `remaining` or `percent`. |
-| `show_quota_labels` | `false` | Prefixes quota windows with short labels (`5h`, `7d`) when space permits. |
+| `show_quota_labels` | `false` | Prefixes quota windows with short labels (`5h`, `7d`) when space permits. Labels can disappear on narrow lines. Countdown rules stay unchanged. |
 | `show_tokens` | `false` | Adds a line showing what the current context is made of. |
 | `show_token_speed` | `false` | Shows TTFT for the latest response with output and the latest valid decode speed for that model, when available. |
 | `debug` | `false` | Prints debug output; keep off in normal use. |
@@ -335,10 +335,10 @@ These percentage rules apply independently to the 5-hour and weekly windows:
 
 - An expired positive `reset_time` is ignored on the cache side. On the payload side, it yields to a live cache. For an untouched sentinel cache, that replacement happens only when the cache's query-start `timestamp` falls between the ended window's `reset_time` and now. If no valid replacement exists, the expired window disappears and any live sibling stays visible.
 - Untouched cached buckets at `100%` carrying Unix epoch 0 (`1970-01-01T00:00:00Z`, CLI 1.5.15+) or Go zero time (`0001-01-01T00:00:00Z`) stay live at `100%` without a countdown. Consumed buckets carrying only a sentinel timestamp are dropped on the cache side and yield to a live cache on the payload side.
-- When both readings are live and consumed (under `100%`), and the payload's positive `reset_time` is more than 60 seconds later than the cache's, the payload wins to reflect a mid-window server reset. The reverse never overrides, so a shared cache from another account cannot raise the active account's reading.
-- Otherwise, both live readings belong to the same window and the lower remaining fraction wins. Because untouched `reset_time` floats or sits at epoch 0, a post-reset `100%` reading does not override a lower live reading until the old window expires or the cache refreshes.
+- When both windows are live and below `100%`, the session wins if the two positive `reset_time` values differ by more than 60 seconds in either direction. The shared cache has no account identifier, so similar reset times can still mix readings across accounts.
+- Otherwise, the HUD treats both live readings as belonging to the same window and the lower remaining fraction wins. Because untouched `reset_time` floats or sits at epoch 0, a post-reset `100%` reading does not override a lower live reading until the old window expires or the cache refreshes.
 
-A payload bucket marked `disabled` stays hidden even when the cache has a reading. A cached disabled bucket cannot override a live payload reading. For two live absolute amounts, the lower amount wins unless the payload reset is more than 60 seconds later or the payload has a reset time or live countdown and the cache has only a sentinel reset. When one live reading is an amount and the other a percentage, the payload wins. An expired payload window can yield to a live cache, subject to the timestamp check above for sentinel resets.
+A payload bucket marked `disabled` stays hidden even when the cache has a reading. A cached disabled bucket cannot override a live payload reading. For two live absolute amounts, the lower amount wins unless the two positive reset times differ by more than 60 seconds or the payload has a reset time or live countdown and the cache has only a sentinel reset. When one live reading is an amount and the other a percentage, the payload wins. An expired payload window can yield to a live cache, subject to the timestamp check above for sentinel resets.
 
 Loopback cache JSON shape:
 

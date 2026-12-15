@@ -241,20 +241,20 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   ctx += contextValue(config, payload, ctxPct);
 
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
-  if (visibleLen(line2) > width && config.showQuotaLabels) {
+  if (config.showQuotaLabels && visibleLen(line2) > width) {
     line2 = joinHeader(ctx, usageLabel(config, quota, true, false));
   }
   if (visibleLen(line2) > width) {
     const usageNoBar = usageLabel(config, quota, false);
     const usageNoBarNoLabels = config.showQuotaLabels ? usageLabel(config, quota, false, false) : usageNoBar;
     line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
-    if (visibleLen(line2) > width && config.showQuotaLabels) {
+    if (config.showQuotaLabels && visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBarNoLabels);
     }
     if (visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
     }
-    if (visibleLen(line2) > width && config.showQuotaLabels) {
+    if (config.showQuotaLabels && visibleLen(line2) > width) {
       line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBarNoLabels);
     }
   }
@@ -304,6 +304,7 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
       [18, [coloredBadge, ctx, bar, usage], [stateText]],
       [12, [coloredBadge, ctx, usage], [stateText]]
     ];
+    if (usageNoLabels !== usage) high.push([12, [coloredBadge, ctx, usageNoLabels], [stateText]]);
     for (const [minCols, before, after] of high) {
       const avail = width - visibleLen(join(...before, ...after)) - 2;
       if (avail < Math.min(minCols, natural)) continue;
@@ -483,8 +484,7 @@ function cacheQuotaInfo(cache: Cache | null | undefined, modelDisplay: string, n
   return quotaDisplay([{ label: "", usagePct, reset }]);
 }
 
-// Consumed windows have a fixed reset_time; allow small clock/serialization skew before treating
-// a live consumed payload as a newer window than the cached one (e.g. after a mid-window reset).
+// Allow clock and serialization skew when comparing two window deadlines.
 const windowResetDriftMs = 60 * 1000;
 
 // The buckets a `/usage` refresh cached, minus any whose window has already reset: such a reading
@@ -597,11 +597,10 @@ function mergeQuotaBuckets(
       continue;
     }
 
-    // Consumed windows have a fixed reset_time, and amounts do not tell whether their window is
-    // consumed; if the two live readings' resets diverge beyond clock skew in either direction,
-    // they are different windows (or different accounts), so the active payload stands.
-    const bothConsumed = !percentages || (payloadRemaining < 1 && cacheRemaining < 1);
-    if (bothConsumed && payloadHasReset && cacheHasReset && Math.abs(payloadReset - cacheReset) > windowResetDriftMs) {
+    // Untouched percentages can report floating deadlines. Absolute balances
+    // have no known maximum, so compare their deadlines even when one is zero.
+    const compareResets = !percentages || (payloadRemaining < 1 && cacheRemaining < 1);
+    if (compareResets && payloadHasReset && cacheHasReset && Math.abs(payloadReset - cacheReset) > windowResetDriftMs) {
       continue;
     }
 
