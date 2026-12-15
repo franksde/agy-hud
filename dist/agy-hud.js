@@ -405,7 +405,7 @@ function buildQuotaCache(rawResponse, now) {
   lines.push("=====================");
   return { cache, summary: lines.join("\n") };
 }
-async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
+async function refreshQuota(cachePath, runtime = defaultRuntime(), signal, commit = (save) => save()) {
   const aborted = { ok: false, message: "Quota refresh aborted." };
   if (signal?.aborted) return aborted;
   if ((runtime.platform ?? process.platform) === "win32") {
@@ -421,7 +421,7 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
     const raw = await tryRequest(runtime, hint.port, "", signal);
     if (signal?.aborted) return aborted;
     const built = buildQuotaCache(raw, runtime.now());
-    if (built) return saveQuotaCache(cachePath, built, runtime);
+    if (built) return commit(() => saveQuotaCache(cachePath, built, runtime));
     saveServerHint(cachePath, null, runtime);
   }
   let psOutput;
@@ -468,11 +468,13 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
       if (rawResponse) sawResponse = true;
       const built = buildQuotaCache(rawResponse, runtime.now());
       if (built) {
-        const result = saveQuotaCache(cachePath, built, runtime);
-        if (identity) {
-          saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
-        }
-        return result;
+        return commit(() => {
+          const result = saveQuotaCache(cachePath, built, runtime);
+          if (identity) {
+            saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
+          }
+          return result;
+        });
       }
     }
   }
@@ -2886,14 +2888,22 @@ async function runCli(args, deps = {}) {
       const lockPath = cachePath + ".lock";
       const flags = refreshFlags(args.slice(2));
       const cliVersion = flags.cliVersion;
+      const commit = (save) => {
+        if (!flags.background) return save();
+        return withLockGuard(lockPath, () => {
+          if (!ownsUsageLock(lockPath, flags.lockToken)) throw new Error("Quota refresh lost its lock.");
+          return save();
+        });
+      };
       try {
+        if (flags.background && !ownsUsageLock(lockPath, flags.lockToken)) return 2;
         const existingMarker = readRejectionMarker(cachePath, cliVersion);
         const reprobingExpiredDiscovery = existingMarker !== null && existingMarker.reason === "discovery" && isDiscoveryRetryDue(existingMarker, /* @__PURE__ */ new Date());
         let result = null;
         let resetWarning = null;
         if (existingMarker === null || reprobingExpiredDiscovery) {
           try {
-            result = await (deps.refreshQuota ?? refreshQuota)(cachePath);
+            result = deps.refreshQuota ? await deps.refreshQuota(cachePath) : await refreshQuota(cachePath, void 0, void 0, commit);
           } catch (error) {
             if (!reprobingExpiredDiscovery) {
               throw error;
@@ -2903,7 +2913,8 @@ async function runCli(args, deps = {}) {
               message: `Loopback quota refresh threw: ${error instanceof Error ? error.message : String(error)}`
             };
           }
-          resetWarning = recordAuthRejection(cachePath, result, cliVersion, reprobingExpiredDiscovery);
+          const probeResult = result;
+          resetWarning = commit(() => recordAuthRejection(cachePath, probeResult, cliVersion, reprobingExpiredDiscovery));
         }
         const usageNeeded = result === null || !result.ok && (reprobingExpiredDiscovery || shouldFallbackToUsage(result));
         if (usageNeeded && (!flags.background || cliVersion !== "")) {
@@ -2912,13 +2923,13 @@ async function runCli(args, deps = {}) {
             result = skip;
           } else {
             const startedAt = /* @__PURE__ */ new Date();
+            if (flags.background) commit(() => import_node_fs8.default.utimesSync(lockPath, startedAt, startedAt));
             const outcome = await (deps.usageQuota ?? (() => queryUsage()))();
-            if (flags.background && !ownsUsageLock(lockPath, flags.lockToken)) {
-              stderr("[quota_probe] Discarded stale quota result after lock takeover.\n");
-              return 2;
-            }
-            result = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
-            recordUsageOutcome(cachePath, cliVersion, result.ok);
+            result = commit(() => {
+              const saved = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
+              recordUsageOutcome(cachePath, cliVersion, saved.ok);
+              return saved;
+            });
           }
         }
         result ??= { ok: false, message: "No quota source was tried." };
@@ -2937,7 +2948,9 @@ async function runCli(args, deps = {}) {
       } finally {
         try {
           if (ownsUsageLock(lockPath, flags.lockToken)) {
-            import_node_fs8.default.unlinkSync(lockPath);
+            withLockGuard(lockPath, () => {
+              if (ownsUsageLock(lockPath, flags.lockToken)) import_node_fs8.default.unlinkSync(lockPath);
+            });
           }
         } catch {
         }
@@ -3252,20 +3265,21 @@ function usageRefreshDue(cache, payload, prevState, marker, now) {
   const age = Number.isFinite(cacheTime) ? now.getTime() - cacheTime : Infinity;
   return age < 0 || age > (active ? usageActiveFloorMs : usageIdleFloorMs);
 }
-function removeStaleLock(lockPath, now) {
+function staleLock(name, now) {
+  return Math.abs(now.getTime() - import_node_fs8.default.statSync(name).mtimeMs) > usageLockStaleMs;
+}
+function withLockGuard(lockPath, action) {
   const guard = lockPath + ".reaping";
-  const stale = (name) => Math.abs(now.getTime() - import_node_fs8.default.statSync(name).mtimeMs) > usageLockStaleMs;
-  if (!stale(lockPath)) return false;
   try {
     import_node_fs8.default.mkdirSync(guard, { mode: 448 });
   } catch (error) {
-    if (error.code === "EEXIST" && stale(guard)) import_node_fs8.default.rmdirSync(guard);
-    return false;
+    if (error.code === "EEXIST" && staleLock(guard, /* @__PURE__ */ new Date())) {
+      import_node_fs8.default.rmdirSync(guard);
+    }
+    throw error;
   }
   try {
-    if (!stale(lockPath)) return false;
-    import_node_fs8.default.unlinkSync(lockPath);
-    return true;
+    return action();
   } finally {
     import_node_fs8.default.rmdirSync(guard);
   }
@@ -3273,27 +3287,18 @@ function removeStaleLock(lockPath, now) {
 function takeUsageLock(lockPath, token, now) {
   try {
     import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(lockPath), { recursive: true, mode: 448 });
+    if (import_node_fs8.default.existsSync(lockPath) && !staleLock(lockPath, now)) return false;
+    return withLockGuard(lockPath, () => {
+      if (import_node_fs8.default.existsSync(lockPath)) {
+        if (!staleLock(lockPath, /* @__PURE__ */ new Date())) return false;
+        import_node_fs8.default.unlinkSync(lockPath);
+      }
+      import_node_fs8.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
+      return true;
+    });
   } catch {
     return false;
   }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      import_node_fs8.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
-      return true;
-    } catch (error) {
-      if (error.code !== "EEXIST") {
-        return false;
-      }
-      try {
-        if (attempt !== 0 || !removeStaleLock(lockPath, now)) return false;
-      } catch (takeoverError) {
-        if (takeoverError.code !== "ENOENT") {
-          return false;
-        }
-      }
-    }
-  }
-  return false;
 }
 function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()) {
   try {

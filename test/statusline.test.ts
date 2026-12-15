@@ -1384,6 +1384,7 @@ test("CLI 1.5.30+ follows the auto-compaction percentage, keeping the raw token 
       context_window: { total_input_tokens: 400_000, context_window_size: 1_000_000, used_percentage }
     }, { config: { ...defaultConfig(), multiline, contextValue, color: false } });
   assert.match(show("1.5.30", 50), /Context █████░░░░░ 50% \(400k\/1M raw\)/);
+  assert.match(show("1.5.31", 100), /Context ██████████ 100%/);
   assert.match(show("1.6.0", 0), /Context ░░░░░░░░░░ 0%/);
   assert.match(show("2.0.0", 49.6, false, "percent"), /Ctx 50%\s+\(400k\/1M raw\)/);
   assert.match(show("1.5.30", 50, false, "tokens"), /Ctx 400k\/1M raw/);

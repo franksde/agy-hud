@@ -144,7 +144,10 @@ export function buildQuotaCache(rawResponse: unknown, now: Date): { cache: unkno
   return { cache, summary: lines.join("\n") };
 }
 
-export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = defaultRuntime(), signal?: AbortSignal): Promise<RefreshResult> {
+export async function refreshQuota(
+  cachePath: string, runtime: ProbeRuntime = defaultRuntime(), signal?: AbortSignal,
+  commit: (save: () => RefreshResult) => RefreshResult = save => save()
+): Promise<RefreshResult> {
   const aborted: RefreshResult = { ok: false, message: "Quota refresh aborted." };
   if (signal?.aborted) return aborted;
   // Discovery reads the process list with ps and the listening ports with lsof, neither of which
@@ -163,7 +166,7 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
     const raw = await tryRequest(runtime, hint.port, "", signal);
     if (signal?.aborted) return aborted;
     const built = buildQuotaCache(raw, runtime.now());
-    if (built) return saveQuotaCache(cachePath, built, runtime);
+    if (built) return commit(() => saveQuotaCache(cachePath, built, runtime));
     // This is a disposable discovery hint, never quota or credentials. A concurrent replacement
     // lost here only costs another discovery; it cannot suppress or corrupt the quota refresh.
     saveServerHint(cachePath, null, runtime);
@@ -215,11 +218,13 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
       if (rawResponse) sawResponse = true;
       const built = buildQuotaCache(rawResponse, runtime.now());
       if (built) {
-        const result = saveQuotaCache(cachePath, built, runtime);
-        if (identity) {
-          saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
-        }
-        return result;
+        return commit(() => {
+          const result = saveQuotaCache(cachePath, built, runtime);
+          if (identity) {
+            saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
+          }
+          return result;
+        });
       }
     }
   }
