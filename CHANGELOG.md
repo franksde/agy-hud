@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.23 — 2026-12-15
+
+- On Antigravity CLI 1.5.30+, the context percentage follows the session’s auto-compaction ceiling. Token counts label raw capacity separately, for example `50% (400k/1M raw)`. Older sessions retain the previous calculation.
+- Background refreshes select `agy usage --json` on CLI 1.5.22+ and the legacy print command on older or unrecognized binaries. A failed query never triggers a second quota command.
+- Undated balances can appear from the current session only. Shared cache readings without a reset cannot fill missing balances. Expired windows disappear unless a valid replacement exists.
+- Mixed-version sessions now coordinate discovery and quota queries through one lock. Displaced background processes cannot overwrite a successor’s quota. Refresh scheduling recovers from future cache timestamps and abandoned locks after clock rollback.
+
 ## 0.1.22 — 2026-12-08
 
 - Token decode speed now divides output tokens by `generation time + 1 s` instead of generation time alone, and times replies from 0.5 s instead of 2 s (#24). The first streamed chunk carries roughly one second of tokens whose time is not in `gen_metadata`'s generation duration, so short replies read too fast and fast models whose replies finish under 2 s showed no `tok/s`. Across 18,177 local `gen_metadata` rows (592 conversations), median speed relative to each model's fitted decode rate moves from 2.23× to 0.95× at 0.5–1 s, 1.70× to 0.99× at 1–2 s, and 1.39× to 1.02× at 2–4 s. Replies under 0.5 s continue to show the same model's latest timed speed in the conversation, or none.

@@ -89,7 +89,7 @@ If the live CLI still shows old output, first check that this installed bundle w
 ## HUD Behavior Notes
 
 - `statusline` must stay fast. It should only read stdin, local config, local cache, and cheap local git metadata. The one exception is the optional token line; see [Token Metrics](#token-metrics).
-- Quota probing must write sanitized cache data and send direct requests only to local Antigravity loopback services. Where loopback is refused, the official `agy -p /usage` process handles external requests (see below).
+- Quota probing must write sanitized cache data and send direct requests only to local Antigravity loopback services. Where loopback is refused, the official `agy usage --json` or legacy `agy -p /usage` process handles external requests (see below).
 - The quota cache path defaults to `$XDG_CACHE_HOME/agy-hud/quota_cache.json`, falling back to `$HOME/.cache/agy-hud/quota_cache.json`. Writes always go there. Reads fall back to the pre-0.1.8 path under `$HOME/.gemini/antigravity-cli/scratch/agy-hud/` when no new cache exists yet, so upgrades are seamless.
 - Quota reset comes from the local API `quotaInfo.resetTime`. Display it as an absolute local clock time, not as a live countdown, because a status-line hook cannot update already-rendered text without a redraw.
 - The quota bar is a continuous progress bar derived from the exact quota fraction, 8 cells for a single window and 10 per window when both are shown (`usageBar` in `src/statusline.ts`). It is not five discrete 20% cells; an earlier revision of this file said otherwise, and that never matched the code, the tests, or the READMEs.
@@ -236,10 +236,17 @@ From Antigravity CLI 1.2.2 on (verified on 1.2.11, 1.2.14, 1.2.16, 1.3.5, 1.4.5 
 with `401 missing CSRF token`, and nothing the CLI hands a plugin carries that token: not the
 status-line environment, not hook environments or hook stdin (both measured 2026-09-25). The refusal
 is recorded per CLI version in `<cache>.auth-rejected.d/`, and refreshes for that version run the
-official `agy -p /usage --output-format json` instead (`src/usageCommand.ts`). The design and the
+official `agy usage --json` (PATH CLI 1.5.22+) or `agy -p /usage --output-format json` instead (`src/usageCommand.ts`). The design and the
 measurements behind it are in `docs/superpowers/specs/2026-09-25-usage-command-quota-refresh-design.md`.
 
-- `/usage` spends no quota but starts a whole `agy` for about 7 s. Keep it out of every redraw path,
+- Use the session payload version for the context percentage (1.5.30+ uses the compaction
+  ceiling). The raw model capacity remains the token denominator. Use the PATH binary version
+  for quota command selection. Never try a second quota command after failure.
+- An undated session reading is usable. A shared undated reading is for the manual summary
+  and pacing only. Hide expired windows after merging, even with a stale positive countdown.
+- All background paths share the lock. Keep synchronous creation, takeover, publication and
+  release under the same short guard. Never hold the guard across a probe or child process.
+- Legacy `/usage` spends no quota but starts a whole `agy` for about 7 s. Keep it out of every redraw path,
   keep the single global lock, and keep its floors (60 s active, 5 minutes idle) and backoff. They
   are the answer to "not too often, but never frozen through a long task".
 - On CLI 1.2.2–1.4.6, the `agy` it starts renders the status line as well, several times per run

@@ -316,7 +316,7 @@ CLI 1.5.15 上当前的 Pro 和 Ultra 套餐已将 Gemini 4 Argon 并入共享 G
 
 由于 payload 在轮次内和空闲后会滞后(在 1.2.11 上实测落后过 25 分钟),拒答和查找失败记录按 CLI 版本保存在 `quota_cache.json.auth-rejected.d/`(或 `<AGY_HUD_QUOTA_CACHE>.auth-rejected.d/`),每个版本一个文件。旧的 `quota_cache.json.auth-rejected.json` 文件(或 `<AGY_HUD_QUOTA_CACHE>.auth-rejected.json`)仍可读取。CLI 升级后,新版本在需要刷新时会尝试 loopback。记录仅适用于带有 CLI 版本号的 payload。手动执行 `quota refresh` 始终先试 loopback,探测成功后会清空全部拒绝记录。
 
-需要调用 CLI 刷新配额时,后台先用 `agy --version` 检查 PATH 上的实际版本(超时 2 秒),它可能比打开的会话更新。CLI 1.5.22+ 使用无需启动会话的 [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/),旧版或无法识别版本时使用 `agy -p /usage --output-format json`。每次刷新只调用一条配额命令,失败也不再换另一条重试。刷新节流为活跃或刚结束时每 60 秒一次、空闲时每 5 分钟一次,由带持有者标记的全局锁防并发,超过 2 分钟允许接管。连续失败时退避间隔从 60 秒翻倍至 10 分钟。
+需要调用 CLI 刷新配额时,后台先用 `agy --version` 检查 PATH 上的实际版本(超时 2 秒),它可能比打开的会话更新。CLI 1.5.22+ 使用无需启动会话的 [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/),旧版或无法识别版本时使用 `agy -p /usage --output-format json`。每次刷新只调用一条配额命令,失败也不再换另一条重试。刷新节流为活跃或刚结束时每 60 秒一次、空闲时每 5 分钟一次,由带持有者标记的全局锁防并发,超过 2 分钟允许接管。连续失败时退避间隔从 60 秒翻倍至 10 分钟。首次探测和已回退的会话使用同一把锁。开始查询前刷新锁的时间，失去锁的后台进程不能写回额度。
 
 `/usage` 子进程会设置 `AGY_HUD_NESTED=1`,让 CLI 1.2.2 至 1.4.6 中被嵌套触发的状态栏直接退出,不启动 Node 也不输出任何内容。CLI 1.4.7 及更高版本在 `-p` 模式下已不再调用自定义状态栏。子进程还会设置 `AGY_CLI_DISABLE_AUTO_UPDATE=true`,跳过 `agy` 的 15 分钟更新检查,防止 `agy --bg-updater` 在 Windows 上闪出终端窗口。正常的 `agy` 会话和 `agy update` 不受影响。
 
@@ -328,11 +328,11 @@ CLI 1.5.15 上当前的 Pro 和 Ultra 套餐已将 Gemini 4 Argon 并入共享 G
 
 #### Payload 与 `/usage` 缓存合并规则
 
-没有 `reset_time` 的缓存余量(比例或绝对值)仅在查询开始后 5 分钟内补缺,不覆盖实时读数,不显示倒计时。格式错误的时间戳仍会被拒绝。
+当前会话直接提供的余量即使没有 `reset_time` 也会显示。后台查询会保留这些读数，供手动 `quota refresh` 摘要和刷新节流使用。缓存由多个账号共享，HUD 不会用缺少重置时间的缓存余量补缺或覆盖当前会话。切换账号后可用 `/usage` 核对余量。
 
 以下百分比规则分别应用于 5 小时和周窗口:
 
-- 已过期的正 `reset_time` 在缓存侧会被忽略。在 payload 侧,只要存在有效缓存就会让位;如果该缓存是带占位时间戳的未消耗桶,则还要求缓存的查询开始时间 `timestamp` 落在已结束窗口的 `reset_time` 与当前时间之间。
+- 已过期的正 `reset_time` 在缓存侧会被忽略。在 payload 侧,只要存在有效缓存就会让位;如果该缓存是带占位时间戳的未消耗桶,则还要求缓存的查询开始时间 `timestamp` 落在已结束窗口的 `reset_time` 与当前时间之间。没有有效替代读数时，隐藏已过期的窗口，另一窗口照常显示。
 - 未消耗的 `100%` 缓存桶如果携带 Unix epoch 0(`1970-01-01T00:00:00Z`,CLI 1.5.15+)或 Go 零时间(`0001-01-01T00:00:00Z`),会保留为有效的 `100%` 读数且不显示倒计时。已消耗桶如果只带占位时间戳,在缓存侧会被丢弃,在 payload 侧会让位给有效缓存。
 - 当两边都有效且有消耗(低于 `100%`),并且 payload 的正 `reset_time` 晚于缓存超过 60 秒时,说明服务端中途做了重置,此时采用 payload。反方向绝不覆盖,防止其他账号留下的共享缓存抬高当前账号的余量显示。
 - 其余情况下两边有效读数属于同一窗口,取剩余更低的一方。因为未消耗桶的 `reset_time` 会随查询浮动或停在 epoch 0,重置后刚回到 `100%` 的读数不会在旧窗口过期或缓存刷新前盖掉更低的有效读数。
@@ -372,7 +372,7 @@ Loopback 缓存 JSON 结构:
 
 #### CLI 版本历史与接线方式
 
-- 安装、接线、渲染和 `/usage` 回退均已验证至 Antigravity CLI 1.5.21。loopback 探测验证至 1.1.26,从 1.2.2 起交互式接口拒绝探测。
+- 安装、接线、渲染和 `/usage` 回退均已验证至 Antigravity CLI 1.5.21。loopback 探测验证至 1.1.26,从 1.2.2 起交互式接口拒绝探测。另在 macOS 上用 Bun 1.4.0 验证了 CLI 1.5.31 的 `agy usage --json` 后台查询。
 - `agy-hud` 0.1.8 及更高版本通过 `/statusline` 接线,移除了 CLI 1.1.x 不再识别的旧版 `components` hook。如果还在使用 CLI 1.0.x,请留在 `agy-hud` 0.1.7 或升级 CLI。
 - 如果将 CLI 升级到 1.1.x 后 HUD 消失(因为不再有写 `statusLine.command` 的 install hook),安装最新归档包后执行一次 `/statusline` 即可恢复。
 - 在 CLI 1.3.4 及更高版本上,`doctor` 会对比 `statusLine.command` 与 `agy plugin install` 安装的副本,不一致时会给出警告。
@@ -401,5 +401,5 @@ Loopback 缓存 JSON 结构:
 - `title set`、`get`、`clear` 作用于 `--id` 指定的会话(ID 可用 `agy conversations list` 查看)。不带 `--id` 时使用 `ANTIGRAVITY_CONVERSATION_ID`,`agy` 会为 agent 执行的命令设置它,所以可以直接让 agent 为当前会话执行 `title set <文本>`。你自己输入的命令(包括 `!` 命令)没有这个变量,必须带 `--id`。终端沙箱(`agy --sandbox`)不允许写 `~/.config`,此时命令会报错且不保存任何内容(CLI 1.5.21、macOS 实测)。
 - `show_agent_state` 将 `agent_state` 显示为 `Idle`、`Working`、`Tool`、`Reviewing`、`Thinking`、`Initializing`、`Auth` 或红色 `Error`。
 - `show_cost` 读取 CLI 1.1.21+ 的 `cost.total_usd`,显示在首行或单行末尾。估算值带波浪号如 `~$0.02`,零值显示 `$0.00`,低于 `$0.001` 显示 `<$0.001`。字段缺失、为负数或非有限数值时自动隐藏。该数值不累加 `subagent_usd`,不计算订阅费用,也不作为账单依据。
-- [CLI 1.5.30+](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30) 的上下文进度条与百分比采用官方 `used_percentage`,以实际自动压缩阈值为准。`50% (400k/1M raw)` 中的 1M 是模型原始容量,不是压缩阈值。旧会话或官方百分比缺失、无效时,有 token 计数就按 `total_input_tokens / context_window_size` 计算。双窗口配额会分开显示各自的倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。
+- [CLI 1.5.30+](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30) 的上下文进度条与百分比采用官方 `used_percentage`,以实际自动压缩阈值为准。`50% (400k/1M raw)` 中的 1M 是模型原始容量,不是压缩阈值。旧会话或官方百分比缺失、无效时,有 token 计数就按 `total_input_tokens / context_window_size` 计算。双窗口配额会分开显示各自的倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。例如已用 400k、原始容量 1M、压缩阈值 800k 时，新会话显示 50%，旧版会话显示 40%。
 - `show_tokens` 和 `show_token_speed` 通过 `node:sqlite` 支持 Bun 1.4+、Node 22.13+ 或 23.4+，更旧的 Bun 或 Node 只会跳过这一行。使用 Node 时，要在会话空闲时显示这一行，需要 Node 22.15+、23.10+ 或 24+。输出示例为 `Tokens 100k [in 83k (96% cached) · out 17k]` 接 `TTFT 3.9s │ 104 tok/s`。总量是最近一次回复之后的上下文大小。`out` 是其中由模型生成的部分,从上次上下文压缩之后算起;`in` 是其余内容,例如你的消息、文件和工具结果。百分比是最近一次请求的缓存命中率,即它发送的输入有多少是从提示缓存读取的(70% 及以上为绿色,30% 及以上为黄色)。使用 Orchestrator 模型时,在规划模型和执行模型之间切换会让命中率和总量跳动,因为两个模型各有自己的缓存和提示词;这时行首会标出作答的模型,例如 `4 Hydrogen High │ Tokens …`(终端足够宽时)。这些数不跨请求累加。输入与输出的划分由每次请求的大小推算,回退或小幅压缩之后 `out` 可能偏大。总量可能比 Context 那一段略小,因为后者用的是 CLI 自己的计数。输出速度是纯吐字速度:输出 token(含思考 token)除以生成耗时加 1 秒,不含 TTFT 和工具执行。多加的 1 秒折算首个流式分块一次带来、生成耗时里没有计入的那批 token。生成不足 0.5 秒的回复太短,测不准,这时沿用本会话里同一模型最近一次测到的速度,没有就不显示。速度放在行尾以免宽度变化挤动其他字段。终端较窄时,先去掉 Orchestrator 的模型名,再把计数缩短为 `Tokens 100k (96% hit)`,然后依次省略 TTFT 和速度。单行模式使用这个短写法,带速度、不带 TTFT,空间不够时先省略速度再省略计数。这两个选项在首次模型回复后出现，读取 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`，`agy-hud` 不保存 token 数据。SQLite 可能更新已有的共享索引，见[隐私与安全](#隐私与安全)。
