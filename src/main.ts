@@ -231,7 +231,11 @@ function shouldUseProcessCWD(payloadCWD: string): boolean {
   if (payloadCWD.trim() === "") {
     return true;
   }
-  return path.basename(process.cwd()) === path.basename(payloadCWD);
+  try {
+    return path.basename(process.cwd()) === path.basename(payloadCWD);
+  } catch {
+    return false;
+  }
 }
 
 function validGitCandidatePath(candidate: string): boolean {
