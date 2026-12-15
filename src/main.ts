@@ -882,7 +882,9 @@ function usageRefreshDue(
 // same old mtime and the slower one can rename the winner's newly created lock.
 function removeStaleLock(lockPath: string, now: Date): boolean {
   const guard = lockPath + ".reaping";
-  const stale = (name: string) => now.getTime() - fs.statSync(name).mtimeMs > usageLockStaleMs;
+  // After a clock rollback an abandoned lock can be hours ahead. Allow small
+  // filesystem clock differences in either direction before taking it over.
+  const stale = (name: string) => Math.abs(now.getTime() - fs.statSync(name).mtimeMs) > usageLockStaleMs;
   if (!stale(lockPath)) return false;
   try {
     fs.mkdirSync(guard, { mode: 0o700 });

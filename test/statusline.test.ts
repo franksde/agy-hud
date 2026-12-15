@@ -222,6 +222,7 @@ test("an absolute cache without a live reset cannot override a live absolute pay
 test("an absolute sentinel cache still shows by itself or wins a comparison without a live payload reset", () => {
   for (const cacheReset of amountCacheResets) {
     assert.equal(renderUsageWithCachedAmount(undefined, cacheReset), "Usage 0 left");
+    assert.equal(renderUsageWithCachedAmount(undefined, cacheReset, "2026-12-01T12:01:00Z"), undefined);
     assert.equal(renderUsageWithCachedAmount({ remaining_amount: 100 }, cacheReset), "Usage 0 left");
   }
 });

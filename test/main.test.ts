@@ -2420,7 +2420,8 @@ test("future cache timestamps cannot postpone discovery or either usage gate", a
   assert.equal(result.calls.usage, 1);
 });
 
-test("first discovery in a second CLI version respects the active fallback lock", async () => {
+test("first discovery in a second CLI version respects the active fallback lock", async t => {
+  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
   const f = homeFixture();
   writeUsageCache(f.writePath, 600000);
   writeAuthRejected(f, "1.5.30");
@@ -2431,7 +2432,10 @@ test("first discovery in a second CLI version respects the active fallback lock"
     const when = new Date(Date.now() - age);
     fs.utimesSync(lock, when, when);
     writeRefreshState(f.writePath, "working");
-    await runStatuslineInHome(f, versionedPayload("1.5.31", "idle"));
+    const probes = await runIdleTransition(f, versionedPayload("1.5.31", "idle"), { ok: false, message: "no ports" });
+    assert.equal(probes, 1);
+    assert.equal(fs.existsSync(authRejectedVersionPath(f, "1.5.31")), false);
+    assert.equal(calls.filter(call => call.args.includes("--background")).length, 1);
     assert.equal(fs.readFileSync(lock, "utf8"), owner);
   }
 });
@@ -2475,4 +2479,31 @@ test("a stale-lock contender cannot displace a fresh owner after observing the o
   await runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
   assert.equal(replaced, true);
   assert.equal(fs.readFileSync(lock, "utf8"), "successor");
+});
+
+test("clock rollback and abandoned cleanup guards cannot strand background refreshes", async t => {
+  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
+  for (const offset of [-180000, 3600000]) {
+    const f = homeFixture();
+    writeUsageCache(f.writePath, 600000);
+    writeAuthRejected(f, "1.5.31");
+    const lock = f.writePath + ".lock";
+    const guard = lock + ".reaping";
+    const redraw = () => runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
+    const before = calls.length;
+    fs.writeFileSync(lock, "old");
+    const when = new Date(Date.now() + offset);
+    fs.utimesSync(lock, when, when);
+    fs.mkdirSync(guard);
+    await redraw();
+    assert.equal(fs.existsSync(guard), true);
+    assert.equal(calls.length, before);
+    fs.utimesSync(guard, when, when);
+    await redraw();
+    assert.equal(fs.existsSync(guard), false);
+    await redraw();
+    assert.equal(calls.length, before + 1);
+    assert.notEqual(fs.readFileSync(lock, "utf8"), "old");
+    assert.equal(fs.existsSync(guard), false);
+  }
 });

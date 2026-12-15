@@ -3254,7 +3254,7 @@ function usageRefreshDue(cache, payload, prevState, marker, now) {
 }
 function removeStaleLock(lockPath, now) {
   const guard = lockPath + ".reaping";
-  const stale = (name) => now.getTime() - import_node_fs8.default.statSync(name).mtimeMs > usageLockStaleMs;
+  const stale = (name) => Math.abs(now.getTime() - import_node_fs8.default.statSync(name).mtimeMs) > usageLockStaleMs;
   if (!stale(lockPath)) return false;
   try {
     import_node_fs8.default.mkdirSync(guard, { mode: 448 });

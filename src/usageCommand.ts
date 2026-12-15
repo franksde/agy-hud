@@ -82,6 +82,8 @@ export function parseUsageOutput(stdout: string): Record<string, CachedQuotaBuck
         continue;
       }
       if (reset !== undefined && (typeof reset !== "string" || !Number.isFinite(Date.parse(reset)))) continue;
+      // Keep undated results for the manual summary and normal refresh pacing
+      // even when every bucket lacks a reset. Rendering filters shared samples.
       const timing = reset === undefined ? {} : { reset_time: reset };
       if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
         quota[id] = { remaining_fraction: fraction, ...timing };
