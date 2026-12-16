@@ -2586,7 +2586,8 @@ test("Orchestrator settings are read once, bounded, and only for Orchestrator se
   const cfg = { ...defaultConfig(), color: false, showIcons: false, showGitBranch: false, showTokens: true };
   const metrics = { inputTokens: 90_000, outputTokens: 10_000, model: "Gemini 4 Hydrogen (High)" };
   const open = t.mock.method(fs, "openSync");
-  const settingsOpens = () => open.mock.calls.filter((call) => String(call.arguments[0]) === settings).length;
+  // Node 18's writeFileSync opens through fs.openSync with "w"; only the HUD's reads count.
+  const settingsOpens = () => open.mock.calls.filter((call) => String(call.arguments[0]) === settings && call.arguments[1] !== "w").length;
   const run = (model: unknown, config = cfg) =>
     renderStatusline(JSON.stringify({ terminal_width: 160, plan_tier: "Ultra", model }), config, null, metrics, { homedir: home }).split("\n");
   const write = (orchestrator: unknown, padding = "") =>
