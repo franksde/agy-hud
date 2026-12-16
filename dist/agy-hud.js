@@ -2764,7 +2764,11 @@ function shouldUseProcessCWD(payloadCWD) {
   if (payloadCWD.trim() === "") {
     return true;
   }
-  return import_node_path7.default.basename(process.cwd()) === import_node_path7.default.basename(payloadCWD);
+  try {
+    return import_node_path7.default.basename(process.cwd()) === import_node_path7.default.basename(payloadCWD);
+  } catch {
+    return false;
+  }
 }
 function validGitCandidatePath(candidate) {
   const trimmed = candidate.trim();

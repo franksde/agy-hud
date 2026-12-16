@@ -664,6 +664,31 @@ test("renderStatusline does not show git segment when branch cannot be resolved"
   assert.doesNotMatch(strip(renderStatusline(payload, defaultConfig(), null)), //);
 });
 
+test("renderStatusline survives process.cwd() EPERM and falls back to env branch", t => {
+  t.mock.method(process, "cwd", () => {
+    throw Object.assign(new Error("EPERM: operation not permitted, uv_cwd"), { code: "EPERM" });
+  });
+  const payload = JSON.stringify({
+    cwd: "/Volumes/T9/project",
+    model: { display_name: "Gemini 3.5 Flash (High)" },
+    context_window: { used_percentage: 12 },
+    agent_state: "idle",
+    plan_tier: "Google AI Pro",
+    terminal_width: 120
+  });
+
+  withEnv({ AGY_HUD_GIT_BRANCH: undefined }, () => {
+    const out = strip(renderStatusline(payload, defaultConfig(), null));
+    assert.match(out, /3\.5 Flash High/);
+    assert.doesNotMatch(out, //);
+  });
+
+  withEnv({ AGY_HUD_GIT_BRANCH: "main" }, () => {
+    const out = strip(renderStatusline(payload, defaultConfig(), null));
+    assert.match(out, / main/);
+  });
+});
+
 test("renderStatusline fallbacks for empty and malformed input", () => {
   for (const input of ["", "not json", "{'bad':"]) {
     assert.equal(renderStatusline(input, defaultConfig(), null), "agy-hud");
