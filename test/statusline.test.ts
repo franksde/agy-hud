@@ -1,11 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { strip, visibleLen } from "../src/ansi";
 import { defaultConfig, Config } from "../src/config";
-import { renderStatusline } from "../src/main";
 import { Cache } from "../src/quota";
 import { OrchestratorConfig, Payload, render, shortModelName, formatCost } from "../src/statusline";
 
@@ -1649,85 +1647,145 @@ test("single-line labels preserve token details with used percentages and absolu
   assert.match(show(200, true), /Usage 5h 18% \(1h 52m\) \| 7d 12\.5 left \(4d 21h\).*104 tok\/s/);
 });
 
-test("Orchestrator displays planner/executor pair and active turn role cleanly", () => {
-  const cfg = { ...defaultConfig(), color: false, showIcons: false, showTokens: true, showTokenSpeed: true };
-  const baseMetrics = { inputTokens: 191_000, cacheHitRatio: 0.99, outputTokens: 74_000, ttftSeconds: 4.1, tokensPerSecond: 102 };
-  const run = (model: Payload["model"], answeredModel?: string, orchestrator?: OrchestratorConfig | null) =>
-    render(
-      { ...fixturePayload(), terminal_width: 160, plan_tier: "Ultra", model },
-      {
-        config: cfg,
-        orchestrator,
-        tokenMetrics: answeredModel ? { ...baseMetrics, model: answeredModel } : null
-      }
-    ).split("\n");
 
-  // Default presets without overrides.
-  const neonPlan = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Neon (High)");
-  assert.match(neonPlan[0], /^Orch \(Neon\/Hydro\) \| Ultra/);
-  assert.match(neonPlan[2], /^↳ Plan · 4 Neon High │ Tokens /);
+const orchMetrics = { inputTokens: 191_000, cacheHitRatio: 0.99, outputTokens: 74_000, ttftSeconds: 4.1, tokensPerSecond: 102 };
+const orchRest = "Tokens 265k [in 191k (99% cached) · out 74k] │ TTFT 4.1s │ 102 tok/s";
+const neonHydro: OrchestratorConfig = { planner: "Gemini 4 Neon (Low)", executor: "Gemini 4 Hydrogen (Low)" };
 
-  const neonExec = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Hydrogen (High)");
-  assert.match(neonExec[2], /^↳ Exec · 4 Hydrogen High │ Tokens /);
+function renderOrch(
+  orchestrator: OrchestratorConfig | null | undefined,
+  answered = "Gemini 4 Hydrogen (High)",
+  model: Payload["model"] = { display_name: "Orchestrator (Neon)" },
+  extra: Partial<Config> = {},
+  width = 160
+): string {
+  const config = { ...defaultConfig(), color: false, showIcons: false, showTokens: true, showTokenSpeed: true, ...extra };
+  return render(
+    { ...fixturePayload(), terminal_width: width, plan_tier: "Ultra", model },
+    { config, gitBranch: "main", orchestrator, tokenMetrics: { ...orchMetrics, model: answered } }
+  );
+}
 
-  assert.match(run({ display_name: "Orchestrator (Carbon)" })[0], /^Orch \(Carbon\/Hydro\) \| Ultra/);
-  assert.match(run({ id: "gemini-pro-orchestrator", display_name: "" })[0], /^Orch \(Carbon\/Hydro\) \| Ultra/);
-  assert.match(run({ display_name: "Orchestrator (Argon)" })[0], /^Orch \(Argon\/Hydro\) \| Ultra/);
+test("Orchestrator role comes from the configured model families only", () => {
+  const lines = (cfg: OrchestratorConfig, answered: string) => renderOrch(cfg, answered).split("\n");
+  // Effort is ignored: the config says Neon Low, the answer Neon High, and it is still the planner.
+  const plan = lines(neonHydro, "Gemini 4 Neon (High)");
+  assert.equal(plan[0], "Orch (Neon/Hydro) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(plan[2], `↳ Plan · 4 Neon High │ ${orchRest}`);
+  assert.equal(lines(neonHydro, "Gemini 4 Hydrogen (Low)")[2], `↳ Exec · 4 Hydrogen Low │ ${orchRest}`);
+  // A family that is neither side gets no role and no arrow on line 3, exactly as main renders it.
+  // The badge describes the settings, not the answer, so line 1 keeps it.
+  const neither = lines(neonHydro, "Gemini 4 Carbon (High)");
+  assert.equal(neither[0], "Orch (Neon/Hydro) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(neither[2], `4 Carbon High │ ${orchRest}`);
+  // Without token metrics there is no answering model and no line 3; the badge still shows.
+  const config = { ...defaultConfig(), color: false, showIcons: false, showTokens: true, showTokenSpeed: true };
+  const noMetrics = render(
+    { ...fixturePayload(), terminal_width: 160, plan_tier: "Ultra", model: { display_name: "Orchestrator (Neon)" } },
+    { config, gitBranch: "main", orchestrator: neonHydro, tokenMetrics: null }
+  );
+  assert.equal(noMetrics, "Orch (Neon/Hydro) | Ultra │ agy-hud │ main │ Idle\nContext █░░░░░░░░░ 12%");
 
-  const bareOrch = run({ display_name: "Orchestrator" }, "Gemini 4 Neon (High)");
-  assert.match(bareOrch[0], /^Orch \| Ultra/);
-  assert.match(bareOrch[2], /^↳ 4 Neon High │ Tokens /);
-
-  // Custom planner/executor overrides via display names, model IDs, and gemini-api:// URIs.
-  const customOrch: OrchestratorConfig = {
-    planner: "Gemini 4 Carbon (High)",
-    executor: "Gemini 4 Neon (High)"
-  };
-  const customPlan = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Carbon (High)", customOrch);
-  assert.match(customPlan[0], /^Orch \(Carbon\/Neon\) \| Ultra/);
-  assert.match(customPlan[2], /^↳ Plan · 4 Carbon High │ Tokens /);
-
-  const customExec = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Neon (High)", customOrch);
-  assert.match(customExec[0], /^Orch \(Carbon\/Neon\) \| Ultra/);
-  assert.match(customExec[2], /^↳ Exec · 4 Neon High │ Tokens /);
-
-  const idOrch: OrchestratorConfig = {
+  // CLI IDs, gemini-api URIs and display labels of the same model meet in one normalizer.
+  const ids: OrchestratorConfig = {
     planner: "gemini-4-carbon-high",
     executor: "gemini-api://internal.example.com/models/gemini-4-neon-high"
   };
-  const idExec = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Neon (High)", idOrch);
-  assert.match(idExec[0], /^Orch \(Carbon\/Neon\) \| Ultra/);
-  assert.doesNotMatch(idExec[0], /internal\.example\.com/);
-  assert.match(idExec[2], /^↳ Exec · 4 Neon High │ Tokens /);
+  const idExec = renderOrch(ids, "Gemini 4 Neon (High)");
+  assert.equal(idExec.split("\n")[0], "Orch (Carbon/Neon) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(idExec.split("\n")[2], `↳ Exec · 4 Neon High │ ${orchRest}`);
+  assert.doesNotMatch(idExec, /internal|example/);
+  const claude: OrchestratorConfig = { planner: "claude-sonnet-4-6", executor: "Gemini 4 Hydrogen (High)" };
+  assert.equal(lines(claude, "Claude Sonnet 4.6 (Thinking)")[2], `↳ Plan · Sonnet 4.6 │ ${orchRest}`);
 
-  // Same-family different-effort overrides distinguish Plan vs Exec.
-  const effortOrch: OrchestratorConfig = {
-    planner: "Gemini 4 Neon (XHigh)",
-    executor: "Gemini 4 Neon (Medium)"
-  };
-  const effPlan = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Neon (XHigh)", effortOrch);
-  assert.match(effPlan[0], /^Orch \(Neon XHigh\/Med\) \| Ultra/);
-  assert.match(effPlan[2], /^↳ Plan · 4 Neon XHigh │ Tokens /);
-  const effExec = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Neon (Medium)", effortOrch);
-  assert.match(effExec[2], /^↳ Exec · 4 Neon Med │ Tokens /);
+  // One family on both sides is no pair: lines 1 and 3 are exactly what main renders, whatever the efforts.
+  for (const same of [
+    { planner: "Gemini 4 Neon (XHigh)", executor: "Gemini 4 Neon (Medium)" },
+    { planner: "claude-opus-5.5-thinking", executor: "Claude Opus 5.5 (Thinking)" }
+  ]) {
+    for (const answered of ["Gemini 4 Neon (XHigh)", "Claude Opus 5.5 (Thinking)"]) {
+      assert.equal(renderOrch(same, answered), renderOrch(undefined, answered), JSON.stringify(same));
+      assert.equal(renderOrch(same, answered, undefined, { multiline: false }), renderOrch(undefined, answered, undefined, { multiline: false }));
+    }
+  }
 
-  // Identical planner and executor omit ambiguous Plan/Exec label.
-  const sameOrch: OrchestratorConfig = {
-    planner: "Gemini 4 Neon (High)",
-    executor: "Gemini 4 Neon (High)"
-  };
-  const sameLines = run({ display_name: "Orchestrator (Neon)" }, "Gemini 4 Neon (High)", sameOrch);
-  assert.match(sameLines[0], /^Orch \(Neon\) \| Ultra/);
-  assert.match(sameLines[2], /^↳ 4 Neon High │ Tokens /);
+  // Narrow terminals drop the model after the role first, then the role, then fall back to main's order.
+  const at = (answered: string, width: number) => renderOrch(neonHydro, answered, undefined, {}, width).split("\n")[2];
+  for (const [answered, role, name] of [
+    ["Gemini 4 Hydrogen (High)", "Exec", "4 Hydrogen High"],
+    ["Gemini 4 Neon (Low)", "Plan", "4 Neon Low"]
+  ]) {
+    const roleWidth = visibleLen(`↳ ${role} · ${name} │ ${orchRest}`);
+    const roleOnlyWidth = visibleLen(`↳ ${role} │ ${orchRest}`);
+    assert.equal(at(answered, roleWidth), `↳ ${role} · ${name} │ ${orchRest}`);
+    assert.equal(at(answered, roleWidth - 1), `↳ ${role} │ ${orchRest}`);
+    assert.equal(at(answered, 80), `↳ ${role} │ ${orchRest}`);
+    assert.equal(at(answered, roleOnlyWidth), `↳ ${role} │ ${orchRest}`);
+    // Below that, line 3 is whatever main renders for the same width.
+    for (const width of [roleOnlyWidth - 1, visibleLen(orchRest), 60, 30]) {
+      assert.equal(at(answered, width), renderOrch(undefined, answered, undefined, {}, width).split("\n")[2], `${role} ${width}`);
+    }
+    assert.equal(at(answered, roleOnlyWidth - 1), orchRest);
+  }
+  // show_model off hides the answering model on line 3, and the role with it.
+  const hidden = renderOrch(neonHydro, "Gemini 4 Neon (Low)", undefined, { showModel: false }, 160).split("\n")[2];
+  assert.equal(hidden, orchRest);
 });
 
-test("Orchestrator expanded pair badge uses only spare columns in multiline and single-line modes", () => {
-  const orch: OrchestratorConfig = {
-    planner: "Gemini 4 Carbon (High)",
-    executor: "Gemini 4 Neon (High)"
-  };
-  const payload: Payload = {
+test("Orchestrator without a usable planner/executor pair renders exactly as before", () => {
+  // Captured from main (ae0b41b) for the same payloads; no setting may change these bytes.
+  const before: Array<[Payload["model"], number, string, string]> = [
+    [{ display_name: "Orchestrator (Neon)" }, 160,
+      `Orch Neon | Ultra │ agy-hud │ main │ Idle\nContext █░░░░░░░░░ 12%\n4 Hydrogen High │ ${orchRest}`,
+      "Orch Neon | Ultra  Ctx 12%  (125k/1M)  █░░░░░░░░░  Tokens 265k (99% hit)  102 tok/s  Idle"],
+    [{ display_name: "Orchestrator (Neon)" }, 60,
+      "Orch Neon | Ultra │ agy-hud │ main │ Idle\nContext █░░░░░░░░░ 12%\nTokens 265k (99% hit) │ TTFT 4.1s │ 102 tok/s",
+      "Orch Neon | Ultra  Ctx 12%  (125k/1M)  █░░░░░░░░░  Idle"],
+    [{ display_name: "Orchestrator" }, 160,
+      `Orch | Ultra │ agy-hud │ main │ Idle\nContext █░░░░░░░░░ 12%\n4 Hydrogen High │ ${orchRest}`,
+      "Orch | Ultra  Ctx 12%  (125k/1M)  █░░░░░░░░░  Tokens 265k (99% hit)  102 tok/s  Idle"],
+    [{ id: "gemini-pro-orchestrator-neon", display_name: "" }, 160,
+      `gemini-pro-orch... | Ultra │ agy-hud │ main │ Idle\nContext █░░░░░░░░░ 12%\n4 Hydrogen High │ ${orchRest}`,
+      "gemini-pro-orch... | Ultra  Ctx 12%  (125k/1M)  █░░░░░░░░░  Tokens 265k (99% hit)  102 tok/s  Idle"],
+    // main reads display_name || id: a named model is not an Orchestrator whatever its id says.
+    [{ display_name: "Automatic", id: "gemini-pro-orchestrator-neon" }, 160,
+      `Automatic | Ultra │ agy-hud │ main │ Idle\nContext █░░░░░░░░░ 12%\n${orchRest}`,
+      "Automatic | Ultra  Ctx 12%  (125k/1M)  █░░░░░░░░░  Tokens 265k (99% hit)  102 tok/s  Idle"]
+  ];
+  const hydro = "Gemini 4 Hydrogen (Low)";
+  const unusable: Array<OrchestratorConfig | null | undefined> = [
+    undefined,
+    null,
+    {},
+    { planner: "Gemini 4 Neon (Low)" },
+    { executor: hydro },
+    { planner: 4 as unknown as string, executor: hydro },
+    { planner: "   ", executor: hydro },
+    ...["user@example.com", "/Users/alice/secret", "https://internal.corp/model", "gemini-api://bad-host/no-models-slug",
+      "Carbon\x1b[31mEvil", "\nCarbon", "Carbon\n", "Gemini 4 Carbon (High)".padEnd(65, "x")].flatMap((bad) => [
+      { planner: bad, executor: hydro },
+      { planner: "Gemini 4 Neon (Low)", executor: bad }
+    ]),
+    { planner: "Gemini 4 Neon (Low)", executor: 4 as unknown as string },
+    { planner: "Gemini 4 Neon (Low)", executor: "   " }
+  ];
+  for (const orchestrator of unusable) {
+    for (const [model, width, multi, single] of before) {
+      const label = `${JSON.stringify(orchestrator)} ${JSON.stringify(model)} ${width}`;
+      assert.equal(renderOrch(orchestrator, undefined, model, {}, width), multi, label);
+      assert.equal(renderOrch(orchestrator, undefined, model, { multiline: false }, width), single, label);
+    }
+  }
+  // A usable pair changes nothing for a session main does not treat as an Orchestrator.
+  const [automatic, autoWidth, autoMulti, autoSingle] = before[before.length - 1];
+  assert.equal(renderOrch(neonHydro, undefined, automatic, {}, autoWidth), autoMulti);
+  assert.equal(renderOrch(neonHydro, undefined, automatic, { multiline: false }, autoWidth), autoSingle);
+});
+
+test("Orchestrator pair badge only takes spare columns", () => {
+  const payload = (width: number): Payload => ({
     ...fixturePayload(),
+    terminal_width: width,
     cwd: "/work/agent-forum",
     plan_tier: "Ultra",
     conversation_title: "Fix login timeout",
@@ -1737,85 +1795,48 @@ test("Orchestrator expanded pair badge uses only spare columns in multiline and 
       "gemini-5h": { remaining_fraction: 0.82, reset_in_seconds: 6720 },
       "gemini-weekly": { remaining_fraction: 0.99, reset_in_seconds: 421200 }
     }
-  };
-  const tokenMetrics = { inputTokens: 90_000, outputTokens: 10_000, cacheHitRatio: 0.96, tokensPerSecond: 104 };
-
-  // Multiline: when compact badge + cwd + branch + title + state + cost fits, (Carbon/Neon) yields
-  // back to Orch Carbon rather than dropping cost or title.
-  const multiCfg = { ...defaultConfig(), color: false, showIcons: false, showTitle: true };
-  const wideLine1 = render({ ...payload, terminal_width: 180 }, { config: multiCfg, gitBranch: "main", orchestrator: orch }).split("\n")[0];
-  assert.match(wideLine1, /^Orch \(Carbon\/Neon\) \| Ultra │ agent-forum │ main │ Fix login timeout │ Idle │ \$0\.42$/);
-  const compactWidth = visibleLen(wideLine1.replace("Orch (Carbon/Neon)", "Orch Carbon"));
-  const tightLine1 = render({ ...payload, terminal_width: compactWidth }, { config: multiCfg, gitBranch: "main", orchestrator: orch }).split("\n")[0];
-  assert.equal(tightLine1, "Orch Carbon | Ultra │ agent-forum │ main │ Fix login timeout │ Idle │ $0.42");
-
-  // Single-line: expanded badge yields to Orch Carbon rather than dropping tok/s or quota labels.
-  const singleCfg = {
-    ...defaultConfig(),
-    multiline: false,
-    color: false,
-    showIcons: false,
-    showTokens: true,
-    showTokenSpeed: true,
-    showQuotaLabels: true
-  };
-  const wideSingle = render({ ...payload, terminal_width: 220 }, { config: singleCfg, tokenMetrics, orchestrator: orch });
-  assert.match(wideSingle, /^Orch \(Carbon\/Neon\) \| Ultra .*Usage 5h .*7d .*104 tok\/s/);
-  const tightSingleWidth = visibleLen(wideSingle.replace("Orch (Carbon/Neon)", "Orch Carbon"));
-  const tightSingle = render({ ...payload, terminal_width: tightSingleWidth }, { config: singleCfg, tokenMetrics, orchestrator: orch });
-  assert.match(tightSingle, /^Orch Carbon \| Ultra .*Usage 5h .*7d .*104 tok\/s/);
-  assert.ok(visibleLen(tightSingle) <= tightSingleWidth);
-});
-
-test("Orchestrator settings reject unsafe paths, emails, URLs, and control characters", () => {
-  const cfg = { ...defaultConfig(), color: false, showIcons: false };
-  const unsafeValues = [
-    "user@example.com",
-    "/Users/alice/secret",
-    "https://internal.corp/model",
-    "gemini-api://bad-host/no-models-slug",
-    "Carbon\x1b[31mEvil",
-    "Carbon\nInjected"
-  ];
-  for (const bad of unsafeValues) {
-    const out = render(
-      { ...fixturePayload(), terminal_width: 160, plan_tier: "Ultra", model: { display_name: "Orchestrator (Neon)" } },
-      { config: cfg, orchestrator: { planner: bad, executor: bad } }
-    );
-    assert.match(out.split("\n")[0], /^Orch \(Neon\/Hydro\) \| Ultra/);
-    assert.doesNotMatch(out, /example\.com|alice|internal\.corp|bad-host|Evil|Injected/);
-  }
-
-  // End-to-end renderStatusline reads orchestrator overrides from settings.json under homedir.
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-orch-"));
-  try {
-    const cliDir = path.join(tmpHome, ".gemini", "antigravity-cli");
-    fs.mkdirSync(cliDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(cliDir, "settings.json"),
-      JSON.stringify({
-        model: "Orchestrator (Neon)",
-        orchestrator: {
-          planner: "Gemini 4 Carbon (High)",
-          executor: "Gemini 4 Neon (High)"
+  });
+  const tokenMetrics = { ...orchMetrics, model: "Gemini 4 Hydrogen (High)" };
+  // Long family names have no cap of their own: only the line's spare columns decide.
+  for (const [pair, badge] of [
+    [neonHydro, "Orch (Neon/Hydro)"],
+    [{ planner: "Claude Sonnet 4.6", executor: "Claude Opus 5.5" }, "Orch (Sonnet 4.6/Opus 5.5)"]
+  ] as const) {
+    let expanded = 0;
+    for (const multiline of [true, false]) {
+      for (const titlePriority of ["low", "high"] as const) {
+        for (const showQuotaLabels of [false, true]) {
+          const config = { ...defaultConfig(), multiline, titlePriority, showQuotaLabels, showTitle: true, showTokens: true, showTokenSpeed: true, showIcons: false };
+          for (let width = 1; width <= 220; width++) {
+            const plain = render(payload(width), { config, gitBranch: "main", tokenMetrics }).split("\n");
+            const paired = render(payload(width), { config, gitBranch: "main", tokenMetrics, orchestrator: pair }).split("\n");
+            const label = `multiline=${multiline} ${titlePriority} labels=${showQuotaLabels} width=${width}`;
+            assert.ok(visibleLen(paired[0]) <= width, label);
+            if (paired[0] !== plain[0]) expanded++;
+            // Undo the badge and the rest of the line is what main chose: nothing was given up for it.
+            assert.equal(paired[0].replace(badge, "Orch Neon"), plain[0], label);
+            assert.equal(paired[1], plain[1], label);
+            // Line 3 either carries the role ahead of main's full token line, or is main's line 3.
+            if (multiline) {
+              assert.ok(visibleLen(paired[2]) <= width, label);
+              const line3 = strip(paired[2]);
+              const rest = line3.replace(/^↳ Exec(?: · 4 Hydrogen High)? │ /, "");
+              if (rest === line3) assert.equal(paired[2], plain[2], label);
+              else assert.equal(rest, orchRest, label);
+            }
+          }
         }
-      })
-    );
-    const out = renderStatusline(
-      JSON.stringify({
-        ...fixturePayload(),
-        terminal_width: 160,
-        plan_tier: "Ultra",
-        model: { display_name: "Orchestrator (Neon)" }
-      }),
-      { ...cfg, showTokens: true, showTokenSpeed: true },
-      null,
-      { inputTokens: 191_000, cacheHitRatio: 0.99, outputTokens: 74_000, ttftSeconds: 4.1, tokensPerSecond: 102, model: "Gemini 4 Neon (High)" },
-      { homedir: tmpHome }
-    ).split("\n");
-    assert.match(out[0], /^Orch \(Carbon\/Neon\) \| Ultra/);
-    assert.match(out[2], /^↳ Exec · 4 Neon High │ Tokens /);
-  } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
+    assert.ok(expanded > 0, badge);
   }
+  // The Claude pair shows on a wide terminal and falls back to the compact name on a narrow one.
+  const claudePair = { planner: "Claude Sonnet 4.6", executor: "Claude Opus 5.5" };
+  const wide = renderOrch(claudePair, "Claude Opus 5.5 (Thinking)", undefined, {}, 160).split("\n");
+  assert.equal(wide[0], "Orch (Sonnet 4.6/Opus 5.5) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(wide[2], `↳ Exec · Opus 5.5 │ ${orchRest}`);
+  const fits = visibleLen(wide[0]);
+  assert.equal(renderOrch(claudePair, undefined, undefined, {}, fits).split("\n")[0], wide[0]);
+  assert.equal(renderOrch(claudePair, undefined, undefined, {}, fits - 1).split("\n")[0],
+    renderOrch(undefined, undefined, undefined, {}, fits - 1).split("\n")[0]);
 });

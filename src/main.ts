@@ -8,7 +8,7 @@ import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchMo
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
 import { branch as gitBranch } from "./gitinfo";
-import { OrchestratorConfig, Payload, render } from "./statusline";
+import { isOrchestrator, OrchestratorConfig, Payload, render } from "./statusline";
 import {
   clearCustomTitle,
   getCustomTitle,
@@ -48,42 +48,33 @@ export interface SummaryRenderDeps {
 
 const maxSettingsBytes = 256 * 1024;
 
-function readOrchestratorSettings(homedir?: string): OrchestratorConfig | undefined {
-  const home = homedir ?? os.homedir();
-  if (!home) {
-    return undefined;
-  }
-  const settingsPath = path.join(home, ".gemini", "antigravity-cli", "settings.json");
-  let raw: string;
+// orchestrator.planner / executor from the CLI settings. One open, then fstat and a bounded read on
+// that descriptor: a FIFO opens without blocking (O_NONBLOCK, absent on Windows) and is refused as not
+// a regular file, and a file that grows past the cap is refused, not cut. Any failure is no setting.
+function readOrchestratorSettings(homeArg: string | undefined): OrchestratorConfig | undefined {
+  let fd: number | undefined;
   try {
-    const stat = fs.statSync(settingsPath);
-    if (!stat.isFile() || stat.size > maxSettingsBytes) {
-      return undefined;
+    // An empty or relative home would resolve against the user's workspace.
+    const home = homeArg ?? os.homedir();
+    if (!path.isAbsolute(home)) return undefined;
+    const file = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    if (!fs.fstatSync(fd).isFile()) return undefined;
+    const buf = Buffer.allocUnsafe(maxSettingsBytes + 1);
+    let size = 0;
+    let n = 1;
+    while (n > 0 && size < buf.length) {
+      n = fs.readSync(fd, buf, size, buf.length - size, null);
+      size += n;
     }
-    raw = fs.readFileSync(settingsPath, "utf8");
+    if (size > maxSettingsBytes) return undefined;
+    const orchestrator = JSON.parse(stripBom(buf.toString("utf8", 0, size)))?.orchestrator;
+    return orchestrator && typeof orchestrator === "object" ? orchestrator : undefined;
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* ignore */ }
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stripBom(raw));
-  } catch {
-    return undefined;
-  }
-  if (!parsed || typeof parsed !== "object") {
-    return undefined;
-  }
-  const orch = (parsed as Record<string, unknown>).orchestrator;
-  if (!orch || typeof orch !== "object") {
-    return undefined;
-  }
-  const rec = orch as Record<string, unknown>;
-  const planner = typeof rec.planner === "string" ? rec.planner.trim() : "";
-  const executor = typeof rec.executor === "string" ? rec.executor.trim() : "";
-  if (planner === "" && executor === "") {
-    return undefined;
-  }
-  return { planner, executor };
 }
 
 export function renderStatusline(
@@ -142,10 +133,6 @@ export function renderStatusline(
       source: cfg.titleSource
     });
   }
-  const sessionModel = payload.model?.display_name || payload.model?.id || "";
-  const orchestrator = /orchestrator/i.test(sessionModel)
-    ? readOrchestratorSettings(summaryDeps.homedir)
-    : undefined;
   try {
     return render(payload, {
       config: cfg,
@@ -153,7 +140,7 @@ export function renderStatusline(
       tokenMetrics,
       gitBranch: branch,
       resolvedTitle,
-      orchestrator
+      orchestrator: cfg.showModel && isOrchestrator(payload.model) ? readOrchestratorSettings(summaryDeps.homedir) : undefined
     });
   } catch {
     return "agy-hud";
