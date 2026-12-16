@@ -460,22 +460,18 @@ test("an Orchestrator session names the model the token line is about", () => {
   const line = (p: Partial<Payload> = {}, m: Partial<TokenMetrics> = {}, c: Partial<typeof cfg> = {}) =>
     render({ ...payload, ...p }, { config: { ...cfg, ...c }, tokenMetrics: { ...metrics, ...m } }).split("\n")[2];
   const rest = "Tokens 100k [in 83k (96% cached) · out 17k] │ TTFT 3.9s │ 104 tok/s";
-  assert.equal(line(), `↳ Exec · 4 Hydrogen High │ ${rest}`);
-  assert.equal(line({ model: { id: "gemini-pro-orchestrator-neon", display_name: "" } }), `↳ Exec · 4 Hydrogen High │ ${rest}`);
-  assert.ok(line({}, {}, { color: true }).startsWith("\x1b[34m↳ Exec · 4 Hydrogen High\x1b[0m │ Tokens 100k "));
-  assert.equal(line({}, {}, { showTokens: false }), "↳ Exec · 4 Hydrogen High │ TTFT 3.9s │ 104 tok/s");
+  assert.equal(line(), `4 Hydrogen High │ ${rest}`);
+  assert.equal(line({ model: { id: "gemini-pro-orchestrator-neon", display_name: "" } }), `4 Hydrogen High │ ${rest}`);
+  assert.ok(line({}, {}, { color: true }).startsWith("\x1b[34m4 Hydrogen High\x1b[0m │ Tokens 100k "));
+  assert.equal(line({}, {}, { showTokens: false }), "4 Hydrogen High │ TTFT 3.9s │ 104 tok/s");
   // Only an Orchestrator hides which model answered; everywhere else the badge above already says it.
   assert.equal(line({ model: { display_name: "Gemini 4 Neon (High)" } }), rest);
   assert.equal(line({}, { model: undefined }), rest);
   assert.equal(line({}, {}, { showModel: false }), rest);
-  // Width degradation steps down role -> arrow -> plain model -> omitted without shifting token metrics.
-  const fullLabelled = visibleLen(`↳ Exec · 4 Hydrogen High │ ${rest}`);
-  const arrowLabelled = visibleLen(`↳ 4 Hydrogen High │ ${rest}`);
-  const plainLabelled = visibleLen(`4 Hydrogen High │ ${rest}`);
-  assert.equal(line({ terminal_width: fullLabelled }), `↳ Exec · 4 Hydrogen High │ ${rest}`);
-  assert.equal(line({ terminal_width: fullLabelled - 1 }), `↳ 4 Hydrogen High │ ${rest}`);
-  assert.equal(line({ terminal_width: arrowLabelled - 1 }), `4 Hydrogen High │ ${rest}`);
-  assert.equal(line({ terminal_width: plainLabelled - 1 }), rest);
+  // It is the first thing a narrow terminal gives up, and on its own it is not a line.
+  const labelled = visibleLen(`4 Hydrogen High │ ${rest}`);
+  assert.equal(line({ terminal_width: labelled }), `4 Hydrogen High │ ${rest}`);
+  assert.equal(line({ terminal_width: labelled - 1 }), rest);
   assert.equal(line({ terminal_width: 60 }), "Tokens 100k (96% hit) │ TTFT 3.9s │ 104 tok/s");
   assert.equal(line({}, { inputTokens: 0, outputTokens: 0, ttftSeconds: undefined, tokensPerSecond: undefined }), undefined);
   for (let w = 1; w <= 130; w++) assert.ok(visibleLen(line({ terminal_width: w })) <= w, `width ${w}`);

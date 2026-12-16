@@ -2602,3 +2602,82 @@ test("a slow discovery renews ownership before starting the quota command", asyn
   assert.equal(code, 0);
   assert.ok(age < 5000, `lock still ${age} ms old at usage start`);
 });
+
+test("Orchestrator settings are read once, bounded, and only for Orchestrator sessions", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-orch-"));
+  const cliDir = path.join(home, ".gemini", "antigravity-cli");
+  const settings = path.join(cliDir, "settings.json");
+  fs.mkdirSync(cliDir, { recursive: true });
+  const cfg = { ...defaultConfig(), color: false, showIcons: false, showGitBranch: false, showTokens: true };
+  const metrics = { inputTokens: 90_000, outputTokens: 10_000, model: "Gemini 4 Hydrogen (High)" };
+  const open = t.mock.method(fs, "openSync");
+  const settingsOpens = () => open.mock.calls.filter((call) => String(call.arguments[0]) === settings).length;
+  const run = (model: unknown, config = cfg) =>
+    renderStatusline(JSON.stringify({ terminal_width: 160, plan_tier: "Ultra", model }), config, null, metrics, { homedir: home }).split("\n");
+  const write = (orchestrator: unknown, padding = "") =>
+    fs.writeFileSync(settings, `\uFEFF${JSON.stringify({ model: "Orchestrator (Neon)", orchestrator, padding })}`);
+  try {
+    write({ planner: "Gemini 4 Neon (Low)", executor: "Gemini 4 Hydrogen (Low)" });
+    let out = run({ display_name: "Orchestrator (Neon)" });
+    assert.match(out[0], /^Orch \(Neon\/Hydro\) \| Ultra/);
+    assert.match(out[2], /^↳ Exec · 4 Hydrogen High │ Tokens 100k/);
+    assert.equal(settingsOpens(), 1);
+    // As on main, the name is display_name || id: the id counts only when display_name is missing or
+    // empty, and the same predicate gates the read and the render.
+    assert.match(run({ id: "gemini-pro-orchestrator-neon" })[2], /^↳ Exec · /);
+    assert.match(run({ display_name: "", id: "gemini-pro-orchestrator-neon" })[2], /^↳ Exec · /);
+    assert.equal(settingsOpens(), 3);
+    out = run({ display_name: "Automatic", id: "gemini-pro-orchestrator-neon" });
+    assert.match(out[0], /^Automatic \| Ultra/);
+    assert.match(out[2], /^Tokens 100k/);
+    assert.equal(settingsOpens(), 3);
+    // No settings I/O for other models, or when the model is hidden.
+    run({ display_name: "Gemini 4 Neon (High)", id: "gemini-4-neon-high" });
+    run({ display_name: "Orchestrator (Neon)" }, { ...cfg, showModel: false });
+    assert.equal(settingsOpens(), 3);
+    // Non-string names neither throw nor read.
+    assert.doesNotThrow(() => run({ display_name: { toString: null }, id: ["orchestrator"] }));
+    assert.equal(settingsOpens(), 3);
+
+    // An empty or relative home, given or from os.homedir(), would resolve against the workspace:
+    // no settings file is opened at all.
+    const anySettingsOpens = () => open.mock.calls.filter((call) => String(call.arguments[0]).endsWith("settings.json")).length;
+    const before = anySettingsOpens();
+    for (const bad of ["", "relative/home"]) {
+      const viaArg = renderStatusline(JSON.stringify({ terminal_width: 160, plan_tier: "Ultra", model: { display_name: "Orchestrator (Neon)" } }),
+        cfg, null, metrics, { homedir: bad }).split("\n");
+      assert.match(viaArg[0], /^Orch Neon \| Ultra/, bad);
+      const homedir = t.mock.method(os, "homedir", () => bad);
+      const viaOs = renderStatusline(JSON.stringify({ terminal_width: 160, plan_tier: "Ultra", model: { display_name: "Orchestrator (Neon)" } }),
+        cfg, null, metrics, {}).split("\n");
+      homedir.mock.restore();
+      assert.match(viaOs[0], /^Orch Neon \| Ultra/, bad);
+    }
+    assert.equal(anySettingsOpens(), before);
+
+    // Exactly at the cap is read; one byte over is refused, not cut.
+    const pair = { planner: "Gemini 4 Neon (Low)", executor: "Gemini 4 Hydrogen (Low)" };
+    const cap = 256 * 1024;
+    const pad = cap - Buffer.byteLength(`\uFEFF${JSON.stringify({ model: "Orchestrator (Neon)", orchestrator: pair, padding: "" })}`);
+    write(pair, "x".repeat(pad));
+    assert.equal(fs.statSync(settings).size, cap);
+    assert.match(run({ display_name: "Orchestrator (Neon)" })[0], /^Orch \(Neon\/Hydro\) \| Ultra/);
+    write(pair, "x".repeat(pad + 1));
+    assert.equal(fs.statSync(settings).size, cap + 1);
+    out = run({ display_name: "Orchestrator (Neon)" });
+    assert.match(out[0], /^Orch Neon \| Ultra/);
+    assert.match(out[2], /^4 Hydrogen High │ /);
+
+    // A directory or a FIFO: the header stays as it was, and nothing blocks.
+    fs.rmSync(settings);
+    fs.mkdirSync(settings);
+    assert.match(run({ display_name: "Orchestrator (Neon)" })[0], /^Orch Neon \| Ultra/);
+    fs.rmdirSync(settings);
+    if (process.platform !== "win32") {
+      execFileSync("mkfifo", [settings]);
+      assert.match(run({ display_name: "Orchestrator (Neon)" })[0], /^Orch Neon \| Ultra/);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

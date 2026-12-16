@@ -148,6 +148,15 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   the line. Take the name only as short printable ASCII, and only from a row with output: TTFT comes
   from the latest such row and speed from it or its model, so any other name could sit beside another model's speed. Do not smooth
   the rate: only 3 of 554 local conversations have a switch, too few to tune a rule on.
+  `f21` names the model, not its role. `↳ Plan` / `↳ Exec` comes only from `orchestrator.planner` and
+  `orchestrator.executor` in the CLI settings. The line-1 badge (`Orch (Neon/Hydro)`) needs both set,
+  both valid model names, and of different families (effort ignored, one normalizer for labels, IDs
+  and URIs: `modelFamily`); it describes the settings, not the answer, and only takes spare columns,
+  with no width cap of its own. The line-3 role also needs the answer's family equal to one of them.
+  Without a badge (same family included), line 1 and line 3 render as without settings; with a badge
+  but no role (an answer of neither family, or no token metrics), line 3 does. Do not guess a pair
+  from the preset name (no default executor) and do not read the settings outside an Orchestrator
+  session (`display_name || id`, as on main) or from an empty or relative home.
 - The total runs below the Context segment, which uses the CLI's own count (about 11–12k higher in
   four payloads on CLI 1.5.20).
 - **The protobuf mapping is reverse-engineered** (f1 → f4: f2 input, f3 output, f5 cache read;
