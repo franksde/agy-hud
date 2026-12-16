@@ -3297,6 +3297,8 @@ function spawnQuotaRefresh(cliVersion, lockToken) {
       stdio: "ignore",
       windowsHide: true
     });
+    child.on("error", () => {
+    });
     child.unref();
   } catch {
   }

@@ -1,5 +1,6 @@
 import type { TestContext } from "node:test";
 import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 
 export interface SpawnCall {
   file: string;
@@ -25,4 +26,10 @@ export function captureSpawn(
     return intercept?.(call) ?? (original as (...a: unknown[]) => childProcess.ChildProcess)(...args);
   });
   return calls;
+}
+
+// A stand-in child that never runs. Like a real ChildProcess it is an EventEmitter, so a test can emit
+// the asynchronous "error" a failed spawn (ENOENT, EACCES) delivers.
+export function fakeChild(): childProcess.ChildProcess {
+  return Object.assign(new EventEmitter(), { unref() {} }) as unknown as childProcess.ChildProcess;
 }

@@ -847,6 +847,10 @@ function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
       stdio: "ignore",
       windowsHide: true
     });
+    // A failed spawn (ENOENT, EACCES) arrives as an asynchronous "error" event. Unhandled, it would
+    // crash this status-line run. The lock taken for this refresh goes stale after usageLockStaleMs,
+    // and a later redraw tries again.
+    child.on("error", () => {});
     child.unref();
   } catch {
     // ignore

@@ -21,7 +21,7 @@ import {
   version
 } from "../src/main";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
-import { captureSpawn } from "./spawnCapture";
+import { captureSpawn, fakeChild } from "./spawnCapture";
 import { writeFakeExecutable } from "./fakeExecutable";
 
 function withEnv(overrides: Record<string, string | undefined>, run: () => void): void {
@@ -665,11 +665,15 @@ test("renderStatusline does not show git segment when branch cannot be resolved"
 });
 
 test("renderStatusline survives process.cwd() EPERM and falls back to env branch", t => {
+  // An existing directory outside any repository, so the payload cwd yields no branch and the
+  // process.cwd() comparison is reached.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-project-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   t.mock.method(process, "cwd", () => {
     throw Object.assign(new Error("EPERM: operation not permitted, uv_cwd"), { code: "EPERM" });
   });
   const payload = JSON.stringify({
-    cwd: "/Volumes/T9/project",
+    cwd,
     model: { display_name: "Gemini 3.5 Flash (High)" },
     context_window: { used_percentage: 12 },
     agent_state: "idle",
@@ -1659,6 +1663,21 @@ test("the background refresh is spawned without a console window", async t => {
   assert.equal(calls[0].options.windowsHide, true);
 });
 
+// A failed spawn (ENOENT, EACCES) reports through an asynchronous "error" event. Without a listener
+// that event is an uncaught exception, which would kill the status-line process before it prints.
+test("a background refresh that fails to spawn does not throw", async t => {
+  const child = fakeChild();
+  const calls = captureSpawn(t, () => child);
+  const fixture = homeFixture();
+  t.after(() => fs.rmSync(fixture.home, { recursive: true, force: true }));
+  writeCache(fixture.writePath, 0.4, 10 * 60_000);
+  writeRefreshState(fixture.writePath, "working");
+  writeAuthRejected(fixture, "1.2.11");
+  await runStatuslineInHome(fixture, versionedPayload("1.2.11", "working"));
+  assert.equal(calls.length, 1);
+  assert.doesNotThrow(() => child.emit("error", Object.assign(new Error("spawn EACCES"), { code: "EACCES" })));
+});
+
 test("a /usage success whose cache write fails still backs off", async () => {
   const fixture = homeFixture();
   writeAuthRejected(fixture, "1.2.11");
@@ -2447,7 +2466,7 @@ test("future cache timestamps cannot postpone discovery or either usage gate", a
 });
 
 test("first discovery in a second CLI version respects the active fallback lock", async t => {
-  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
+  const calls = captureSpawn(t, () => fakeChild());
   const f = homeFixture();
   writeUsageCache(f.writePath, 600000);
   writeAuthRejected(f, "1.5.30");
@@ -2508,7 +2527,7 @@ test("a stale-lock contender cannot displace a fresh owner after observing the o
 });
 
 test("clock rollback and abandoned cleanup guards cannot strand background refreshes", async t => {
-  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
+  const calls = captureSpawn(t, () => fakeChild());
   for (const offset of [-180000, 3600000]) {
     const f = homeFixture();
     writeUsageCache(f.writePath, 600000);
@@ -2541,7 +2560,7 @@ test("a new background owner cannot enter during the stale unlink window", async
   const guard = f.writePath + ".lock.reaping";
   // Old owner has released the file after the reaper's last stat.
   fs.mkdirSync(guard);
-  const calls = captureSpawn(t, () => ({ unref() {} }) as childProcess.ChildProcess);
+  const calls = captureSpawn(t, () => fakeChild());
   await runStatuslineInHome(f, versionedPayload("1.5.31", "working"));
   assert.equal(calls.length, 0);
   assert.equal(fs.existsSync(f.writePath + ".lock"), false);
