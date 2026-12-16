@@ -218,6 +218,73 @@ function parseConfig(raw) {
 function stripBom(text) {
   return text.startsWith("\uFEFF") ? text.slice(1) : text;
 }
+function parseJsonc(text) {
+  const raw = stripBom(text);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return JSON.parse(dropTrailingCommas(blankComments(raw)));
+  }
+}
+function blankComments(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      const end = stringEnd(text, i);
+      out += text.slice(i, end);
+      i = end;
+    } else if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i);
+      i = nl === -1 ? text.length : nl;
+    } else if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close === -1) throw new SyntaxError("unterminated comment");
+      out += " ";
+      i = close + 2;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+function dropTrailingCommas(text) {
+  let out = "";
+  let last = "";
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      const end = stringEnd(text, i);
+      out += text.slice(i, end);
+      last = '"';
+      i = end;
+      continue;
+    }
+    if (c === "," && last !== "" && !"{[,".includes(last)) {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === "}" || text[j] === "]") {
+        i = j;
+        continue;
+      }
+    }
+    out += c;
+    if (!/\s/.test(c)) last = c;
+    i++;
+  }
+  return out;
+}
+function stringEnd(text, start) {
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") i += 2;
+    else if (text[i++] === '"') return i;
+  }
+  return text.length;
+}
 function merge(base, patch) {
   if (typeof patch.show_model === "boolean") base.showModel = patch.show_model;
   if (typeof patch.show_progress_bar === "boolean") base.showProgressBar = patch.show_progress_bar;
@@ -1260,23 +1327,32 @@ function shortModelName(display, effort) {
   return suffix === void 0 ? short : `${short} ${suffix}`;
 }
 function modelFamily(raw) {
-  if (typeof raw !== "string" || /[\x00-\x1f\x7f]/.test(raw)) return "";
+  const none = { key: "", label: "" };
+  if (typeof raw !== "string" || /[\x00-\x1f\x7f]/.test(raw)) return none;
   const name = raw.trim().replace(/^gemini-api:\/\/[^\s?#]*?\/models\//i, "");
-  if (!/^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/.test(name)) return "";
-  return normalizeModelName(title(name.replace(/(\d)-(?=\d)/g, "$1.").replace(/[-_()]/g, " "))).replace(effortSuffix, "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/.test(name)) return none;
+  const dotted = name.replace(/(\d)-(?=\d)/g, "$1.");
+  const titled = normalizeModelName(title(dotted.replace(/[-_()]/g, " "))).replace(effortSuffix, "").trim();
+  if (titled === "") return none;
+  if (!/[\sA-Z]/.test(name)) return { key: titled.toLowerCase(), label: titled };
+  const label = dotted.replace(/[()]/g, " ").split(/\s+/).filter((w) => w !== "" && !/^(?:gemini|claude|thinking)$/i.test(w)).join(" ").replace(effortSuffix, "").trim();
+  return { key: titled.toLowerCase(), label: label === "" ? titled : label };
 }
 function isOrchestrator(model) {
   const name = [model?.display_name, model?.id].find((n) => typeof n === "string" && n !== "");
   return typeof name === "string" && /orchestrator/i.test(name);
 }
 function orchestratorRoles(payload, opts) {
-  const planner = isOrchestrator(payload.model) ? modelFamily(opts.orchestrator?.planner) : "";
-  const executor = planner !== "" ? modelFamily(opts.orchestrator?.executor) : "";
-  if (executor === "" || planner.toLowerCase() === executor.toLowerCase()) return { badge: "", role: "" };
-  const short = (family) => family.replace(/^\d[\d.]*\s+/, "").replace(/^Hydrogen$/, "Hydro");
-  const answered = modelFamily(opts.tokenMetrics?.model).toLowerCase();
-  const role = answered === "" ? "" : answered === planner.toLowerCase() ? "Plan" : answered === executor.toLowerCase() ? "Exec" : "";
-  return { badge: `Orch (${short(planner)}/${short(executor)})`, role };
+  const none = { key: "", label: "" };
+  const planner = isOrchestrator(payload.model) ? modelFamily(opts.orchestrator?.planner) : none;
+  const executor = planner.key !== "" ? modelFamily(opts.orchestrator?.executor) : none;
+  if (executor.key === "" || planner.key === executor.key) return { badge: "", role: "" };
+  const bare = (label) => label.replace(/^\d[\d.]*\s+/, "");
+  const collide = bare(planner.label).toLowerCase() === bare(executor.label).toLowerCase();
+  const short = (label) => (collide ? label : bare(label)).replace(/(^|\s)hydrogen$/i, "$1Hydro");
+  const answered = modelFamily(opts.tokenMetrics?.model).key;
+  const role = answered === "" ? "" : answered === planner.key ? "Plan" : answered === executor.key ? "Exec" : "";
+  return { badge: `Orch (${short(planner.label)}/${short(executor.label)})`, role };
 }
 function formatCost(usd) {
   if (!Number.isFinite(usd) || usd <= 0) {
@@ -2657,7 +2733,8 @@ function readOrchestratorSettings(homeArg) {
       size += n;
     }
     if (size > maxSettingsBytes) return void 0;
-    const orchestrator = JSON.parse(stripBom(buf.toString("utf8", 0, size)))?.orchestrator;
+    const settings = parseJsonc(buf.toString("utf8", 0, size));
+    const orchestrator = settings?.orchestrator;
     return orchestrator && typeof orchestrator === "object" ? orchestrator : void 0;
   } catch {
     return void 0;

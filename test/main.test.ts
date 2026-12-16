@@ -2688,6 +2688,26 @@ test("Orchestrator settings are read once, bounded, and only for Orchestrator se
     assert.match(out[0], /^Orch Neon \| Ultra/);
     assert.match(out[2], /^4 Hydrogen High │ /);
 
+    // The CLI accepts comments and trailing commas in settings.json; so does the HUD. A URI's "//"
+    // is not a comment, and an escaped quote does not end a string.
+    fs.writeFileSync(settings, [
+      "// user notes",
+      "{",
+      "  \"note\": \"say \\\"hi\\\" // not a comment\",",
+      "  /* the pair */",
+      "  \"orchestrator\": {",
+      "    \"planner\": \"Gemini 4 Neon (Low)\", // cheap",
+      "    \"executor\": \"gemini-api://host/models/gemini-4-hydrogen-low\",",
+      "  },",
+      "}"
+    ].join("\n"));
+    assert.match(run({ display_name: "Orchestrator (Neon)" })[0], /^Orch \(Neon\/Hydro\) \| Ultra/);
+    // Still invalid after the cleanup: no setting.
+    fs.writeFileSync(settings, "{ \"orchestrator\": { \"planner\": \"Gemini 4 Neon (Low)\", \"executor\": \"Gemini 4 Hydrogen (Low)\" /* open");
+    assert.match(run({ display_name: "Orchestrator (Neon)" })[0], /^Orch Neon \| Ultra/);
+    fs.writeFileSync(settings, "{ \"orchestrator\": { \"planner\": \"Gemini 4 Neon (Low)\",, \"executor\": \"Gemini 4 Hydrogen (Low)\" } }");
+    assert.match(run({ display_name: "Orchestrator (Neon)" })[0], /^Orch Neon \| Ultra/);
+
     // A directory or a FIFO: the header stays as it was, and nothing blocks.
     fs.rmSync(settings);
     fs.mkdirSync(settings);

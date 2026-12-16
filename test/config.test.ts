@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { defaultConfig, loadFromPaths, parseConfig } from "../src/config";
+import { defaultConfig, loadFromPaths, parseConfig, parseJsonc } from "../src/config";
 
 test("default config matches open-source defaults", () => {
   const got = defaultConfig();
@@ -108,4 +108,38 @@ test("show_quota_labels defaults to off and honors boolean overrides", () => {
 // it, which used to drop the whole file silently and render with the defaults.
 test("a config file that starts with a UTF-8 byte order mark is still read", () => {
   assert.equal(parseConfig("\uFEFF" + JSON.stringify({ show_icons: false })).showIcons, false);
+});
+
+// The CLI reads its settings.json as JSON with comments and trailing commas (hujson), so users can
+// write them. Only text outside strings is a comment or a trailing comma.
+test("parseJsonc accepts comments and trailing commas, and leaves strings alone", () => {
+  const uri = "gemini-api://host/models/gemini-4-hydrogen-low";
+  const text = [
+    "\uFEFF// leading line comment",
+    "{",
+    "  /* block",
+    "     comment */ \"orchestrator\": {",
+    `    "executor": "${uri}", // after a value`,
+    "    \"planner\": \"Gemini 4 Neon (Low)\",",
+    "    \"note\": \"a /* not */ b // not ,} ,] \\\"q\\\" \\\\\",",
+    "    \"list\": [1, 2, /* c */ ],",
+    "  },",
+    "}",
+    ""
+  ].join("\n");
+  assert.deepEqual(parseJsonc(text), {
+    orchestrator: {
+      executor: uri,
+      planner: "Gemini 4 Neon (Low)",
+      note: 'a /* not */ b // not ,} ,] "q" \\',
+      list: [1, 2]
+    }
+  });
+  // Plain JSON goes through unchanged, comment-like text in strings included.
+  assert.deepEqual(parseJsonc(JSON.stringify({ a: "x//y/*z*/,}" })), { a: "x//y/*z*/,}" });
+  assert.deepEqual(parseJsonc("[1,\n\t]"), [1]);
+  // Still not JSON after the cleanup: it throws, and the caller treats it as no setting.
+  for (const bad of ["{\"a\": 1 /* unterminated", "{\"a\": }", "{,}", "[1,,]", "{\"a\": \"open}", "/ {}", "{\"a\": 1} // ok\n x"]) {
+    assert.throws(() => parseJsonc(bad), bad);
+  }
 });

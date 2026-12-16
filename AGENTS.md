@@ -152,7 +152,10 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   `orchestrator.executor` in the CLI settings. The line-1 badge (`Orch (Neon/Hydro)`) needs both set,
   both valid model names, and of different families (effort ignored, one normalizer for labels, IDs
   and URIs: `modelFamily`); it describes the settings, not the answer, and only takes spare columns,
-  with no width cap of its own. The line-3 role also needs the answer's family equal to one of them.
+  with no width cap of its own. Families compare case-insensitively, but the badge shows a display
+  name in its own case (only a lowercase ID or URI is title-cased) and keeps versions when the short
+  names collide (`3.1 Pro/3.5 Pro`). The settings are parsed as JSON with comments and trailing
+  commas (`parseJsonc`), as the CLI reads them. The line-3 role also needs the answer's family equal to one of them.
   Without a badge (same family included), line 1 and line 3 render as without settings; with a badge
   but no role (an answer of neither family, or no token metrics), line 3 does. Do not guess a pair
   from the preset name (no default executor) and do not read the settings outside an Orchestrator

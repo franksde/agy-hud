@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { defaultConfig, loadFromPaths, stripBom, Config } from "./config";
+import { defaultConfig, loadFromPaths, parseJsonc, Config } from "./config";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
@@ -50,7 +50,8 @@ const maxSettingsBytes = 256 * 1024;
 
 // orchestrator.planner / executor from the CLI settings. One open, then fstat and a bounded read on
 // that descriptor: a FIFO opens without blocking (O_NONBLOCK, absent on Windows) and is refused as not
-// a regular file, and a file that grows past the cap is refused, not cut. Any failure is no setting.
+// a regular file, and a file that grows past the cap is refused, not cut. Comments and trailing commas
+// are accepted, as the CLI accepts them. Any failure is no setting.
 function readOrchestratorSettings(homeArg: string | undefined): OrchestratorConfig | undefined {
   let fd: number | undefined;
   try {
@@ -68,8 +69,9 @@ function readOrchestratorSettings(homeArg: string | undefined): OrchestratorConf
       size += n;
     }
     if (size > maxSettingsBytes) return undefined;
-    const orchestrator = JSON.parse(stripBom(buf.toString("utf8", 0, size)))?.orchestrator;
-    return orchestrator && typeof orchestrator === "object" ? orchestrator : undefined;
+    const settings = parseJsonc(buf.toString("utf8", 0, size)) as { orchestrator?: unknown } | null;
+    const orchestrator = settings?.orchestrator;
+    return orchestrator && typeof orchestrator === "object" ? orchestrator as OrchestratorConfig : undefined;
   } catch {
     return undefined;
   } finally {

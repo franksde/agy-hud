@@ -1782,6 +1782,25 @@ test("Orchestrator without a usable planner/executor pair renders exactly as bef
   assert.equal(renderOrch(neonHydro, undefined, automatic, { multiline: false }, autoWidth), autoSingle);
 });
 
+test("Orchestrator badge keeps display names as written and versions when short names collide", () => {
+  const badge = (planner: string, executor: string, answered = "Gemini 4 Hydrogen (High)") =>
+    renderOrch({ planner, executor }, answered).split("\n");
+  // A display name keeps its own case; only a lowercase ID or URI is title-cased.
+  assert.equal(badge("GPT-OSS 20B", "Gemini 4 Neon (High)")[0], "Orch (GPT-OSS 20B/Neon) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(badge("gpt-oss-20b", "gemini-4-neon-high")[0], "Orch (Gpt Oss 20b/Neon) | Ultra │ agy-hud │ main │ Idle");
+  // Matching stays case-insensitive across labels, IDs and URIs.
+  assert.equal(badge("GPT-OSS 20B", "Gemini 4 Neon (High)", "gpt-oss-20b")[2], `↳ Plan · gpt-oss-20b │ ${orchRest}`);
+  assert.equal(badge("GPT-OSS 20B", "gemini-api://host/models/gemini-4-neon-high", "Gemini 4 Neon (Low)")[2],
+    `↳ Exec · 4 Neon Low │ ${orchRest}`);
+  assert.equal(badge("GPT-OSS 20B", "gpt-oss-20b-high")[0], renderOrch(undefined).split("\n")[0]);
+  // Two families whose short names are equal keep their versions; Hydrogen is still abbreviated.
+  assert.equal(badge("Gemini 3.1 Pro", "Gemini 3.5 Pro (High)")[0], "Orch (3.1 Pro/3.5 Pro) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(badge("gemini-3-1-pro", "Gemini 3.5 PRO")[0], "Orch (3.1 Pro/3.5 PRO) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(badge("Gemini 4 Hydrogen (Low)", "gemini-5-hydrogen-high")[0], "Orch (4 Hydro/5 Hydro) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(badge("Gemini 4 Neon (Low)", "Gemini 4 Hydrogen (Low)")[0], "Orch (Neon/Hydro) | Ultra │ agy-hud │ main │ Idle");
+  assert.equal(badge("Gemini 3.1 Pro", "Gemini 3.5 Pro (High)", "Gemini 3.5 Pro (Low)")[2], `↳ Exec · 3.5 Pro Low │ ${orchRest}`);
+});
+
 test("Orchestrator pair badge only takes spare columns", () => {
   const payload = (width: number): Payload => ({
     ...fixturePayload(),

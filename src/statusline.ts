@@ -116,13 +116,23 @@ export function shortModelName(display: string, effort?: string): string {
 }
 
 // A model's family however it is written: "Gemini 4 Neon (Low)", "gemini-4-neon-high" and
-// "gemini-api://host/models/gemini-4-neon-high" all give "4 Neon". Effort is dropped. Anything but a
-// plain model name (a path, email, URL, control character, or over 64 columns) gives "".
-function modelFamily(raw: unknown): string {
-  if (typeof raw !== "string" || /[\x00-\x1f\x7f]/.test(raw)) return "";
+// "gemini-api://host/models/gemini-4-neon-high" all give the key "4 neon". Effort is dropped. Anything
+// but a plain model name (a path, email, URL, control character, or over 64 columns) gives "".
+// The label is what the badge shows: a lowercase ID or URI is title-cased ("4 Neon"), a display name
+// (any space or capital) keeps its own case and hyphens ("GPT-OSS 20B").
+function modelFamily(raw: unknown): { key: string; label: string } {
+  const none = { key: "", label: "" };
+  if (typeof raw !== "string" || /[\x00-\x1f\x7f]/.test(raw)) return none;
   const name = raw.trim().replace(/^gemini-api:\/\/[^\s?#]*?\/models\//i, "");
-  if (!/^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/.test(name)) return "";
-  return normalizeModelName(title(name.replace(/(\d)-(?=\d)/g, "$1.").replace(/[-_()]/g, " "))).replace(effortSuffix, "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/.test(name)) return none;
+  const dotted = name.replace(/(\d)-(?=\d)/g, "$1.");
+  const titled = normalizeModelName(title(dotted.replace(/[-_()]/g, " "))).replace(effortSuffix, "").trim();
+  if (titled === "") return none;
+  if (!/[\sA-Z]/.test(name)) return { key: titled.toLowerCase(), label: titled };
+  const label = dotted.replace(/[()]/g, " ").split(/\s+/)
+    .filter((w) => w !== "" && !/^(?:gemini|claude|thinking)$/i.test(w)).join(" ")
+    .replace(effortSuffix, "").trim();
+  return { key: titled.toLowerCase(), label: label === "" ? titled : label };
 }
 
 // The session's name is display_name || id, as everywhere else: the first non-empty string of the two.
@@ -133,14 +143,19 @@ export function isOrchestrator(model: Payload["model"]): boolean {
 
 // The badge describes the settings: both sides configured, valid, and of different families. The role
 // also needs the answering model's family to be one of them. Nothing is guessed from the payload.
+// Each side shows without its version ("Neon", "Hydro"), unless that leaves both sides with the same
+// name ("3.1 Pro/3.5 Pro").
 function orchestratorRoles(payload: Payload, opts: RenderOptions): { badge: string; role: string } {
-  const planner = isOrchestrator(payload.model) ? modelFamily(opts.orchestrator?.planner) : "";
-  const executor = planner !== "" ? modelFamily(opts.orchestrator?.executor) : "";
-  if (executor === "" || planner.toLowerCase() === executor.toLowerCase()) return { badge: "", role: "" };
-  const short = (family: string) => family.replace(/^\d[\d.]*\s+/, "").replace(/^Hydrogen$/, "Hydro");
-  const answered = modelFamily(opts.tokenMetrics?.model).toLowerCase();
-  const role = answered === "" ? "" : answered === planner.toLowerCase() ? "Plan" : answered === executor.toLowerCase() ? "Exec" : "";
-  return { badge: `Orch (${short(planner)}/${short(executor)})`, role };
+  const none = { key: "", label: "" };
+  const planner = isOrchestrator(payload.model) ? modelFamily(opts.orchestrator?.planner) : none;
+  const executor = planner.key !== "" ? modelFamily(opts.orchestrator?.executor) : none;
+  if (executor.key === "" || planner.key === executor.key) return { badge: "", role: "" };
+  const bare = (label: string) => label.replace(/^\d[\d.]*\s+/, "");
+  const collide = bare(planner.label).toLowerCase() === bare(executor.label).toLowerCase();
+  const short = (label: string) => (collide ? label : bare(label)).replace(/(^|\s)hydrogen$/i, "$1Hydro");
+  const answered = modelFamily(opts.tokenMetrics?.model).key;
+  const role = answered === "" ? "" : answered === planner.key ? "Plan" : answered === executor.key ? "Exec" : "";
+  return { badge: `Orch (${short(planner.label)}/${short(executor.label)})`, role };
 }
 
 export function formatCost(usd: number): string {
