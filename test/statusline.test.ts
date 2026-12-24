@@ -1747,6 +1747,12 @@ for (const [side, role, name] of [["planner", "Plan", "Neon"], ["executor", "Exe
 test("Orchestrator hides the badge and role for one family with and without a version", () => {
   const pair = { planner: "Gemini Neon", executor: "gemini-4-neon-high" };
   assert.equal(renderOrch(pair, "Gemini Neon"), renderOrch(undefined, "Gemini Neon"));
+  const swapped = { planner: pair.executor, executor: pair.planner };
+  assert.equal(renderOrch(swapped, "Gemini Neon"), renderOrch(undefined, "Gemini Neon"));
+});
+
+test("Orchestrator shows no role for an answer of another version", () => {
+  assert.equal(renderOrch(neonHydro, "Gemini 3 Neon").split("\n")[2], renderOrch(undefined, "Gemini 3 Neon").split("\n")[2]);
 });
 
 test("Orchestrator keeps the badge but omits the role when an unversioned answer matches both sides", () => {

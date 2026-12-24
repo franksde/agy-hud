@@ -164,7 +164,7 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   On 2026-12-24, CLI 1.6.4 recorded `Gemini Neon` instead of `Gemini 4 Neon` while IDs kept the version.
   For both the badge and the role, equal names match if either version is absent or both versions agree.
   Without a badge (same family included), line 1 and line 3 render as without settings; with a badge
-  but no role (an answer of neither family, or no token metrics), line 3 does. Do not guess a pair
+  but no role (an answer of neither family or of both, or no token metrics), line 3 does. Do not guess a pair
   from the preset name (no default executor) and do not read the settings outside an Orchestrator
   session (`display_name || id`, as on main) or from an empty or relative home.
 - The total runs below the Context segment, which uses the CLI's own count (about 11–12k higher in

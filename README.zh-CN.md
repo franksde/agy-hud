@@ -375,7 +375,7 @@ Loopback 缓存 JSON 结构:
 
 #### CLI 版本历史与接线方式
 
-- 安装、接线、渲染和 `/usage` 回退均已验证至 Antigravity CLI 1.5.21。loopback 探测验证至 1.1.26,从 1.2.2 起交互式接口拒绝探测。另在 macOS 上用 Bun 1.4.0 验证了 CLI 1.5.31 的 `agy usage --json` 后台查询。 在 macOS 上用 CLI 1.6.4 验证了 `agy usage --json` 后台刷新和 token 行读取会话数据库的功能。
+- 安装、接线、渲染和 `/usage` 回退均已验证至 Antigravity CLI 1.5.21。loopback 探测验证至 1.1.26,从 1.2.2 起交互式接口拒绝探测。另在 macOS 上用 Bun 1.4.0 验证了 CLI 1.5.31 的 `agy usage --json` 后台查询。在 macOS 上用 CLI 1.6.4 验证了 `agy usage --json` 后台刷新和 token 行读取会话数据库的功能。
 - `agy-hud` 0.1.8 及更高版本通过 `/statusline` 接线,移除了 CLI 1.1.x 不再识别的旧版 `components` hook。如果还在使用 CLI 1.0.x,请留在 `agy-hud` 0.1.7 或升级 CLI。
 - 如果将 CLI 升级到 1.1.x 后 HUD 消失(因为不再有写 `statusLine.command` 的 install hook),安装最新归档包后执行一次 `/statusline` 即可恢复。
 - 在 CLI 1.3.4 及更高版本上,`doctor` 会对比 `statusLine.command` 与 `agy plugin install` 安装的副本,不一致时会给出警告。
