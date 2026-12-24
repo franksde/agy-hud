@@ -94,6 +94,11 @@ If the live CLI still shows old output, first check that this installed bundle w
 - Quota reset comes from the local API `quotaInfo.resetTime`. Display it as an absolute local clock time, not as a live countdown, because a status-line hook cannot update already-rendered text without a redraw.
 - The quota bar is a continuous progress bar derived from the exact quota fraction, 8 cells for a single window and 10 per window when both are shown (`usageBar` in `src/statusline.ts`). It is not five discrete 20% cells; an earlier revision of this file said otherwise, and that never matched the code, the tests, or the READMEs.
 - The context bar is likewise continuous, based on a precise context percentage.
+- `wide_layout` joins the token line to line 2 only when both fit in full. Do not merge a shortened
+  token line: in PR #29 a wider terminal then showed less than a narrower one.
+- `show_conversation_id` only takes spare columns, after the Orchestrator badge. Output with it on is
+  the output with it off, plus the ID when it fits. Do not shrink or drop other fields for it: in
+  PR #30 the cost or title disappeared at widths where the ID did not fit either.
 
 ## Token Metrics
 
