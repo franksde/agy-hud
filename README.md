@@ -137,6 +137,7 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `title_priority` | `"low"` | `low` drops the summary first. `high` highlights it, and on narrow terminals shortens it and drops other segments before it. |
 | `show_agent_state` | `true` | Shows the current agent state. |
 | `show_cost` | `true` | Shows the estimated session cost on the top line. |
+| `show_conversation_id` | `false` | Shows the full `conversation_id` at the end of the top line for copying (e.g. for `agy -r`). Omitted rather than truncated on narrow terminals. |
 | `show_icons` | `true` | Shows Nerd Font icons instead of plain text. |
 | `show_progress_bar` | `true` | Shows continuous progress bars for context and quota. |
 | `multiline` | `true` | Uses a 2-line layout (3 lines with the token line) instead of 1 line. |

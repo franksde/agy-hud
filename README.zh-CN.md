@@ -137,6 +137,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 | `title_priority` | `"low"` | `low` 窄终端最先省略摘要。`high` 高亮显示,窄终端下先缩短摘要并省略其他段,最后才省略它。 |
 | `show_agent_state` | `true` | 显示当前 agent 状态。 |
 | `show_cost` | `true` | 在首行末尾显示估算的会话费用。 |
+| `show_conversation_id` | `false` | 在首行末尾显示完整的 `conversation_id`，方便复制（如配合 `agy -r` 复用会话）。窄终端下整段省略而非截断。 |
 | `show_icons` | `true` | 显示 Nerd Font 图标而非纯文本标签。 |
 | `show_progress_bar` | `true` | 显示上下文与配额的连续进度条。 |
 | `multiline` | `true` | 使用 2 行布局(开启 token 行后为 3 行)而非单行。 |

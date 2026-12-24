@@ -194,6 +194,7 @@ function defaultConfig() {
     usageValue: "remaining",
     showQuotaLabels: false,
     wideLayout: false,
+    showConversationId: false,
     debug: false
   };
 }
@@ -313,6 +314,7 @@ function merge(base, patch) {
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
   if (typeof patch.show_quota_labels === "boolean") base.showQuotaLabels = patch.show_quota_labels;
   if (typeof patch.wide_layout === "boolean") base.wideLayout = patch.wide_layout;
+  if (typeof patch.show_conversation_id === "boolean") base.showConversationId = patch.show_conversation_id;
   if (typeof patch.debug === "boolean") base.debug = patch.debug;
   return base;
 }
@@ -1401,6 +1403,12 @@ function renderCost(cost, config) {
   if (!config.showCost || typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) return "";
   return colorize(`${cost?.estimated === true ? "~" : ""}${formatCost(usd)}`, colorCyan, config.color);
 }
+function renderConversationId(raw, config) {
+  if (!config.showConversationId || typeof raw !== "string") return "";
+  const id = raw.trim();
+  if (id === "" || id.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(id)) return "";
+  return colorize(id, colorMuted, config.color);
+}
 function render(payload, opts) {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width;
@@ -1427,8 +1435,16 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
-  let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
+  const convIdText = renderConversationId(payload.conversation_id, config);
+  let line1 = joinHeader(...line1Parts, titleText, stateText, costText, convIdText);
   if (config.titlePriority === "high" && titleText !== "") {
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, titleText, stateText, convIdText);
+    }
+    if (visibleLen(line1) > width && convIdText !== "") {
+      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText, convIdText], 18);
+      if (fitted) line1 = fitted;
+    }
     if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, titleText, stateText);
     }
@@ -1457,6 +1473,12 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     }
   } else {
     line1Parts.push(stateText);
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, costText, convIdText);
+    }
+    if (visibleLen(line1) > width && convIdText !== "") {
+      line1 = joinHeader(...line1Parts, convIdText);
+    }
     if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, costText);
     }
@@ -1548,6 +1570,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   };
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
+  const convIdText = renderConversationId(payload.conversation_id, config);
   const titleText = renderTitle(rawTitle, config);
   const { single: tokText, speed: speedText } = tokenParts(tokenMetrics, config);
   let bar = "";
@@ -1557,6 +1580,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   if (config.titlePriority === "high" && titleText !== "") {
     const natural = visibleLen(titleText);
     const high = [
+      ...convIdText ? [[natural, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText, costText, convIdText]]] : [],
       [natural, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText, costText]],
       [18, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText]],
       [18, [coloredBadge, ctx, tokens, bar, usage2, tokText], [stateText]],
@@ -1572,6 +1596,7 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
     }
   }
   const levels = [
+    ...convIdText ? [[coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText, convIdText]] : [],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, stateText, costText],

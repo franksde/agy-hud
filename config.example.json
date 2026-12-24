@@ -9,6 +9,7 @@
   "show_cwd": true,
   "show_agent_state": true,
   "show_cost": true,
+  "show_conversation_id": false,
   "show_title": false,
   "title_source": "title",
   "title_max_columns": 24,

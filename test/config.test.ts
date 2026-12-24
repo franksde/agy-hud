@@ -110,6 +110,12 @@ test("wide_layout defaults to off and honors boolean overrides", () => {
   assert.equal(parseConfig(JSON.stringify({ wide_layout: "yes" })).wideLayout, false);
 });
 
+test("show_conversation_id defaults to off and honors boolean overrides", () => {
+  assert.equal(defaultConfig().showConversationId, false);
+  assert.equal(parseConfig(JSON.stringify({ show_conversation_id: true })).showConversationId, true);
+  assert.equal(parseConfig(JSON.stringify({ show_conversation_id: "yes" })).showConversationId, false);
+});
+
 // Notepad and Windows PowerShell's Set-Content -Encoding utf8 write a UTF-8 BOM. JSON.parse rejects
 // it, which used to drop the whole file silently and render with the defaults.
 test("a config file that starts with a UTF-8 byte order mark is still read", () => {
