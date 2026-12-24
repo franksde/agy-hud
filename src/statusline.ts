@@ -303,10 +303,13 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   ctx += contextValue(config, payload, ctxPct);
 
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
+  let line2Full = true;
   if (config.showQuotaLabels && visibleLen(line2) > width) {
+    line2Full = false;
     line2 = joinHeader(ctx, usageLabel(config, quota, true, false));
   }
   if (visibleLen(line2) > width) {
+    line2Full = false;
     const usageNoBar = usageLabel(config, quota, false);
     const usageNoBarNoLabels = config.showQuotaLabels ? usageLabel(config, quota, false, false) : usageNoBar;
     line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
@@ -321,6 +324,7 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
     }
   }
   if (visibleLen(line2) > width) {
+    line2Full = false;
     let coreUsage = "";
     if (quota.selected) {
       coreUsage = `Use ${usageValue(config, quota.selected)}`;
@@ -328,9 +332,16 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
     line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
   }
   if (visibleLen(line2) > width) {
+    line2Full = false;
     line2 = `${formatInt(ctxPct)}%`;
   }
   line2 = fit(line2, width);
+  if (config.wideLayout && line2Full) {
+    const merged = mergeTokenLine(line2, tokenMetrics, config, width, isOrchestrator(payload.model), role);
+    if (merged !== null) {
+      return `${line1}\n${merged}`;
+    }
+  }
   const line3 = renderTokenLine(tokenMetrics, config, width, isOrchestrator(payload.model), role);
   return line3 !== "" ? `${line1}\n${line2}\n${line3}` : `${line1}\n${line2}`;
 }
@@ -450,6 +461,40 @@ function renderTokenLine(metrics: TokenMetrics | null, config: Config, width: nu
   ].filter(Boolean);
   for (const candidate of candidates) if (visibleLen(candidate) <= width) return candidate;
   return candidates.length > 0 ? fit(candidates[candidates.length - 1], width) : "";
+}
+
+/** Merge the token metrics onto line 2 when wide_layout is enabled and nothing degrades. */
+function mergeTokenLine(
+  line2: string,
+  metrics: TokenMetrics | null,
+  config: Config,
+  width: number,
+  orchestrator: boolean,
+  role: string
+): string | null {
+  const { full, short, ttft, speed } = tokenParts(metrics, config);
+  const lineFull = joinHeader(full, ttft, speed);
+  const lineShort = joinHeader(short, ttft, speed);
+  if (lineFull === "") return null;
+  const name = config.showModel && metrics?.model && orchestrator ? shortModelName(metrics.model) : "";
+  const roleLabel = role !== "" && name !== "" ? colorize(`↳ ${role} · ${name}`, colorBlue, config.color) : "";
+  const roleOnly = roleLabel ? colorize(`↳ ${role}`, colorBlue, config.color) : "";
+  const modelOnly = name !== "" ? colorize(name, colorBlue, config.color) : "";
+  const candidates = [
+    roleLabel && joinHeader(roleLabel, lineFull),
+    roleOnly && joinHeader(roleOnly, lineFull),
+    modelOnly && joinHeader(modelOnly, lineFull),
+    roleLabel && joinHeader(roleLabel, lineShort),
+    roleOnly && joinHeader(roleOnly, lineShort),
+    modelOnly && joinHeader(modelOnly, lineShort),
+    lineFull,
+    lineShort
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    const merged = joinHeader(line2, candidate);
+    if (visibleLen(merged) <= width) return merged;
+  }
+  return null;
 }
 
 function renderModelSegment(shortModel: string, rawPlan: string, config: Config): string {
