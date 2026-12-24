@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-`agy-hud` 是为 Antigravity CLI 编写的状态栏 HUD 插件。它从标准输入读取状态栏 JSON,渲染 1 到 2 行紧凑终端 HUD;开启可选的 token 指标后会扩展为 3 行。
+`agy-hud` 是为 Antigravity CLI 编写的状态栏 HUD 插件。它从标准输入读取状态栏 JSON,渲染 1 到 2 行紧凑终端 HUD;开启可选的 token 指标后最多 3 行。
 
 <img src="docs/hud-preview.png" alt="agy-hud 状态栏 HUD 预览" width="700">
 
@@ -137,7 +137,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 | `title_priority` | `"low"` | `low` 窄终端最先省略摘要。`high` 高亮显示,窄终端下先缩短摘要并省略其他段,最后才省略它。 |
 | `show_agent_state` | `true` | 显示当前 agent 状态。 |
 | `show_cost` | `true` | 在首行末尾显示估算的会话费用。 |
-| `show_conversation_id` | `false` | 首行有足够空位时才在末尾显示完整的 `conversation_id`,永不截断。用 `agy -r <id>` 恢复会话。摘要太长挤不下 ID 时,可调低 `title_max_columns`。 |
+| `show_conversation_id` | `false` | 首行或单行有足够空位时,才在末尾显示完整的 `conversation_id`,永不截断。用 `agy -r <id>` 恢复会话。摘要太长挤不下 ID 时,可调低 `title_max_columns`。 |
 | `show_icons` | `true` | 显示 Nerd Font 图标而非纯文本标签。 |
 | `show_progress_bar` | `true` | 显示上下文与配额的连续进度条。 |
 | `multiline` | `true` | 使用 2 行布局,可另加一行 token 信息。设为 `false` 时使用单行布局。 |
@@ -166,7 +166,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 
 - 渲染读取标准输入、本地配置与缓存、Git 元数据,开启 token 行时还会读取会话数据库。在显示模型的 Orchestrator 会话中，还会读取 `~/.gemini/antigravity-cli/settings.json`（只读普通文件，最多 256 KiB），只使用 `orchestrator.planner` 和 `orchestrator.executor`。每项只以模型家族的形式显示，且只接受纯模型名称、CLI ID 或 `gemini-api://…/models/<id>` URI（只取其中的 ID）。路径、邮箱、其他 URL 和控制字符一律忽略。
 - `agy-hud` 只直接请求本机 Antigravity loopback 服务。回退到 `/usage` 时,由官方 `agy` 进程使用你自己的登录态对外请求。`agy-hud` 不保存 loopback CSRF token,也不打印 token、cookie、原始探测响应或 `/usage` 错误文本。
-- 渲染器不会输出邮箱、session ID、会话 ID、transcript 路径、token、CSRF 值、cookie、密钥或完整工作区路径。获取 git 分支时直接读取 `.git/HEAD`,不调用 `git`。
+- 渲染器不会输出邮箱、session ID、transcript 路径、token、CSRF 值、cookie、密钥或完整工作区路径。会话 ID 默认不显示,只有打开 `show_conversation_id` 才会输出;打开后,终端截图和录屏里也会带上它。获取 git 分支时直接读取 `.git/HEAD`,不调用 `git`。
 - `PATH` 里找不到 `node` 时,`hooks/status-line.sh` 只读取版本管理器目录名、nvm alias 和 nodenv `version` 文件。它不写磁盘,也不启动该 Node 之外的程序。
 - `doctor` 读取本地文件并运行 `agy plugin list --json`,在 Linux 上还会运行 `fc-list` 查找字体,不写文件也不外传数据。普通 `doctor` 会把家目录下的路径缩写为 `~/…`,其他绝对路径会保留。分享纯文本或 JSON 输出前都请检查其中的本机路径。
 - `show_tokens` 和 `show_token_speed` 通过 Bun 或支持只读 `node:sqlite` 的 Node，以只读方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`。CLI 开着数据库时，`-wal` 和 `-shm` 文件都在，SQLite 以普通只读方式打开，可能更新已有 `-shm` 共享索引的修改时间和字节，主库和 `-wal` 的内容保持不变。回合结束约 30 秒后 CLI 会关闭数据库，这时用 SQLite 的 `immutable=1` 打开，读取不会修改或创建文件。使用 Node 时，后一种情况需要 Node 22.15+、23.10+ 或 24+，更早的受支持 Node 版本会把这一行隐藏到下一轮。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。它们只解码 `gen_metadata` 中的 token 数、耗时和模型名，不读消息正文。`agy-hud` 不保存 token 数据。
@@ -403,6 +403,6 @@ Loopback 缓存 JSON 结构:
   3. `title_source` 选定的来源:`title` 为 CLI 1.1.27+ 的 `conversation_title`;`first_prompt` 为你的首条提问,没有时用标题;`auto` 为标题,还没有标题时用首条提问;`both` 按「标题 · 首问」拼接,拼接后的文本一起受 `title_max_columns` 限制,标题较长时可能完全看不到首问。
 - `title set`、`get`、`clear` 作用于 `--id` 指定的会话(ID 可用 `agy conversations list` 查看)。不带 `--id` 时使用 `ANTIGRAVITY_CONVERSATION_ID`,`agy` 会为 agent 执行的命令设置它,所以可以直接让 agent 为当前会话执行 `title set <文本>`。你自己输入的命令(包括 `!` 命令)没有这个变量,必须带 `--id`。终端沙箱(`agy --sandbox`)不允许写 `~/.config`,此时命令会报错且不保存任何内容(CLI 1.5.21、macOS 实测)。
 - `show_agent_state` 将 `agent_state` 显示为 `Idle`、`Working`、`Tool`、`Reviewing`、`Thinking`、`Initializing`、`Auth` 或红色 `Error`。
-- `show_cost` 读取 CLI 1.1.21+ 的 `cost.total_usd`,显示在首行或单行末尾。估算值带波浪号如 `~$0.02`,零值显示 `$0.00`,低于 `$0.001` 显示 `<$0.001`。字段缺失、为负数或非有限数值时自动隐藏。该数值不累加 `subagent_usd`,不计算订阅费用,也不作为账单依据。
+- `show_cost` 读取 CLI 1.1.21+ 的 `cost.total_usd`,显示在首行或单行末尾,同时显示会话 ID 时排在它前面。估算值带波浪号如 `~$0.02`,零值显示 `$0.00`,低于 `$0.001` 显示 `<$0.001`。字段缺失、为负数或非有限数值时自动隐藏。该数值不累加 `subagent_usd`,不计算订阅费用,也不作为账单依据。
 - [CLI 1.5.30+](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30) 的上下文进度条与百分比采用官方 `used_percentage`,以实际自动压缩阈值为准。`50% (400k/1M raw)` 中的 1M 是模型原始容量,不是压缩阈值。旧会话或官方百分比缺失、无效时,有 token 计数就按 `total_input_tokens / context_window_size` 计算。双窗口配额会分开显示各自的倒计时,例如 `Usage ████████░░ 82% (↻ 1h 52m) |  █░░░░░░░░░ 13% (↻ 4d 21h)`。例如已用 400k、原始容量 1M、压缩阈值 800k 时，新会话显示 50%，旧版会话显示 40%。
 - `show_tokens` 和 `show_token_speed` 通过 `node:sqlite` 支持 Bun 1.4+、Node 22.13+ 或 23.4+，更旧的 Bun 或 Node 只会跳过这一行。使用 Node 时，要在会话空闲时显示这一行，需要 Node 22.15+、23.10+ 或 24+。输出示例为 `Tokens 100k [in 83k (96% cached) · out 17k]` 接 `TTFT 3.9s │ 104 tok/s`。总量是最近一次回复之后的上下文大小。`out` 是其中由模型生成的部分,从上次上下文压缩之后算起;`in` 是其余内容,例如你的消息、文件和工具结果。百分比是最近一次请求的缓存命中率,即它发送的输入有多少是从提示缓存读取的(70% 及以上为绿色,30% 及以上为黄色)。使用 Orchestrator 模型时,在规划模型和执行模型之间切换会让命中率和总量跳动,因为两个模型各有自己的缓存和提示词;这时行首会标出作答的模型,例如 `4 Hydrogen High │ Tokens …`(终端足够宽时)。如果 `~/.gemini/antigravity-cli/settings.json` 同时设置了 `orchestrator.planner` 和 `orchestrator.executor`，且两者模型家族不同，模型名前还会标出角色：作答模型与规划模型同一家族时为 `↳ Plan · 4 Neon High`，与执行模型同一家族时为 `↳ Exec · 4 Hydrogen High`。比较时忽略 effort，所以规划模型设为 `Gemini 4 Neon (Low)` 也能匹配 `4 Neon High` 的回答；同一模型的显示名、CLI ID（如 `gemini-4-neon-low`）和 `gemini-api://…/models/<id>` URI 互相匹配。任一项缺失或不是纯模型名、两者家族相同，或作答模型两者都不是时，不标角色。HUD 只读这个文件，用 `agy --settings` 给单个会话传入的设置它看不到。文件可以含注释和尾逗号，与 CLI 一致。HUD 每次重绘都按文件当前内容判断：会话打开期间修改 planner 或 executor，若 CLI 没有在该会话里应用新设置，角色可能与实际不符，重开会话即可。这些数不跨请求累加。输入与输出的划分由每次请求的大小推算,回退或小幅压缩之后 `out` 可能偏大。总量可能比 Context 那一段略小,因为后者用的是 CLI 自己的计数。输出速度是纯吐字速度:输出 token(含思考 token)除以生成耗时加 1 秒,不含 TTFT 和工具执行。多加的 1 秒折算首个流式分块一次带来、生成耗时里没有计入的那批 token。生成不足 0.5 秒的回复太短,测不准,这时沿用本会话里同一模型最近一次测到的速度,没有就不显示。速度放在行尾以免宽度变化挤动其他字段。终端较窄时,先去掉角色后面的模型名、保留角色(如 `↳ Exec │ Tokens …`),再去掉角色,再去掉 Orchestrator 的模型名,再把计数缩短为 `Tokens 100k (96% hit)`,然后依次省略 TTFT 和速度。单行模式使用这个短写法,带速度、不带 TTFT,空间不够时先省略速度再省略计数。这两个选项在首次模型回复后出现，读取 `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`，`agy-hud` 不保存 token 数据。SQLite 可能更新已有的共享索引，见[隐私与安全](#隐私与安全)。
