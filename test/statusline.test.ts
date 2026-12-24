@@ -1732,6 +1732,30 @@ test("Orchestrator role comes from the configured model families only", () => {
   assert.equal(hidden, orchRest);
 });
 
+for (const [side, role, name] of [["planner", "Plan", "Neon"], ["executor", "Exec", "Hydrogen"]] as const) {
+  const forms = [`Gemini 4 ${name} (Low)`, `Gemini ${name} (Low)`, `gemini-4-${name.toLowerCase()}-high`];
+  for (const setting of forms) {
+    for (const answer of forms) {
+      test(`Orchestrator ${side} ${setting} matches ${answer}`, () => {
+        const line = renderOrch({ ...neonHydro, [side]: setting }, answer).split("\n")[2];
+        assert.ok(line.startsWith(`↳ ${role} · `), line);
+      });
+    }
+  }
+}
+
+test("Orchestrator hides the badge and role for one family with and without a version", () => {
+  const pair = { planner: "Gemini Neon", executor: "gemini-4-neon-high" };
+  assert.equal(renderOrch(pair, "Gemini Neon"), renderOrch(undefined, "Gemini Neon"));
+});
+
+test("Orchestrator keeps the badge but omits the role when an unversioned answer matches both sides", () => {
+  const pair = { planner: "Gemini 3.1 Pro", executor: "Gemini 3.5 Pro" };
+  const lines = renderOrch(pair, "Gemini Pro").split("\n");
+  assert.match(lines[0], /^Orch \(3\.1 Pro\/3\.5 Pro\)/);
+  assert.equal(lines[2], renderOrch(undefined, "Gemini Pro").split("\n")[2]);
+});
+
 test("Orchestrator without a usable planner/executor pair renders exactly as before", () => {
   // Captured from main (ae0b41b) for the same payloads; no setting may change these bytes.
   const before: Array<[Payload["model"], number, string, string]> = [

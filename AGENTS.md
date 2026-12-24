@@ -155,7 +155,9 @@ database, `~/.gemini/antigravity-cli/conversations/<conversation_id>.db`, table 
   with no width cap of its own. Families compare case-insensitively, but the badge shows a display
   name in its own case (only a lowercase ID or URI is title-cased) and keeps versions when the short
   names collide (`3.1 Pro/3.5 Pro`). The settings are parsed as JSON with comments and trailing
-  commas (`parseJsonc`), as the CLI reads them. The line-3 role also needs the answer's family equal to one of them.
+  commas (`parseJsonc`), as the CLI reads them. The line-3 role requires exactly one matching family.
+  On 2026-12-24, CLI 1.6.4 recorded `Gemini Neon` instead of `Gemini 4 Neon` while IDs kept the version.
+  For both the badge and the role, equal names match if either version is absent or both versions agree.
   Without a badge (same family included), line 1 and line 3 render as without settings; with a badge
   but no role (an answer of neither family, or no token metrics), line 3 does. Do not guess a pair
   from the preset name (no default executor) and do not read the settings outside an Orchestrator
@@ -376,7 +378,8 @@ Linux. Rules that are easy to break from macOS:
 - **No bare program names in `status-line.cmd`.** cmd.exe searches the current directory, the
   user's workspace, before PATH. Find node with `%%~$PATH:`, which searches PATH alone (a `.` in PATH still counts), and name
   every other program by its full path; `test/hook.test.ts` checks the text.
-- **No quotes in a `/statusline` command on Windows.** The CLI escapes them to `\"`, which cmd.exe
+- **No quotes in a `/statusline` command on Windows.** The CLI changelog lists a fix in 1.6.2,
+  unverified here on Windows. Older CLIs still need this rule because they escape quotes to `\"`, which cmd.exe
   does not read (tightship#89); a path with a space takes its 8.3 short form.
 - **No loopback probe on Windows.** `refreshQuota` reports the loopback as refused there without
   running `ps` or `lsof`, which do not exist, so refreshes take the `/usage` route with its pacing.

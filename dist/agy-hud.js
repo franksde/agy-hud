@@ -1350,12 +1350,18 @@ function orchestratorRoles(payload, opts) {
   const none = { key: "", label: "" };
   const planner = isOrchestrator(payload.model) ? modelFamily(opts.orchestrator?.planner) : none;
   const executor = planner.key !== "" ? modelFamily(opts.orchestrator?.executor) : none;
-  if (executor.key === "" || planner.key === executor.key) return { badge: "", role: "" };
   const bare = (label) => label.replace(/^\d[\d.]*\s+/, "");
+  const sameFamily = (a, b) => {
+    const left = bare(a), right = bare(b);
+    return a === b || left === right && (a === left || b === right);
+  };
+  if (executor.key === "" || sameFamily(planner.key, executor.key)) return { badge: "", role: "" };
   const collide = bare(planner.label).toLowerCase() === bare(executor.label).toLowerCase();
   const short = (label) => (collide ? label : bare(label)).replace(/(^|\s)hydrogen$/i, "$1Hydro");
   const answered = modelFamily(opts.tokenMetrics?.model).key;
-  const role = answered === "" ? "" : answered === planner.key ? "Plan" : answered === executor.key ? "Exec" : "";
+  const plan = sameFamily(answered, planner.key);
+  const exec = sameFamily(answered, executor.key);
+  const role = plan === exec ? "" : plan ? "Plan" : "Exec";
   return { badge: `Orch (${short(planner.label)}/${short(executor.label)})`, role };
 }
 function formatCost(usd) {
