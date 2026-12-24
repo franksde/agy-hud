@@ -215,14 +215,6 @@ function renderCost(cost: Payload["cost"], config: Config): string {
   return colorize(`${cost?.estimated === true ? "~" : ""}${formatCost(usd)}`, colorCyan, config.color);
 }
 
-/** Render the full conversation ID without prefix or truncation when show_conversation_id is enabled. */
-function renderConversationId(raw: unknown, config: Config): string {
-  if (!config.showConversationId || typeof raw !== "string") return "";
-  const id = raw.trim();
-  if (id === "" || id.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(id)) return "";
-  return colorize(id, colorMuted, config.color);
-}
-
 export function render(payload: Payload, opts: RenderOptions): string {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width!;
@@ -237,12 +229,21 @@ export function render(payload: Payload, opts: RenderOptions): string {
   const out = config.multiline
     ? renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle, role)
     : renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
-  if (badge === "") return out;
-  // The pair badge takes the model's place only where the chosen line has the spare columns for it.
-  const compact = colorize(modelSegment, colorBlue, config.color);
-  const [first, ...rest] = out.split("\n");
-  const expanded = colorize(segment(badge), colorBlue, config.color) + first.slice(compact.length);
-  return first.startsWith(compact) && visibleLen(expanded) <= width ? [expanded, ...rest].join("\n") : out;
+  const id = config.showConversationId ? payload.conversation_id : undefined;
+  if (!badge && !id) return out;
+
+  // The pair badge gets first use of spare columns, then the full conversation ID.
+  let [first, ...rest] = out.split("\n");
+  if (badge) {
+    const compact = colorize(modelSegment, colorBlue, config.color);
+    const expanded = colorize(segment(badge), colorBlue, config.color) + first.slice(compact.length);
+    if (first.startsWith(compact) && visibleLen(expanded) <= width) first = expanded;
+  }
+  if (typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)) {
+    const withId = (config.multiline ? joinHeader : join)(first, colorize(id, colorMuted, config.color));
+    if (visibleLen(withId) <= width) first = withId;
+  }
+  return [first, ...rest].join("\n");
 }
 
 function renderMultiline(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, branch: string, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown, role: string): string {
@@ -253,19 +254,10 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
-  const convIdText = renderConversationId(payload.conversation_id, config);
-  let line1 = joinHeader(...line1Parts, titleText, stateText, costText, convIdText);
+  let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
   if (config.titlePriority === "high" && titleText !== "") {
     // High-priority summaries stay visible across narrow windows: drop cost first, then shrink the
-    // summary while keeping conversation ID, then drop conversation ID and continue shrinking
-    // summary / cwd / branch before ever dropping the summary itself.
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, titleText, stateText, convIdText);
-    }
-    if (visibleLen(line1) > width && convIdText !== "") {
-      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText, convIdText], 18);
-      if (fitted) line1 = fitted;
-    }
+    // summary dynamically, then give up cwd and branch before ever dropping the summary itself.
     if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, titleText, stateText);
     }
@@ -293,14 +285,8 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
       line1 = modelPart;
     }
   } else {
-    // The title is the first thing given up, then cost, then conversation ID, then the rest in their existing order.
+    // The title is the first thing given up, then cost, then the rest in their existing order.
     line1Parts.push(stateText);
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, costText, convIdText);
-    }
-    if (visibleLen(line1) > width && convIdText !== "") {
-      line1 = joinHeader(...line1Parts, convIdText);
-    }
     if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, costText);
     }
@@ -326,13 +312,15 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   ctx += contextValue(config, payload, ctxPct);
 
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
-  let line2Full = true;
+  // Try both lines at full detail before either gives up any fields.
+  if (config.wideLayout && tokenMetrics) {
+    const merged = joinHeader(line2, renderTokenLine(tokenMetrics, config, Infinity, isOrchestrator(payload.model), role));
+    if (visibleLen(merged) <= width) return `${line1}\n${merged}`;
+  }
   if (config.showQuotaLabels && visibleLen(line2) > width) {
-    line2Full = false;
     line2 = joinHeader(ctx, usageLabel(config, quota, true, false));
   }
   if (visibleLen(line2) > width) {
-    line2Full = false;
     const usageNoBar = usageLabel(config, quota, false);
     const usageNoBarNoLabels = config.showQuotaLabels ? usageLabel(config, quota, false, false) : usageNoBar;
     line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
@@ -347,7 +335,6 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
     }
   }
   if (visibleLen(line2) > width) {
-    line2Full = false;
     let coreUsage = "";
     if (quota.selected) {
       coreUsage = `Use ${usageValue(config, quota.selected)}`;
@@ -355,16 +342,9 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
     line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
   }
   if (visibleLen(line2) > width) {
-    line2Full = false;
     line2 = `${formatInt(ctxPct)}%`;
   }
   line2 = fit(line2, width);
-  if (config.wideLayout && line2Full) {
-    const merged = mergeTokenLine(line2, tokenMetrics, config, width, isOrchestrator(payload.model), role);
-    if (merged !== null) {
-      return `${line1}\n${merged}`;
-    }
-  }
   const line3 = renderTokenLine(tokenMetrics, config, width, isOrchestrator(payload.model), role);
   return line3 !== "" ? `${line1}\n${line2}\n${line3}` : `${line1}\n${line2}`;
 }
@@ -393,7 +373,6 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
   };
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
-  const convIdText = renderConversationId(payload.conversation_id, config);
   const titleText = renderTitle(rawTitle, config);
   const { single: tokText, speed: speedText } = tokenParts(tokenMetrics, config);
   let bar = "";
@@ -405,7 +384,6 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
     // title: where it does not fit beside them, the levels below leave it out.
     const natural = visibleLen(titleText);
     const high: Array<[number, string[], string[]]> = [
-      ...(convIdText ? [[natural, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText, costText, convIdText]] as [number, string[], string[]]] : []),
       [natural, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText, costText]],
       [18, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText]],
       [18, [coloredBadge, ctx, tokens, bar, usage, tokText], [stateText]],
@@ -421,7 +399,6 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
     }
   }
   const levels = [
-    ...(convIdText ? [[coloredBadge, ctx, tokens, bar, usage, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText, convIdText]] : []),
     [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage, tokText, stateText, costText],
@@ -487,40 +464,6 @@ function renderTokenLine(metrics: TokenMetrics | null, config: Config, width: nu
   ].filter(Boolean);
   for (const candidate of candidates) if (visibleLen(candidate) <= width) return candidate;
   return candidates.length > 0 ? fit(candidates[candidates.length - 1], width) : "";
-}
-
-/** Merge the token metrics onto line 2 when wide_layout is enabled and nothing degrades. */
-function mergeTokenLine(
-  line2: string,
-  metrics: TokenMetrics | null,
-  config: Config,
-  width: number,
-  orchestrator: boolean,
-  role: string
-): string | null {
-  const { full, short, ttft, speed } = tokenParts(metrics, config);
-  const lineFull = joinHeader(full, ttft, speed);
-  const lineShort = joinHeader(short, ttft, speed);
-  if (lineFull === "") return null;
-  const name = config.showModel && metrics?.model && orchestrator ? shortModelName(metrics.model) : "";
-  const roleLabel = role !== "" && name !== "" ? colorize(`↳ ${role} · ${name}`, colorBlue, config.color) : "";
-  const roleOnly = roleLabel ? colorize(`↳ ${role}`, colorBlue, config.color) : "";
-  const modelOnly = name !== "" ? colorize(name, colorBlue, config.color) : "";
-  const candidates = [
-    roleLabel && joinHeader(roleLabel, lineFull),
-    roleOnly && joinHeader(roleOnly, lineFull),
-    modelOnly && joinHeader(modelOnly, lineFull),
-    roleLabel && joinHeader(roleLabel, lineShort),
-    roleOnly && joinHeader(roleOnly, lineShort),
-    modelOnly && joinHeader(modelOnly, lineShort),
-    lineFull,
-    lineShort
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    const merged = joinHeader(line2, candidate);
-    if (visibleLen(merged) <= width) return merged;
-  }
-  return null;
 }
 
 function renderModelSegment(shortModel: string, rawPlan: string, config: Config): string {

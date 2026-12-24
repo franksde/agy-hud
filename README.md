@@ -137,11 +137,11 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `title_priority` | `"low"` | `low` drops the summary first. `high` highlights it, and on narrow terminals shortens it and drops other segments before it. |
 | `show_agent_state` | `true` | Shows the current agent state. |
 | `show_cost` | `true` | Shows the estimated session cost on the top line. |
-| `show_conversation_id` | `false` | Shows the full `conversation_id` at the end of the top line for copying (e.g. for `agy -r`). Omitted rather than truncated on narrow terminals. |
+| `show_conversation_id` | `false` | Appends the full `conversation_id` to the top line only if space remains. The ID is never truncated. Use `agy -r <id>` to resume the session. If a long title leaves no room, lower `title_max_columns`. |
 | `show_icons` | `true` | Shows Nerd Font icons instead of plain text. |
 | `show_progress_bar` | `true` | Shows continuous progress bars for context and quota. |
-| `multiline` | `true` | Uses a 2-line layout (3 lines with the token line) instead of 1 line. |
-| `wide_layout` | `false` | In multiline mode, merges the optional token line onto line 2 when the terminal is wide enough without dropping progress bars or quota labels, falling back to 3 lines when narrow. |
+| `multiline` | `true` | Uses two lines, plus an optional token line. Set to `false` for a single line. |
+| `wide_layout` | `false` | In multiline mode, joins the token line to line 2 only when both fit in full. Otherwise the HUD keeps all three lines. Near the width limit, changing numbers can switch the layout between two and three lines. |
 | `color` | `true` | Enables ANSI terminal colors. |
 | `context_value` | `"percent"` | Sets the context readout to `percent`, `tokens`, or `both`. |
 | `usage_value` | `"remaining"` | Sets the quota readout to `remaining` or `percent`. |

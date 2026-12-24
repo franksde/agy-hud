@@ -1403,12 +1403,6 @@ function renderCost(cost, config) {
   if (!config.showCost || typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) return "";
   return colorize(`${cost?.estimated === true ? "~" : ""}${formatCost(usd)}`, colorCyan, config.color);
 }
-function renderConversationId(raw, config) {
-  if (!config.showConversationId || typeof raw !== "string") return "";
-  const id = raw.trim();
-  if (id === "" || id.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(id)) return "";
-  return colorize(id, colorMuted, config.color);
-}
 function render(payload, opts) {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width;
@@ -1421,11 +1415,19 @@ function render(payload, opts) {
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
   const rawTitle = opts.resolvedTitle !== void 0 ? opts.resolvedTitle : payload.conversation_title;
   const out = config.multiline ? renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle, role) : renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
-  if (badge === "") return out;
-  const compact = colorize(modelSegment, colorBlue, config.color);
-  const [first, ...rest] = out.split("\n");
-  const expanded = colorize(segment(badge), colorBlue, config.color) + first.slice(compact.length);
-  return first.startsWith(compact) && visibleLen(expanded) <= width ? [expanded, ...rest].join("\n") : out;
+  const id = config.showConversationId ? payload.conversation_id : void 0;
+  if (!badge && !id) return out;
+  let [first, ...rest] = out.split("\n");
+  if (badge) {
+    const compact = colorize(modelSegment, colorBlue, config.color);
+    const expanded = colorize(segment(badge), colorBlue, config.color) + first.slice(compact.length);
+    if (first.startsWith(compact) && visibleLen(expanded) <= width) first = expanded;
+  }
+  if (typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)) {
+    const withId = (config.multiline ? joinHeader : join)(first, colorize(id, colorMuted, config.color));
+    if (visibleLen(withId) <= width) first = withId;
+  }
+  return [first, ...rest].join("\n");
 }
 function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics, rawTitle, role) {
   const modelPart = colorize(modelSegment, colorBlue, config.color);
@@ -1435,16 +1437,8 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
-  const convIdText = renderConversationId(payload.conversation_id, config);
-  let line1 = joinHeader(...line1Parts, titleText, stateText, costText, convIdText);
+  let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
   if (config.titlePriority === "high" && titleText !== "") {
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, titleText, stateText, convIdText);
-    }
-    if (visibleLen(line1) > width && convIdText !== "") {
-      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText, convIdText], 18);
-      if (fitted) line1 = fitted;
-    }
     if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, titleText, stateText);
     }
@@ -1474,12 +1468,6 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   } else {
     line1Parts.push(stateText);
     if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, costText, convIdText);
-    }
-    if (visibleLen(line1) > width && convIdText !== "") {
-      line1 = joinHeader(...line1Parts, convIdText);
-    }
-    if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, costText);
     }
     if (visibleLen(line1) > width) {
@@ -1502,13 +1490,15 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
   }
   ctx += contextValue(config, payload, ctxPct);
   let line2 = joinHeader(ctx, usageLabel(config, quota, true));
-  let line2Full = true;
+  if (config.wideLayout && tokenMetrics) {
+    const merged = joinHeader(line2, renderTokenLine(tokenMetrics, config, Infinity, isOrchestrator(payload.model), role));
+    if (visibleLen(merged) <= width) return `${line1}
+${merged}`;
+  }
   if (config.showQuotaLabels && visibleLen(line2) > width) {
-    line2Full = false;
     line2 = joinHeader(ctx, usageLabel(config, quota, true, false));
   }
   if (visibleLen(line2) > width) {
-    line2Full = false;
     const usageNoBar = usageLabel(config, quota, false);
     const usageNoBarNoLabels = config.showQuotaLabels ? usageLabel(config, quota, false, false) : usageNoBar;
     line2 = joinHeader(`Context ${contextValue(config, payload, ctxPct)}`, usageNoBar);
@@ -1523,7 +1513,6 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     }
   }
   if (visibleLen(line2) > width) {
-    line2Full = false;
     let coreUsage = "";
     if (quota.selected) {
       coreUsage = `Use ${usageValue(config, quota.selected)}`;
@@ -1531,17 +1520,9 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
   }
   if (visibleLen(line2) > width) {
-    line2Full = false;
     line2 = `${formatInt(ctxPct)}%`;
   }
   line2 = fit(line2, width);
-  if (config.wideLayout && line2Full) {
-    const merged = mergeTokenLine(line2, tokenMetrics, config, width, isOrchestrator(payload.model), role);
-    if (merged !== null) {
-      return `${line1}
-${merged}`;
-    }
-  }
   const line3 = renderTokenLine(tokenMetrics, config, width, isOrchestrator(payload.model), role);
   return line3 !== "" ? `${line1}
 ${line2}
@@ -1570,7 +1551,6 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   };
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
-  const convIdText = renderConversationId(payload.conversation_id, config);
   const titleText = renderTitle(rawTitle, config);
   const { single: tokText, speed: speedText } = tokenParts(tokenMetrics, config);
   let bar = "";
@@ -1580,7 +1560,6 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
   if (config.titlePriority === "high" && titleText !== "") {
     const natural = visibleLen(titleText);
     const high = [
-      ...convIdText ? [[natural, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText, costText, convIdText]]] : [],
       [natural, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText, costText]],
       [18, [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText], [stateText]],
       [18, [coloredBadge, ctx, tokens, bar, usage2, tokText], [stateText]],
@@ -1596,7 +1575,6 @@ function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, s
     }
   }
   const levels = [
-    ...convIdText ? [[coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText, convIdText]] : [],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, speedText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage2, tokText, stateText, costText],
@@ -1656,31 +1634,6 @@ function renderTokenLine(metrics, config, width, orchestrator, role) {
   ].filter(Boolean);
   for (const candidate of candidates) if (visibleLen(candidate) <= width) return candidate;
   return candidates.length > 0 ? fit(candidates[candidates.length - 1], width) : "";
-}
-function mergeTokenLine(line2, metrics, config, width, orchestrator, role) {
-  const { full, short, ttft, speed } = tokenParts(metrics, config);
-  const lineFull = joinHeader(full, ttft, speed);
-  const lineShort = joinHeader(short, ttft, speed);
-  if (lineFull === "") return null;
-  const name = config.showModel && metrics?.model && orchestrator ? shortModelName(metrics.model) : "";
-  const roleLabel = role !== "" && name !== "" ? colorize(`\u21B3 ${role} \xB7 ${name}`, colorBlue, config.color) : "";
-  const roleOnly = roleLabel ? colorize(`\u21B3 ${role}`, colorBlue, config.color) : "";
-  const modelOnly = name !== "" ? colorize(name, colorBlue, config.color) : "";
-  const candidates = [
-    roleLabel && joinHeader(roleLabel, lineFull),
-    roleOnly && joinHeader(roleOnly, lineFull),
-    modelOnly && joinHeader(modelOnly, lineFull),
-    roleLabel && joinHeader(roleLabel, lineShort),
-    roleOnly && joinHeader(roleOnly, lineShort),
-    modelOnly && joinHeader(modelOnly, lineShort),
-    lineFull,
-    lineShort
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    const merged = joinHeader(line2, candidate);
-    if (visibleLen(merged) <= width) return merged;
-  }
-  return null;
 }
 function renderModelSegment(shortModel, rawPlan, config) {
   const trimmed = rawPlan.trim();

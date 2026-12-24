@@ -1860,63 +1860,38 @@ test("Orchestrator pair badge only takes spare columns", () => {
     renderOrch(undefined, undefined, undefined, {}, fits - 1).split("\n")[0]);
 });
 
-test("show_conversation_id renders full ID on line 1 when wide and drops cleanly when narrow", () => {
-  const convId = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
-  const payload: Payload = {
-    ...fixturePayload(),
-    conversation_id: convId,
-    conversation_title: "Refactor session lookup and improve status line rendering across wide screens",
-    cost: { total_usd: 1.25 }
-  };
+test("show_conversation_id uses only spare columns after the title, cost and pair badge", () => {
+  const id = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+  const title = "Refactor session lookup and improve status line rendering across wide screens";
+  const payload = { ...fixturePayload(), conversation_id: id, conversation_title: title, cost: { total_usd: 1.25 } };
+  const config = { ...defaultConfig(), color: true, showIcons: false, showTitle: true, titleMaxColumns: 120 };
+  const orchestrator = { planner: "Gemini 4 Neon", executor: "Gemini 4 Hydrogen" };
+  const wide = render({ ...payload, terminal_width: 260 }, { config: { ...config, showConversationId: true }, gitBranch: "main" });
+  assert.equal(strip(wide.split("\n")[0]), "3.5 Flash Med | Pro │ agy-hud │ main │ " + title + " │ Idle │ $1.25 │ " + id);
 
-  // 1. Wide multiline renders full UUID at the end of Line 1 in muted ANSI color.
-  const wideCfg: Config = {
-    ...defaultConfig(),
-    color: true,
-    showIcons: false,
-    showTitle: true,
-    titleMaxColumns: 120,
-    titlePriority: "high",
-    showConversationId: true
-  };
-  const wideLine1 = render({ ...payload, terminal_width: 200 }, { config: wideCfg, gitBranch: "main" }).split("\n")[0];
-  assert.ok(wideLine1.endsWith(`\x1b[90m${convId}\x1b[0m`), `expected muted UUID at end, got: ${JSON.stringify(wideLine1)}`);
-  assert.match(strip(wideLine1), new RegExp(`Idle │ \\$1\\.25 │ ${convId}$`));
-
-  // 2. High-priority title shrinks to keep full UUID when >= 18 cols remain for title, then drops UUID cleanly.
-  const plainCfg: Config = { ...wideCfg, color: false };
-  const exactPrefix = "Refactor session lookup and improve status line";
-  const shrinkWidth = 115; // drops cost and shrinks title while keeping >= 18 cols + full UUID
-  const shrunk = strip(render({ ...payload, terminal_width: shrinkWidth }, { config: plainCfg, gitBranch: "main" }).split("\n")[0]);
-  assert.ok(shrunk.endsWith(`Idle │ ${convId}`), `expected full UUID after shrinking title: ${shrunk}`);
-  assert.ok(shrunk.includes("Refactor session"), `expected shrunk title kept: ${shrunk}`);
-  assert.ok(!shrunk.includes(exactPrefix + " rendering"), `expected title shrunk: ${shrunk}`);
-
-  const narrowLine1 = strip(render({ ...payload, terminal_width: 85 }, { config: plainCfg, gitBranch: "main" }).split("\n")[0]);
-  assert.ok(!narrowLine1.includes(convId.slice(0, 8)), `UUID should be dropped rather than truncated: ${narrowLine1}`);
-
-  // 3. Unsafe IDs (spaces, ANSI escapes, newlines, >128 chars) are ignored.
-  for (const unsafe of ["bad id", "\x1b[31mabc", "abc\ndef", "a".repeat(129)]) {
-    const out = strip(render({ ...payload, conversation_id: unsafe, terminal_width: 200 }, { config: plainCfg }));
-    assert.ok(!out.includes("abc") && !out.includes("bad") && !out.includes("aaaa"), `unsafe ID leaked: ${JSON.stringify(unsafe)}`);
-  }
-
-  // 4. Single-line mode includes full UUID only when wide enough and drops cleanly when narrow.
-  const singleCfg: Config = { ...plainCfg, multiline: false, titlePriority: "low" };
-  const singleWide = render({ ...payload, terminal_width: 200 }, { config: singleCfg });
-  assert.ok(singleWide.endsWith(convId), `expected UUID at end of single line: ${singleWide}`);
-  const singleNarrow = render({ ...payload, terminal_width: 90 }, { config: singleCfg });
-  assert.ok(!singleNarrow.includes(convId.slice(0, 8)), `UUID should be dropped in narrow single-line: ${singleNarrow}`);
-
-  // 5. Width sweep 20..220: line fits width and UUID is never partially truncated.
   for (const titlePriority of ["high", "low"] as const) {
-    const sweepCfg = { ...plainCfg, titlePriority };
-    for (let w = 20; w <= 220; w++) {
-      const line1 = render({ ...payload, terminal_width: w }, { config: sweepCfg, gitBranch: "main" }).split("\n")[0];
-      assert.ok(visibleLen(line1) <= w, `priority=${titlePriority} width=${w}: ${visibleLen(line1)} > ${w}`);
-      if (line1.includes(convId.slice(0, 8))) {
-        assert.ok(line1.includes(convId), `partial UUID at priority=${titlePriority} width=${w}: ${line1}`);
+    for (const multiline of [true, false]) {
+      const suffix = (multiline ? " │ " : "  ") + "\x1b[90m" + id + "\x1b[0m";
+      for (const model of [payload.model, { display_name: "Orchestrator (Neon)" }]) {
+        for (let w = 20; w <= 260; w++) {
+          const at = (showConversationId: boolean) => render({ ...payload, model, terminal_width: w }, {
+            config: { ...config, titlePriority, multiline, showConversationId }, gitBranch: "main", orchestrator
+          }).split("\n");
+          const expected = at(false);
+          if (visibleLen(expected[0] + suffix) <= w) expected[0] += suffix;
+          const on = at(true);
+          assert.deepEqual(on, expected, [titlePriority, multiline, model?.display_name, w].join(" "));
+          assert.ok(on.every(line => visibleLen(line) <= w));
+        }
       }
     }
+  }
+});
+
+test("show_conversation_id ignores unsafe IDs", () => {
+  const config = { ...defaultConfig(), showConversationId: true };
+  const at = (id: unknown) => render({ terminal_width: 260, conversation_id: id as string }, { config });
+  for (const id of ["bad id", "\x1b[31mabc", "abc\ndef", "a".repeat(129), "-abc", " abc", "abc\n", 123]) {
+    assert.equal(at(id), at(undefined), JSON.stringify(id));
   }
 });

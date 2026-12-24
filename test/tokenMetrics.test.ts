@@ -525,81 +525,31 @@ test("runCli keeps defaults off and tolerates malformed payload types", async ()
   assert.equal(malformed.split("\n").length, 2);
 });
 
-test("wide_layout merges token metrics onto line 2 when wide and falls back cleanly when narrow", () => {
-  const now = new Date("2026-12-24T00:00:00Z");
-  const basePayload: Payload = {
-    cwd: "/work/agy-hud",
-    model: { display_name: "Orchestrator (Neon)" },
-    context_window: {
-      used_percentage: 47,
-      total_input_tokens: 243_000,
-      context_window_size: 1_000_000
-    },
-    quota: {
-      "gemini-5h": { remaining_fraction: 0.97, reset_in_seconds: 3 * 3600 + 18 * 60 },
-      "gemini-weekly": { remaining_fraction: 0.89, reset_in_seconds: 3 * 86400 + 21 * 3600 }
-    },
-    agent_state: "idle",
-    plan_tier: "Ultra",
-    cycle_mode: "auto",
-    version: "1.5.30"
+test("wide_layout joins only complete lines whenever they fit", () => {
+  const config = { ...defaultConfig(), color: false, showIcons: false, showTokens: true, showTokenSpeed: true, showQuotaLabels: true };
+  const orchestrator = { planner: "Gemini 4 Neon", executor: "Gemini 4 Hydrogen" };
+  const metrics = {
+    inputTokens: 151_000, cacheHitRatio: 0.99, outputTokens: 81_000,
+    ttftSeconds: 3.2, tokensPerSecond: 198, model: "Gemini 4 Hydrogen (High)"
   };
-  const metrics: TokenMetrics = {
-    inputTokens: 151_000,
-    cacheHitRatio: 0.99,
-    outputTokens: 81_000,
-    ttftSeconds: 3.2,
-    tokensPerSecond: 198,
-    model: "Gemini 4 Hydrogen (High)"
+  const quota = {
+    "gemini-5h": { remaining_fraction: 0.97, reset_in_seconds: 3 * 3600 + 18 * 60 },
+    "gemini-weekly": { remaining_fraction: 0.89, reset_in_seconds: 3 * 86400 + 21 * 3600 }
   };
-  const cfg = {
-    ...defaultConfig(),
-    color: false,
-    showIcons: false,
-    showTokens: true,
-    showTokenSpeed: true,
-    contextValue: "both",
-    showQuotaLabels: true,
-    wideLayout: true
-  };
-  const orch = { planner: "Gemini 4 Neon", executor: "Gemini 4 Hydrogen" };
-  const atWidth = (width: number, overrideCfg: Partial<typeof cfg> = {}) =>
-    render({ ...basePayload, terminal_width: width }, {
-      config: { ...cfg, ...overrideCfg },
-      tokenMetrics: metrics,
-      orchestrator: orch,
-      now
-    }).split("\n");
-
-  // 1. Wide terminal merges full token line with Orchestrator role & model onto line 2 -> 2 lines.
-  const wide = atWidth(200);
-  assert.equal(wide.length, 2);
-  assert.match(wide[1], /^Context .*Usage 5h .* \| 7d .* │ ↳ Exec · 4 Hydrogen High │ Tokens 232k \[in 151k \(99% cached\) · out 81k\] │ TTFT 3\.2s │ 198 tok\/s$/);
-
-  // 2. Medium-wide terminal (~165 cols) merges compact token summary onto line 2 while keeping TTFT & speed.
-  const med = atWidth(165);
-  assert.equal(med.length, 2);
-  assert.match(med[1], /^Context .*Usage 5h .* \| 7d .* │ .*Tokens 232k \(99% hit\) │ TTFT 3\.2s │ 198 tok\/s$/);
-
-  // 3. Narrow terminal (115 cols) falls back to 3 lines without dropping bars, quota labels, or TTFT.
-  const narrow = atWidth(115);
-  assert.equal(narrow.length, 3);
-  assert.match(narrow[1], /^Context [█░]{10} 47% \(243k\/1M raw\) │ Usage 5h [█░]{10} 97% \(3h 18m\) \| 7d [█░]{10} 89% \(3d 21h\)$/);
-  assert.match(narrow[2], /TTFT 3\.2s │ 198 tok\/s$/);
-
-  // 4. Degraded line 2 (bars dropped at 80 cols) never merges token metrics onto line 2.
-  const degraded = atWidth(80);
-  assert.equal(degraded.length, 3);
-  assert.doesNotMatch(degraded[1], /Tokens|TTFT|tok\/s/);
-
-  // 5. wide_layout false (default) stays 3 lines even at 220 cols.
-  const disabled = atWidth(220, { wideLayout: false });
-  assert.equal(disabled.length, 3);
-
-  // 6. Width sweep 20..220: no line ever exceeds its terminal_width.
-  for (let w = 20; w <= 220; w++) {
-    for (const line of atWidth(w)) {
-      assert.ok(visibleLen(line) <= w, `width ${w}: "${line}" (${visibleLen(line)})`);
+  for (const display_name of ["Orchestrator (Neon)", "Gemini 4 Neon"]) {
+    const at = (terminal_width: number, wideLayout: boolean, tokenMetrics: TokenMetrics | null = metrics) =>
+      render({ terminal_width, model: { display_name }, context_window: { used_percentage: 47 }, quota },
+        { config: { ...config, wideLayout }, orchestrator, tokenMetrics }).split("\n");
+    const full = at(260, false).slice(1).join(" │ ");
+    if (display_name === "Orchestrator (Neon)") {
+      assert.equal(at(260, true)[1], "Context █████░░░░░ 47% │ Usage 5h ██████████ 97% (3h 18m) | 7d █████████░ 89% (3d 21h) │ ↳ Exec · 4 Hydrogen High │ Tokens 232k [in 151k (99% cached) · out 81k] │ TTFT 3.2s │ 198 tok/s");
+    }
+    for (let w = 20; w <= 260; w++) {
+      const off = at(w, false);
+      const on = at(w, true);
+      assert.deepEqual(on, visibleLen(full) <= w ? [off[0], full] : off, display_name + " width " + w);
+      assert.deepEqual(at(w, true, null), at(w, false, null));
+      assert.ok(on.every(line => visibleLen(line) <= w));
     }
   }
 });

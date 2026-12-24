@@ -137,11 +137,11 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 | `title_priority` | `"low"` | `low` 窄终端最先省略摘要。`high` 高亮显示,窄终端下先缩短摘要并省略其他段,最后才省略它。 |
 | `show_agent_state` | `true` | 显示当前 agent 状态。 |
 | `show_cost` | `true` | 在首行末尾显示估算的会话费用。 |
-| `show_conversation_id` | `false` | 在首行末尾显示完整的 `conversation_id`，方便复制（如配合 `agy -r` 复用会话）。窄终端下整段省略而非截断。 |
+| `show_conversation_id` | `false` | 首行有足够空位时才在末尾显示完整的 `conversation_id`,永不截断。用 `agy -r <id>` 恢复会话。摘要太长挤不下 ID 时,可调低 `title_max_columns`。 |
 | `show_icons` | `true` | 显示 Nerd Font 图标而非纯文本标签。 |
 | `show_progress_bar` | `true` | 显示上下文与配额的连续进度条。 |
-| `multiline` | `true` | 使用 2 行布局(开启 token 行后为 3 行)而非单行。 |
-| `wide_layout` | `false` | 多行模式下，终端够宽且不降级进度条与配额标签时，将可选的 token 行自动合并到第 2 行右侧；变窄时自动回退为 3 行。 |
+| `multiline` | `true` | 使用 2 行布局,可另加一行 token 信息。设为 `false` 时使用单行布局。 |
+| `wide_layout` | `false` | 多行模式下,仅当第 2 行和 token 行能完整放在同一行时才合并,否则保留 3 行。接近宽度上限时,数字变化可能使布局在 2 行和 3 行之间切换。 |
 | `color` | `true` | 启用 ANSI 终端着色。 |
 | `context_value` | `"percent"` | 设置上下文显示格式为 `percent`、`tokens` 或 `both`。 |
 | `usage_value` | `"remaining"` | 设置配额显示方式为 `remaining` 或 `percent`。 |
