@@ -215,6 +215,14 @@ function renderCost(cost: Payload["cost"], config: Config): string {
   return colorize(`${cost?.estimated === true ? "~" : ""}${formatCost(usd)}`, colorCyan, config.color);
 }
 
+/** Render the full conversation ID without prefix or truncation when show_conversation_id is enabled. */
+function renderConversationId(raw: unknown, config: Config): string {
+  if (!config.showConversationId || typeof raw !== "string") return "";
+  const id = raw.trim();
+  if (id === "" || id.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(id)) return "";
+  return colorize(id, colorMuted, config.color);
+}
+
 export function render(payload: Payload, opts: RenderOptions): string {
   const config = opts.config;
   const width = (payload.terminal_width ?? 0) <= 0 ? 80 : payload.terminal_width!;
@@ -245,10 +253,19 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
-  let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
+  const convIdText = renderConversationId(payload.conversation_id, config);
+  let line1 = joinHeader(...line1Parts, titleText, stateText, costText, convIdText);
   if (config.titlePriority === "high" && titleText !== "") {
     // High-priority summaries stay visible across narrow windows: drop cost first, then shrink the
-    // summary dynamically, then give up cwd and branch before ever dropping the summary itself.
+    // summary while keeping conversation ID, then drop conversation ID and continue shrinking
+    // summary / cwd / branch before ever dropping the summary itself.
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, titleText, stateText, convIdText);
+    }
+    if (visibleLen(line1) > width && convIdText !== "") {
+      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText, convIdText], 18);
+      if (fitted) line1 = fitted;
+    }
     if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, titleText, stateText);
     }
@@ -276,8 +293,14 @@ function renderMultiline(payload: Payload, config: Config, width: number, modelS
       line1 = modelPart;
     }
   } else {
-    // The title is the first thing given up, then cost, then the rest in their existing order.
+    // The title is the first thing given up, then cost, then conversation ID, then the rest in their existing order.
     line1Parts.push(stateText);
+    if (visibleLen(line1) > width) {
+      line1 = joinHeader(...line1Parts, costText, convIdText);
+    }
+    if (visibleLen(line1) > width && convIdText !== "") {
+      line1 = joinHeader(...line1Parts, convIdText);
+    }
     if (visibleLen(line1) > width) {
       line1 = joinHeader(...line1Parts, costText);
     }
@@ -359,6 +382,7 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
   };
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const costText = renderCost(payload.cost, config);
+  const convIdText = renderConversationId(payload.conversation_id, config);
   const titleText = renderTitle(rawTitle, config);
   const { single: tokText, speed: speedText } = tokenParts(tokenMetrics, config);
   let bar = "";
@@ -370,6 +394,7 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
     // title: where it does not fit beside them, the levels below leave it out.
     const natural = visibleLen(titleText);
     const high: Array<[number, string[], string[]]> = [
+      ...(convIdText ? [[natural, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText, costText, convIdText]] as [number, string[], string[]]] : []),
       [natural, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText, costText]],
       [18, [coloredBadge, ctx, tokens, bar, usage, tokText, speedText], [stateText]],
       [18, [coloredBadge, ctx, tokens, bar, usage, tokText], [stateText]],
@@ -385,6 +410,7 @@ function renderSingleLine(payload: Payload, config: Config, width: number, model
     }
   }
   const levels = [
+    ...(convIdText ? [[coloredBadge, ctx, tokens, bar, usage, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText, convIdText]] : []),
     [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, config.titlePriority === "high" ? "" : titleText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage, tokText, speedText, stateText, costText],
     [coloredBadge, ctx, tokens, bar, usage, tokText, stateText, costText],
