@@ -23,6 +23,7 @@ export interface Config {
   contextValue: string;
   usageValue: string;
   showQuotaLabels: boolean;
+  wideLayout: boolean;
   debug: boolean;
 }
 
@@ -47,6 +48,7 @@ export function defaultConfig(): Config {
     contextValue: "percent",
     usageValue: "remaining",
     showQuotaLabels: false,
+    wideLayout: false,
     debug: false
   };
 }
@@ -189,6 +191,7 @@ function merge(base: Config, patch: Record<string, unknown>): Config {
   if (typeof patch.context_value === "string" && patch.context_value !== "") base.contextValue = patch.context_value;
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
   if (typeof patch.show_quota_labels === "boolean") base.showQuotaLabels = patch.show_quota_labels;
+  if (typeof patch.wide_layout === "boolean") base.wideLayout = patch.wide_layout;
   if (typeof patch.debug === "boolean") base.debug = patch.debug;
   return base;
 }

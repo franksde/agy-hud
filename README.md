@@ -140,6 +140,7 @@ Put your settings in `~/.config/agy-hud/config.json`, or `$XDG_CONFIG_HOME/agy-h
 | `show_icons` | `true` | Shows Nerd Font icons instead of plain text. |
 | `show_progress_bar` | `true` | Shows continuous progress bars for context and quota. |
 | `multiline` | `true` | Uses a 2-line layout (3 lines with the token line) instead of 1 line. |
+| `wide_layout` | `false` | In multiline mode, merges the optional token line onto line 2 when the terminal is wide enough without dropping progress bars or quota labels, falling back to 3 lines when narrow. |
 | `color` | `true` | Enables ANSI terminal colors. |
 | `context_value` | `"percent"` | Sets the context readout to `percent`, `tokens`, or `both`. |
 | `usage_value` | `"remaining"` | Sets the quota readout to `remaining` or `percent`. |

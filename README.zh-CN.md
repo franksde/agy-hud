@@ -140,6 +140,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 | `show_icons` | `true` | 显示 Nerd Font 图标而非纯文本标签。 |
 | `show_progress_bar` | `true` | 显示上下文与配额的连续进度条。 |
 | `multiline` | `true` | 使用 2 行布局(开启 token 行后为 3 行)而非单行。 |
+| `wide_layout` | `false` | 多行模式下，终端够宽且不降级进度条与配额标签时，将可选的 token 行自动合并到第 2 行右侧；变窄时自动回退为 3 行。 |
 | `color` | `true` | 启用 ANSI 终端着色。 |
 | `context_value` | `"percent"` | 设置上下文显示格式为 `percent`、`tokens` 或 `both`。 |
 | `usage_value` | `"remaining"` | 设置配额显示方式为 `remaining` 或 `percent`。 |
