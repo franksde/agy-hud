@@ -179,6 +179,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 
 ```sh
 node <插件根目录>/dist/agy-hud.js statusline < statusline_payload.json  # 从 stdin 渲染 HUD
+node <插件根目录>/dist/agy-hud.js daemon                                # 可选 Unix Socket 常驻渲染守护进程（macOS / Linux）
 node <插件根目录>/dist/agy-hud.js quota refresh                         # 刷新本地配额缓存(不可达时非零退出)
 node <插件根目录>/dist/agy-hud.js title set [--id <id>] <文本>          # 设置会话的自定义摘要
 node <插件根目录>/dist/agy-hud.js title get [--id <id>]                 # 查看会话的自定义摘要
@@ -250,6 +251,16 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 ```
 
 如果输出 `agy-hud` 且 `exit 0`,说明脚本找到了 Node。如果输出 `agy-hud: node not found on PATH or in a known version-manager directory` 且 `exit 127`,说明没有找到。此时用 `command -v node` 查出完整路径,再直接接线:`/statusline /full/path/to/node <插件根目录>/dist/agy-hud.js statusline`。Windows 下的 `node.exe` 处理见[Windows 注意事项](#windows-注意事项)。
+
+### Node 启动慢导致状态栏被 `signal: killed` 终止（macOS / Linux）
+
+若终端实时扫描导致每次重绘冷启动 Node 耗时 1–3 秒，可[切换到 Bun](#选择运行时)，或在 `hooks/status-line.sh` 中开启可选常驻模式（需支持 `--unix-socket` 的 `curl`）：
+
+```text
+/statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
+```
+
+守护进程仅监听 `~/.cache/agy-hud/statusline.sock`（`0600`），空闲 30 分钟自动退出，插件升级后自动切换新版本（修改 `AGY_HUD_CONFIG` 等环境变量后需重启守护进程生效）；未设置 `AGY_HUD_DAEMON` 时保持默认行为不变。
 
 ### HUD 不显示或仍显示旧版本
 

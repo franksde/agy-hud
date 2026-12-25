@@ -57,6 +57,17 @@ test("reads statusLine.command from the Antigravity settings file", () => {
   assert.equal(report.statuslineWired, true);
 });
 
+test("recognises an AGY_HUD_DAEMON=1 env prefix in statusLine.command as wired to the installed copy", () => {
+  const settings = "/home/u/.gemini/antigravity-cli/settings.json";
+  const command = "AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh";
+  const report = collectDoctorReport(deps({
+    pluginList: () => JSON.stringify([{ name: "agy-hud", version: "0.1.25", path: "/home/u/.gemini/config/plugins/agy-hud", enabled: true }]),
+    readFile: p => (p === settings ? JSON.stringify({ statusLine: { command } }) : null)
+  }));
+  assert.equal(report.statuslineWired, true);
+  assert.equal(report.statuslineRunsInstalled, true);
+});
+
 test("treats a statusline wired to another command as not wired", () => {
   const report = collectDoctorReport(deps({
     readFile: () => JSON.stringify({ statusLine: { command: "/usr/local/bin/starship" } })

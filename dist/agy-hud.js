@@ -164,11 +164,12 @@ __export(main_exports, {
   version: () => version
 });
 module.exports = __toCommonJS(main_exports);
-var import_node_fs8 = __toESM(require("node:fs"));
+var import_node_fs9 = __toESM(require("node:fs"));
 var import_node_os4 = __toESM(require("node:os"));
-var import_node_path7 = __toESM(require("node:path"));
+var import_node_path8 = __toESM(require("node:path"));
 var import_node_child_process3 = require("node:child_process");
 var import_node_crypto = require("node:crypto");
+var import_node_stream = require("node:stream");
 
 // src/config.ts
 var import_node_fs = __toESM(require("node:fs"));
@@ -319,8 +320,147 @@ function merge(base, patch) {
   return base;
 }
 
-// src/quota.ts
+// src/daemon.ts
 var import_node_fs2 = __toESM(require("node:fs"));
+var import_node_http = __toESM(require("node:http"));
+var import_node_net = __toESM(require("node:net"));
+var import_node_path = __toESM(require("node:path"));
+var defaultDaemonIdleMs = 30 * 60 * 1e3;
+var maxPayloadBytes = 256 * 1024;
+function daemonSocketPath(quotaCachePath, env = process.env) {
+  const explicit = env.AGY_HUD_DAEMON_SOCKET?.trim();
+  if (explicit) return explicit;
+  return quotaCachePath ? import_node_path.default.join(import_node_path.default.dirname(quotaCachePath), "statusline.sock") : "";
+}
+function probeLiveSocket(socketPath) {
+  return new Promise((resolve) => {
+    const conn = import_node_net.default.createConnection(socketPath);
+    const done = (alive) => {
+      conn.destroy();
+      resolve(alive);
+    };
+    conn.setTimeout(300, () => done(false));
+    conn.once("connect", () => done(true));
+    conn.once("error", () => done(false));
+  });
+}
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        req.removeAllListeners("data");
+        req.resume();
+        resolve(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (size <= limit) resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", reject);
+  });
+}
+function mtimeMs(filePath) {
+  if (!filePath) return null;
+  try {
+    return import_node_fs2.default.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+async function startStatuslineDaemon(opts) {
+  if (process.platform === "win32") {
+    throw new Error("agy-hud daemon requires POSIX Unix domain sockets and is not supported on Windows.");
+  }
+  const { socketPath } = opts;
+  if (!socketPath) throw new Error("Could not determine a socket path for agy-hud daemon.");
+  const idleMs = opts.idleMs ?? defaultDaemonIdleMs;
+  const limit = opts.maxBytes ?? maxPayloadBytes;
+  const initialMtime = mtimeMs(opts.bundlePath);
+  import_node_fs2.default.mkdirSync(import_node_path.default.dirname(socketPath), { recursive: true, mode: 448 });
+  if (import_node_fs2.default.existsSync(socketPath)) {
+    if (await probeLiveSocket(socketPath)) return null;
+    try {
+      import_node_fs2.default.unlinkSync(socketPath);
+    } catch {
+    }
+  }
+  let idleTimer;
+  let closing = false;
+  let resolveClosed;
+  const closed = new Promise((r) => {
+    resolveClosed = r;
+  });
+  const close = () => {
+    if (closing) return closed;
+    closing = true;
+    if (idleTimer) clearTimeout(idleTimer);
+    server.close(() => resolveClosed());
+    server.closeIdleConnections?.();
+    return closed;
+  };
+  const bumpIdle = () => {
+    if (closing) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      void close();
+    }, idleMs);
+  };
+  const server = import_node_http.default.createServer((req, res) => {
+    bumpIdle();
+    if (req.url !== "/statusline") {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    if (req.method !== "POST") {
+      res.statusCode = 405;
+      res.end();
+      return;
+    }
+    const cwdHeader = typeof req.headers["x-agy-hud-cwd"] === "string" ? Buffer.from(req.headers["x-agy-hud-cwd"], "latin1").toString("utf8").trim() || void 0 : void 0;
+    readBody(req, limit).then(async (raw) => {
+      if (raw === null) {
+        res.statusCode = 413;
+        res.end();
+        return;
+      }
+      const out = await opts.renderRequest(raw, cwdHeader);
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(out);
+      if (initialMtime !== null && mtimeMs(opts.bundlePath) !== initialMtime) {
+        void close();
+      }
+    }).catch(() => {
+      if (!res.headersSent) res.statusCode = 500;
+      res.end();
+    });
+  });
+  const started = await new Promise((resolve, reject) => {
+    const onError = (err) => {
+      if (err.code === "EADDRINUSE") resolve(false);
+      else reject(err);
+    };
+    server.once("error", onError);
+    server.listen(socketPath, () => {
+      server.removeListener("error", onError);
+      try {
+        import_node_fs2.default.chmodSync(socketPath, 384);
+      } catch {
+      }
+      bumpIdle();
+      resolve(true);
+    });
+  });
+  return started ? { socketPath, close, closed } : null;
+}
+
+// src/quota.ts
+var import_node_fs3 = __toESM(require("node:fs"));
 function validQuotaAmount(amount) {
   return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
 }
@@ -336,7 +476,7 @@ function formatQuotaAmount(amount) {
 function load(cachePath) {
   let raw;
   try {
-    raw = import_node_fs2.default.readFileSync(cachePath, "utf8");
+    raw = import_node_fs3.default.readFileSync(cachePath, "utf8");
   } catch {
     return [null, false];
   }
@@ -385,10 +525,10 @@ function normalize(input) {
 }
 
 // src/quotaProbe.ts
-var import_node_fs3 = __toESM(require("node:fs"));
-var import_node_http = __toESM(require("node:http"));
+var import_node_fs4 = __toESM(require("node:fs"));
+var import_node_http2 = __toESM(require("node:http"));
 var import_node_https = __toESM(require("node:https"));
-var import_node_path = __toESM(require("node:path"));
+var import_node_path2 = __toESM(require("node:path"));
 var import_node_child_process = require("node:child_process");
 var loopbackRequestTimeoutMs = 1500;
 var discoveryCommandTimeoutMs = 1e3;
@@ -574,7 +714,7 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal, commi
   return { ok: false, message: "GetUserStatus returned malformed quota data." };
 }
 function saveQuotaCache(cachePath, built, runtime) {
-  runtime.mkdir(import_node_path.default.dirname(cachePath));
+  runtime.mkdir(import_node_path2.default.dirname(cachePath));
   runtime.writeFile(cachePath, `${JSON.stringify(built.cache, null, 2)}
 `);
   return {
@@ -706,20 +846,20 @@ function defaultRuntime() {
     lsof: (pid, signal) => runDiscoveryCommand("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { signal, acceptNonZeroExit: true }),
     request: queryLanguageServer,
     now: () => /* @__PURE__ */ new Date(),
-    readFile: (filePath) => import_node_fs3.default.readFileSync(filePath, "utf8"),
+    readFile: (filePath) => import_node_fs4.default.readFileSync(filePath, "utf8"),
     processIdentity: async (pid, signal) => {
       const identity = (await runDiscoveryCommand("ps", ["-p", pid, "-o", "lstart=", "-o", "comm="], {
         env: { ...process.env, LC_ALL: "C" },
         signal
       })).trim();
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
-      return match && import_node_path.default.basename(match[1]) === "agy" ? identity : null;
+      return match && import_node_path2.default.basename(match[1]) === "agy" ? identity : null;
     },
     processCommand: (pid, signal) => runDiscoveryCommand("ps", ["-ww", "-p", pid, "-o", "args="], { signal }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
-    writeFile: (filePath, data) => import_node_fs3.default.writeFileSync(filePath, data, { encoding: "utf8", mode: 384 }),
-    mkdir: (dirPath) => import_node_fs3.default.mkdirSync(dirPath, { recursive: true, mode: 448 })
+    writeFile: (filePath, data) => import_node_fs4.default.writeFileSync(filePath, data, { encoding: "utf8", mode: 384 }),
+    mkdir: (dirPath) => import_node_fs4.default.mkdirSync(dirPath, { recursive: true, mode: 448 })
   };
 }
 async function queryLanguageServer(port, csrfToken, signal, timeoutMs = loopbackRequestTimeoutMs) {
@@ -746,7 +886,7 @@ async function queryLanguageServer(port, csrfToken, signal, timeoutMs = loopback
   if (httpsResult !== null) {
     return httpsResult;
   }
-  return requestJson(import_node_http.default, {
+  return requestJson(import_node_http2.default, {
     protocol: "http:",
     hostname: "127.0.0.1",
     port,
@@ -817,9 +957,9 @@ function cliAtLeast(version2, major, minor, patch) {
 }
 
 // src/usageCommand.ts
-var import_node_fs4 = __toESM(require("node:fs"));
+var import_node_fs5 = __toESM(require("node:fs"));
 var import_node_os = __toESM(require("node:os"));
-var import_node_path2 = __toESM(require("node:path"));
+var import_node_path3 = __toESM(require("node:path"));
 var import_node_child_process2 = require("node:child_process");
 var usageArgs = ["-p", "/usage", "--output-format", "json", "--print-timeout", "30s"];
 async function queryUsage(runner = runAgy) {
@@ -887,7 +1027,7 @@ function runAgy(args, env, options = {}) {
     let scratch;
     try {
       sweepStaleScratch(import_node_os.default.tmpdir());
-      scratch = import_node_fs4.default.mkdtempSync(import_node_path2.default.join(import_node_os.default.tmpdir(), scratchPrefix));
+      scratch = import_node_fs5.default.mkdtempSync(import_node_path3.default.join(import_node_os.default.tmpdir(), scratchPrefix));
     } catch (error) {
       resolve({ code: null, stdout: "", timedOut: false, error: String(error) });
       return;
@@ -902,7 +1042,7 @@ function runAgy(args, env, options = {}) {
       clearTimeout(timer);
       child.stdout.destroy();
       try {
-        import_node_fs4.default.rmSync(scratch, { recursive: true, force: true });
+        import_node_fs5.default.rmSync(scratch, { recursive: true, force: true });
       } catch {
       }
       resolve(result);
@@ -954,7 +1094,7 @@ function record(value) {
 function killWindowsTree(child) {
   if (child.pid === void 0 || child.exitCode !== null || child.signalCode !== null) return;
   const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
-  const taskkill = import_node_path2.default.win32.join(systemRoot, "System32", "taskkill.exe");
+  const taskkill = import_node_path3.default.win32.join(systemRoot, "System32", "taskkill.exe");
   let ended = false;
   try {
     const result = (0, import_node_child_process2.spawnSync)(taskkill, ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore", windowsHide: true, timeout: 5e3 });
@@ -966,32 +1106,32 @@ function killWindowsTree(child) {
 function sweepStaleScratch(root, now = Date.now()) {
   let names;
   try {
-    names = import_node_fs4.default.readdirSync(root);
+    names = import_node_fs5.default.readdirSync(root);
   } catch {
     return;
   }
   for (const name of names) {
     if (!name.startsWith(scratchPrefix)) continue;
-    const dir = import_node_path2.default.join(root, name);
+    const dir = import_node_path3.default.join(root, name);
     try {
-      const stat = import_node_fs4.default.lstatSync(dir);
+      const stat = import_node_fs5.default.lstatSync(dir);
       if (!stat.isDirectory() || now - stat.mtimeMs < staleScratchMs) continue;
-      import_node_fs4.default.rmSync(dir, { recursive: true, force: true });
+      import_node_fs5.default.rmSync(dir, { recursive: true, force: true });
     } catch {
     }
   }
 }
 
 // src/gitinfo.ts
-var import_node_fs5 = __toESM(require("node:fs"));
-var import_node_path3 = __toESM(require("node:path"));
+var import_node_fs6 = __toESM(require("node:fs"));
+var import_node_path4 = __toESM(require("node:path"));
 function branch(cwd) {
   if (cwd === "") {
     return "";
   }
   let dir;
   try {
-    dir = import_node_path3.default.resolve(cwd);
+    dir = import_node_path4.default.resolve(cwd);
   } catch {
     dir = cwd;
   }
@@ -1000,7 +1140,7 @@ function branch(cwd) {
     if (raw !== null) {
       return parseHEAD(raw.trim());
     }
-    const parent = import_node_path3.default.dirname(dir);
+    const parent = import_node_path4.default.dirname(dir);
     if (parent === dir) {
       break;
     }
@@ -1009,23 +1149,23 @@ function branch(cwd) {
   return "";
 }
 function readHEAD(dir) {
-  const gitPath = import_node_path3.default.join(dir, ".git");
+  const gitPath = import_node_path4.default.join(dir, ".git");
   let stat;
   try {
-    stat = import_node_fs5.default.statSync(gitPath);
+    stat = import_node_fs6.default.statSync(gitPath);
   } catch {
     return null;
   }
   if (stat.isDirectory()) {
     try {
-      return import_node_fs5.default.readFileSync(import_node_path3.default.join(gitPath, "HEAD"), "utf8");
+      return import_node_fs6.default.readFileSync(import_node_path4.default.join(gitPath, "HEAD"), "utf8");
     } catch {
       return null;
     }
   }
   let raw;
   try {
-    raw = import_node_fs5.default.readFileSync(gitPath, "utf8");
+    raw = import_node_fs6.default.readFileSync(gitPath, "utf8");
   } catch {
     return null;
   }
@@ -1033,11 +1173,11 @@ function readHEAD(dir) {
   if (gitDir === "") {
     return null;
   }
-  if (!import_node_path3.default.isAbsolute(gitDir)) {
-    gitDir = import_node_path3.default.join(dir, gitDir);
+  if (!import_node_path4.default.isAbsolute(gitDir)) {
+    gitDir = import_node_path4.default.join(dir, gitDir);
   }
   try {
-    return import_node_fs5.default.readFileSync(import_node_path3.default.join(gitDir, "HEAD"), "utf8");
+    return import_node_fs6.default.readFileSync(import_node_path4.default.join(gitDir, "HEAD"), "utf8");
   } catch {
     return null;
   }
@@ -1054,7 +1194,7 @@ function parseHEAD(head) {
     if (ref.startsWith("refs/heads/")) {
       return ref.slice("refs/heads/".length);
     }
-    return import_node_path3.default.basename(ref);
+    return import_node_path4.default.basename(ref);
   }
   if (head.length > 7) {
     return head.slice(0, 7);
@@ -1088,9 +1228,9 @@ function truncateColumns(input, width) {
 }
 
 // src/summary.ts
-var import_node_fs6 = __toESM(require("node:fs"));
+var import_node_fs7 = __toESM(require("node:fs"));
 var import_node_os2 = __toESM(require("node:os"));
-var import_node_path4 = __toESM(require("node:path"));
+var import_node_path5 = __toESM(require("node:path"));
 var safeConversationId = /^[0-9A-Za-z_-]{1,128}$/;
 var titleConversationId = /^[0-9a-z][0-9a-z_-]{0,127}$/;
 function sanitizeTitleText(raw) {
@@ -1117,8 +1257,8 @@ function resolveTranscriptPath(conversationId, homedir = import_node_os2.default
   if (typeof conversationId !== "string" || !safeConversationId.test(conversationId)) {
     return null;
   }
-  const base = brainDir || (homedir ? import_node_path4.default.join(homedir, ".gemini", "antigravity-cli", "brain") : "");
-  return base ? import_node_path4.default.join(base, conversationId, ".system_generated", "logs", "transcript.jsonl") : null;
+  const base = brainDir || (homedir ? import_node_path5.default.join(homedir, ".gemini", "antigravity-cli", "brain") : "");
+  return base ? import_node_path5.default.join(base, conversationId, ".system_generated", "logs", "transcript.jsonl") : null;
 }
 function decodeCutContent(line) {
   if (!line.trimStart().startsWith("{")) return "";
@@ -1151,9 +1291,9 @@ function readFirstUserPrompt(conversationId, opts = {}) {
   const maxBytes = opts.maxBytes ?? 16384;
   let fd;
   try {
-    fd = import_node_fs6.default.openSync(transcriptPath, "r");
+    fd = import_node_fs7.default.openSync(transcriptPath, "r");
     const buf = Buffer.alloc(maxBytes);
-    const bytesRead = import_node_fs6.default.readSync(fd, buf, 0, buf.length, 0);
+    const bytesRead = import_node_fs7.default.readSync(fd, buf, 0, buf.length, 0);
     if (bytesRead <= 0) return "";
     const lines = buf.toString("utf8", 0, bytesRead).split("\n");
     for (const [index, line] of lines.entries()) {
@@ -1175,7 +1315,7 @@ function readFirstUserPrompt(conversationId, opts = {}) {
   } finally {
     if (fd !== void 0) {
       try {
-        import_node_fs6.default.closeSync(fd);
+        import_node_fs7.default.closeSync(fd);
       } catch {
       }
     }
@@ -1188,13 +1328,13 @@ function titlesDir(env = process.env, homedir = import_node_os2.default.homedir(
     return explicit;
   }
   const xdg = env.XDG_CONFIG_HOME;
-  if (xdg && import_node_path4.default.isAbsolute(xdg)) {
-    return import_node_path4.default.join(xdg, "agy-hud", "titles");
+  if (xdg && import_node_path5.default.isAbsolute(xdg)) {
+    return import_node_path5.default.join(xdg, "agy-hud", "titles");
   }
   if (!homedir) {
     return "";
   }
-  return import_node_path4.default.join(homedir, ".config", "agy-hud", "titles");
+  return import_node_path5.default.join(homedir, ".config", "agy-hud", "titles");
 }
 var titleExt = ".txt";
 function titlePath(conversationId, dir) {
@@ -1204,13 +1344,13 @@ function titlePath(conversationId, dir) {
   if (!dir) {
     throw new Error("Could not determine the custom titles directory.");
   }
-  return import_node_path4.default.join(dir, conversationId + titleExt);
+  return import_node_path5.default.join(dir, conversationId + titleExt);
 }
 function isMissing(error) {
   return error.code === "ENOENT";
 }
 function readCustomTitle(conversationId, dir) {
-  return sanitizeTitleText(stripBom(import_node_fs6.default.readFileSync(titlePath(conversationId, dir), "utf8")));
+  return sanitizeTitleText(stripBom(import_node_fs7.default.readFileSync(titlePath(conversationId, dir), "utf8")));
 }
 function getCustomTitle(conversationId, dir) {
   try {
@@ -1226,26 +1366,26 @@ function setCustomTitle(conversationId, title2, dir) {
   if (clean === "") {
     throw new Error("Summary text must not be empty.");
   }
-  import_node_fs6.default.mkdirSync(dir, { recursive: true, mode: 448 });
-  const tmpPath = import_node_path4.default.join(dir, `.${conversationId}.${process.pid}.${Date.now()}.tmp`);
-  const fd = import_node_fs6.default.openSync(tmpPath, "wx", 384);
+  import_node_fs7.default.mkdirSync(dir, { recursive: true, mode: 448 });
+  const tmpPath = import_node_path5.default.join(dir, `.${conversationId}.${process.pid}.${Date.now()}.tmp`);
+  const fd = import_node_fs7.default.openSync(tmpPath, "wx", 384);
   try {
     try {
-      import_node_fs6.default.writeFileSync(fd, `${clean}
+      import_node_fs7.default.writeFileSync(fd, `${clean}
 `, "utf8");
     } finally {
-      import_node_fs6.default.closeSync(fd);
+      import_node_fs7.default.closeSync(fd);
     }
-    import_node_fs6.default.renameSync(tmpPath, filePath);
+    import_node_fs7.default.renameSync(tmpPath, filePath);
   } catch (error) {
-    import_node_fs6.default.rmSync(tmpPath, { force: true });
+    import_node_fs7.default.rmSync(tmpPath, { force: true });
     throw error;
   }
   return clean;
 }
 function clearCustomTitle(conversationId, dir) {
   try {
-    import_node_fs6.default.unlinkSync(titlePath(conversationId, dir));
+    import_node_fs7.default.unlinkSync(titlePath(conversationId, dir));
     return true;
   } catch (error) {
     if (isMissing(error)) return false;
@@ -1257,7 +1397,7 @@ function listCustomTitles(dir) {
   const errors = [];
   let names;
   try {
-    names = import_node_fs6.default.readdirSync(dir);
+    names = import_node_fs7.default.readdirSync(dir);
   } catch (error) {
     if (isMissing(error)) return { titles, errors };
     throw error;
@@ -1298,7 +1438,7 @@ function resolveTitle(input) {
 }
 
 // src/statusline.ts
-var import_node_path5 = __toESM(require("node:path"));
+var import_node_path6 = __toESM(require("node:path"));
 var colorReset = "\x1B[0m";
 var colorBlue = "\x1B[34m";
 var colorGreen = "\x1B[32m";
@@ -1437,7 +1577,7 @@ function render(payload, opts) {
 }
 function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics, rawTitle, role) {
   const modelPart = colorize(modelSegment, colorBlue, config.color);
-  const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, "\uF07C ", "") + import_node_path5.default.basename(payload.cwd), colorYellow, config.color) : "";
+  const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, "\uF07C ", "") + import_node_path6.default.basename(payload.cwd), colorYellow, config.color) : "";
   const gitPart = config.showGitBranch && branch2 !== "" ? colorize(renderGitSegment(branch2, config), colorMagenta, config.color) : "";
   const line1Parts = [modelPart, cwdPart, gitPart].filter(Boolean);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
@@ -2137,9 +2277,9 @@ function title(raw) {
 }
 
 // src/tokenMetrics.ts
-var import_node_fs7 = __toESM(require("node:fs"));
+var import_node_fs8 = __toESM(require("node:fs"));
 var import_node_os3 = __toESM(require("node:os"));
-var import_node_path6 = __toESM(require("node:path"));
+var import_node_path7 = __toESM(require("node:path"));
 var import_node_url = require("node:url");
 var safeConversationId2 = /^[0-9A-Za-z_-]{1,128}$/;
 var cachedSqlite;
@@ -2167,8 +2307,8 @@ function defaultLoadSqlite() {
 }
 function resolveConversationDbPath(id, homedir = import_node_os3.default.homedir(), conversationsDir) {
   if (typeof id !== "string" || !safeConversationId2.test(id)) return null;
-  const dir = conversationsDir || (homedir ? import_node_path6.default.join(homedir, ".gemini", "antigravity-cli", "conversations") : "");
-  return dir ? import_node_path6.default.join(dir, `${id}.db`) : null;
+  const dir = conversationsDir || (homedir ? import_node_path7.default.join(homedir, ".gemini", "antigravity-cli", "conversations") : "");
+  return dir ? import_node_path7.default.join(dir, `${id}.db`) : null;
 }
 function collectTokenMetrics(payload, opts) {
   if (!payload || !opts.includeCounts && !opts.includeSpeed) return null;
@@ -2238,7 +2378,7 @@ function immutableUri(href) {
 }
 function readRows(sqlite, dbPath) {
   const stamp = () => {
-    const { size, mtimeNs, ino } = import_node_fs7.default.statSync(dbPath, { bigint: true });
+    const { size, mtimeNs, ino } = import_node_fs8.default.statSync(dbPath, { bigint: true });
     return [size, mtimeNs, ino].join();
   };
   const before = stamp();
@@ -2346,7 +2486,7 @@ function readVarint(bytes, off) {
 }
 function isFile(p) {
   try {
-    return import_node_fs7.default.statSync(p).isFile();
+    return import_node_fs8.default.statSync(p).isFile();
   } catch {
     return false;
   }
@@ -2744,15 +2884,15 @@ function readOrchestratorSettings(homeArg) {
   let fd;
   try {
     const home = homeArg ?? import_node_os4.default.homedir();
-    if (!import_node_path7.default.isAbsolute(home)) return void 0;
-    const file = import_node_path7.default.join(home, ".gemini", "antigravity-cli", "settings.json");
-    fd = import_node_fs8.default.openSync(file, import_node_fs8.default.constants.O_RDONLY | (import_node_fs8.default.constants.O_NONBLOCK ?? 0));
-    if (!import_node_fs8.default.fstatSync(fd).isFile()) return void 0;
+    if (!import_node_path8.default.isAbsolute(home)) return void 0;
+    const file = import_node_path8.default.join(home, ".gemini", "antigravity-cli", "settings.json");
+    fd = import_node_fs9.default.openSync(file, import_node_fs9.default.constants.O_RDONLY | (import_node_fs9.default.constants.O_NONBLOCK ?? 0));
+    if (!import_node_fs9.default.fstatSync(fd).isFile()) return void 0;
     const buf = Buffer.allocUnsafe(maxSettingsBytes + 1);
     let size = 0;
     let n = 1;
     while (n > 0 && size < buf.length) {
-      n = import_node_fs8.default.readSync(fd, buf, size, buf.length - size, null);
+      n = import_node_fs9.default.readSync(fd, buf, size, buf.length - size, null);
       size += n;
     }
     if (size > maxSettingsBytes) return void 0;
@@ -2763,7 +2903,7 @@ function readOrchestratorSettings(homeArg) {
     return void 0;
   } finally {
     if (fd !== void 0) try {
-      import_node_fs8.default.closeSync(fd);
+      import_node_fs9.default.closeSync(fd);
     } catch {
     }
   }
@@ -2784,8 +2924,8 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
     if (branch2 === "") {
       branch2 = sanitizedBranch(payload.vcs?.branch ?? "");
     }
-    if (branch2 === "" && shouldUseProcessCWD(payload.cwd ?? "")) {
-      branch2 = branch(".");
+    if (branch2 === "" && shouldUseProcessCWD(payload.cwd ?? "", summaryDeps.cwd)) {
+      branch2 = branch(summaryDeps.cwd ?? ".");
     }
     if (branch2 === "") {
       branch2 = sanitizedBranch(process.env.AGY_HUD_GIT_BRANCH ?? "");
@@ -2836,26 +2976,26 @@ function configPaths() {
   paths.push(...pluginConfigPaths());
   const xdg = process.env.XDG_CONFIG_HOME;
   if (xdg) {
-    paths.push(import_node_path7.default.join(xdg, "agy-hud", "config.json"));
+    paths.push(import_node_path8.default.join(xdg, "agy-hud", "config.json"));
   }
   const home = import_node_os4.default.homedir();
   if (home) {
-    paths.push(import_node_path7.default.join(home, ".config", "agy-hud", "config.json"));
+    paths.push(import_node_path8.default.join(home, ".config", "agy-hud", "config.json"));
   }
   return paths;
 }
 function pluginConfigPaths() {
-  const dir = import_node_path7.default.dirname(__filename);
-  return [import_node_path7.default.join(dir, "config.json"), import_node_path7.default.join(dir, "..", "config.json")];
+  const dir = import_node_path8.default.dirname(__filename);
+  return [import_node_path8.default.join(dir, "config.json"), import_node_path8.default.join(dir, "..", "config.json")];
 }
 function userConfigPath() {
   const xdg = process.env.XDG_CONFIG_HOME;
   if (xdg) {
-    return import_node_path7.default.join(xdg, "agy-hud", "config.json");
+    return import_node_path8.default.join(xdg, "agy-hud", "config.json");
   }
   const home = import_node_os4.default.homedir();
   if (home) {
-    return import_node_path7.default.join(home, ".config", "agy-hud", "config.json");
+    return import_node_path8.default.join(home, ".config", "agy-hud", "config.json");
   }
   return "";
 }
@@ -2865,21 +3005,21 @@ function quotaCacheWritePath() {
     return explicit;
   }
   const xdg = process.env.XDG_CACHE_HOME;
-  if (xdg && import_node_path7.default.isAbsolute(xdg)) {
-    return import_node_path7.default.join(xdg, "agy-hud", "quota_cache.json");
+  if (xdg && import_node_path8.default.isAbsolute(xdg)) {
+    return import_node_path8.default.join(xdg, "agy-hud", "quota_cache.json");
   }
   const home = import_node_os4.default.homedir();
   if (!home) {
     return "";
   }
-  return import_node_path7.default.join(home, ".cache", "agy-hud", "quota_cache.json");
+  return import_node_path8.default.join(home, ".cache", "agy-hud", "quota_cache.json");
 }
 function legacyQuotaCachePath() {
   const home = import_node_os4.default.homedir();
   if (!home) {
     return "";
   }
-  return import_node_path7.default.join(home, ".gemini", "antigravity-cli", "scratch", "agy-hud", "quota_cache.json");
+  return import_node_path8.default.join(home, ".gemini", "antigravity-cli", "scratch", "agy-hud", "quota_cache.json");
 }
 function quotaCacheReadCandidates() {
   if (process.env.AGY_HUD_QUOTA_CACHE) {
@@ -2896,7 +3036,7 @@ function loadQuotaFromCandidates(candidates) {
     if (ok) {
       return [cache, true, primaryUnloadable];
     }
-    if (index === 0 && import_node_fs8.default.existsSync(candidate)) {
+    if (index === 0 && import_node_fs9.default.existsSync(candidate)) {
       primaryUnloadable = true;
     }
   }
@@ -2920,12 +3060,12 @@ function gitBranchFromPayload(payload) {
   }
   return "";
 }
-function shouldUseProcessCWD(payloadCWD) {
+function shouldUseProcessCWD(payloadCWD, fallbackCwd) {
   if (payloadCWD.trim() === "") {
     return true;
   }
   try {
-    return import_node_path7.default.basename(process.cwd()) === import_node_path7.default.basename(payloadCWD);
+    return import_node_path8.default.basename(fallbackCwd ?? process.cwd()) === import_node_path8.default.basename(payloadCWD);
   } catch {
     return false;
   }
@@ -2936,7 +3076,7 @@ function validGitCandidatePath(candidate) {
     return false;
   }
   try {
-    return import_node_fs8.default.statSync(trimmed).isDirectory();
+    return import_node_fs9.default.statSync(trimmed).isDirectory();
   } catch {
     return false;
   }
@@ -2955,7 +3095,7 @@ function sanitizedBranch(raw) {
   return raw;
 }
 function usage(write) {
-  write("usage: agy-hud [statusline|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|daemon|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 function fcList() {
   try {
@@ -2996,14 +3136,14 @@ function doctorDepsFromEnv() {
     pluginConfigPaths: pluginConfigPaths(),
     readFile: (filePath) => {
       try {
-        return import_node_fs8.default.readFileSync(filePath, "utf8");
+        return import_node_fs9.default.readFileSync(filePath, "utf8");
       } catch {
         return null;
       }
     },
     listDir: (dirPath) => {
       try {
-        return import_node_fs8.default.readdirSync(dirPath);
+        return import_node_fs9.default.readdirSync(dirPath);
       } catch {
         return [];
       }
@@ -3064,10 +3204,57 @@ async function runCli(args, deps = {}) {
     stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics, {
       titlesDir: deps.titlesDir,
       brainDir: deps.summaryBrainDir,
-      homedir: deps.summaryHomedir
+      homedir: deps.summaryHomedir,
+      cwd: deps.cwd
     })}
 `);
     return 0;
+  }
+  if (command === "daemon") {
+    if (args.length > 1) {
+      usage(stderr);
+      return args[1] === "--help" || args[1] === "-h" ? 0 : 2;
+    }
+    try {
+      const handle = await startStatuslineDaemon({
+        socketPath: daemonSocketPath(quotaCacheWritePath()),
+        idleMs: deps.daemonIdleMs,
+        bundlePath: __filename,
+        renderRequest: async (raw, cwd) => {
+          let rendered = "";
+          await runCli(["statusline"], {
+            ...deps,
+            stdin: import_node_stream.Readable.from([raw]),
+            stdout: (chunk) => {
+              rendered += chunk;
+            },
+            stderr: () => {
+            },
+            sameFrameRefreshBudgetMs: deps.sameFrameRefreshBudgetMs ?? Math.min(800, sameFrameRefreshBudgetMs),
+            stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
+            cwd
+          });
+          return rendered;
+        }
+      });
+      if (handle === null) return 0;
+      const onSignal = () => {
+        void handle.close();
+      };
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+      try {
+        await handle.closed;
+      } finally {
+        process.removeListener("SIGINT", onSignal);
+        process.removeListener("SIGTERM", onSignal);
+      }
+      return 0;
+    } catch (error) {
+      stderr(`agy-hud daemon: ${error instanceof Error ? error.message : String(error)}
+`);
+      return 2;
+    }
   }
   if (command === "title" || command === "summary") {
     return runTitleCommand(args.slice(1), stdout, stderr, deps.titlesDir ?? titlesDir());
@@ -3113,7 +3300,7 @@ async function runCli(args, deps = {}) {
             result = skip;
           } else {
             const startedAt = /* @__PURE__ */ new Date();
-            if (flags.background) commit(() => import_node_fs8.default.utimesSync(lockPath, startedAt, startedAt));
+            if (flags.background) commit(() => import_node_fs9.default.utimesSync(lockPath, startedAt, startedAt));
             const outcome = await (deps.usageQuota ?? (() => queryUsage()))();
             result = commit(() => {
               const saved = outcome.ok ? saveUsageCache(cachePath, outcome.quota, startedAt) : { ok: false, message: outcome.message };
@@ -3139,7 +3326,7 @@ async function runCli(args, deps = {}) {
         try {
           if (ownsUsageLock(lockPath, flags.lockToken)) {
             withLockGuard(lockPath, () => {
-              if (ownsUsageLock(lockPath, flags.lockToken)) import_node_fs8.default.unlinkSync(lockPath);
+              if (ownsUsageLock(lockPath, flags.lockToken)) import_node_fs9.default.unlinkSync(lockPath);
             });
           }
         } catch {
@@ -3381,7 +3568,7 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
 }
 function spawnQuotaRefresh(cliVersion, lockToken) {
   try {
-    const runtimeArgs = process.versions.bun ? [`--config=${import_node_path7.default.resolve(__dirname, "../bunfig.toml")}`] : [];
+    const runtimeArgs = process.versions.bun ? [`--config=${import_node_path8.default.resolve(__dirname, "../bunfig.toml")}`] : [];
     const args = [
       ...runtimeArgs,
       __filename,
@@ -3424,7 +3611,7 @@ function refreshFlags(args) {
 }
 function ownsUsageLock(lockPath, token) {
   try {
-    return token !== "" && import_node_fs8.default.readFileSync(lockPath, "utf8") === token;
+    return token !== "" && import_node_fs9.default.readFileSync(lockPath, "utf8") === token;
   } catch {
     return false;
   }
@@ -3458,34 +3645,34 @@ function usageRefreshDue(cache, payload, prevState, marker, now) {
   return age < 0 || age > (active ? usageActiveFloorMs : usageIdleFloorMs);
 }
 function staleLock(name, now) {
-  return Math.abs(now.getTime() - import_node_fs8.default.statSync(name).mtimeMs) > usageLockStaleMs;
+  return Math.abs(now.getTime() - import_node_fs9.default.statSync(name).mtimeMs) > usageLockStaleMs;
 }
 function withLockGuard(lockPath, action) {
   const guard = lockPath + ".reaping";
   try {
-    import_node_fs8.default.mkdirSync(guard, { mode: 448 });
+    import_node_fs9.default.mkdirSync(guard, { mode: 448 });
   } catch (error) {
     if (error.code === "EEXIST" && staleLock(guard, /* @__PURE__ */ new Date())) {
-      import_node_fs8.default.rmdirSync(guard);
+      import_node_fs9.default.rmdirSync(guard);
     }
     throw error;
   }
   try {
     return action();
   } finally {
-    import_node_fs8.default.rmdirSync(guard);
+    import_node_fs9.default.rmdirSync(guard);
   }
 }
 function takeUsageLock(lockPath, token, now) {
   try {
-    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(lockPath), { recursive: true, mode: 448 });
-    if (import_node_fs8.default.existsSync(lockPath) && !staleLock(lockPath, now)) return false;
+    import_node_fs9.default.mkdirSync(import_node_path8.default.dirname(lockPath), { recursive: true, mode: 448 });
+    if (import_node_fs9.default.existsSync(lockPath) && !staleLock(lockPath, now)) return false;
     return withLockGuard(lockPath, () => {
-      if (import_node_fs8.default.existsSync(lockPath)) {
+      if (import_node_fs9.default.existsSync(lockPath)) {
         if (!staleLock(lockPath, /* @__PURE__ */ new Date())) return false;
-        import_node_fs8.default.unlinkSync(lockPath);
+        import_node_fs9.default.unlinkSync(lockPath);
       }
-      import_node_fs8.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
+      import_node_fs9.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
       return true;
     });
   } catch {
@@ -3494,11 +3681,11 @@ function takeUsageLock(lockPath, token, now) {
 }
 function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()) {
   try {
-    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(cachePath), { recursive: true, mode: 448 });
+    import_node_fs9.default.mkdirSync(import_node_path8.default.dirname(cachePath), { recursive: true, mode: 448 });
     const cache = { timestamp: timestamp.toISOString(), source: "usage", models: {}, quota };
-    import_node_fs8.default.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}
+    import_node_fs9.default.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}
 `, { encoding: "utf8", mode: 384 });
-    import_node_fs8.default.chmodSync(cachePath, 384);
+    import_node_fs9.default.chmodSync(cachePath, 384);
   } catch (error) {
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -3538,7 +3725,7 @@ function safeCliVersion(raw) {
   if (typeof raw !== "string") {
     return "";
   }
-  if (raw === "." || raw === ".." || raw.includes("/") || raw.includes("\\") || import_node_path7.default.basename(raw) !== raw) {
+  if (raw === "." || raw === ".." || raw.includes("/") || raw.includes("\\") || import_node_path8.default.basename(raw) !== raw) {
     return "";
   }
   return /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/.test(raw) ? raw : "";
@@ -3555,7 +3742,7 @@ function authRejectedFilePath(cachePath, cliVersion) {
     return "";
   }
   const encoded = Buffer.from(safe, "utf8").toString("hex");
-  return import_node_path7.default.join(authRejectedDir(cachePath), `${encoded}.json`);
+  return import_node_path8.default.join(authRejectedDir(cachePath), `${encoded}.json`);
 }
 var maxRejectionVersions = 8;
 var discoveryRetryMs = 30 * 60 * 1e3;
@@ -3592,7 +3779,7 @@ function readLegacyRejectionMarker(cachePath, cliVersion) {
     return null;
   }
   try {
-    const raw = JSON.parse(import_node_fs8.default.readFileSync(legacyPath, "utf8"));
+    const raw = JSON.parse(import_node_fs9.default.readFileSync(legacyPath, "utf8"));
     return parseRejectionEntry(raw, safe, true);
   } catch {
     return null;
@@ -3605,7 +3792,7 @@ function readRejectionMarker(cachePath, cliVersion) {
     return null;
   }
   try {
-    const raw = JSON.parse(import_node_fs8.default.readFileSync(filePath, "utf8"));
+    const raw = JSON.parse(import_node_fs9.default.readFileSync(filePath, "utf8"));
     const entry = parseRejectionEntry(raw, safe);
     if (entry !== null) {
       return entry;
@@ -3617,19 +3804,19 @@ function readRejectionMarker(cachePath, cliVersion) {
 function pruneRejectionDir(dir) {
   let names;
   try {
-    names = import_node_fs8.default.readdirSync(dir);
+    names = import_node_fs9.default.readdirSync(dir);
   } catch {
     return;
   }
   const nowMs = Date.now();
   const files = [];
   for (const name of names) {
-    const filePath = import_node_path7.default.join(dir, name);
+    const filePath = import_node_path8.default.join(dir, name);
     if (name.startsWith(".tmp-")) {
       try {
-        const stat = import_node_fs8.default.statSync(filePath);
+        const stat = import_node_fs9.default.statSync(filePath);
         if (stat.isFile() && nowMs - stat.mtimeMs > staleMarkerTmpMs) {
-          import_node_fs8.default.rmSync(filePath, { force: true });
+          import_node_fs9.default.rmSync(filePath, { force: true });
         }
       } catch {
       }
@@ -3639,7 +3826,7 @@ function pruneRejectionDir(dir) {
       continue;
     }
     try {
-      const stat = import_node_fs8.default.statSync(filePath, { bigint: true });
+      const stat = import_node_fs9.default.statSync(filePath, { bigint: true });
       if (stat.isFile()) {
         files.push({ filePath, mtimeNs: stat.mtimeNs });
       }
@@ -3653,7 +3840,7 @@ function pruneRejectionDir(dir) {
   const excess = files.length - maxRejectionVersions;
   for (let i = 0; i < excess; i += 1) {
     try {
-      import_node_fs8.default.rmSync(files[i].filePath, { force: true });
+      import_node_fs9.default.rmSync(files[i].filePath, { force: true });
     } catch {
     }
   }
@@ -3663,25 +3850,25 @@ function writeRejectionMarker(cachePath, cliVersion, entry) {
   if (filePath === "") {
     return;
   }
-  const dir = import_node_path7.default.dirname(filePath);
-  import_node_fs8.default.mkdirSync(dir, { recursive: true, mode: 448 });
-  import_node_fs8.default.chmodSync(dir, 448);
-  const tmpPath = import_node_path7.default.join(dir, `.tmp-${(0, import_node_crypto.randomUUID)()}`);
+  const dir = import_node_path8.default.dirname(filePath);
+  import_node_fs9.default.mkdirSync(dir, { recursive: true, mode: 448 });
+  import_node_fs9.default.chmodSync(dir, 448);
+  const tmpPath = import_node_path8.default.join(dir, `.tmp-${(0, import_node_crypto.randomUUID)()}`);
   try {
-    import_node_fs8.default.writeFileSync(tmpPath, `${JSON.stringify(entry)}
+    import_node_fs9.default.writeFileSync(tmpPath, `${JSON.stringify(entry)}
 `, { encoding: "utf8", mode: 384 });
-    import_node_fs8.default.chmodSync(tmpPath, 384);
-    import_node_fs8.default.renameSync(tmpPath, filePath);
+    import_node_fs9.default.chmodSync(tmpPath, 384);
+    import_node_fs9.default.renameSync(tmpPath, filePath);
   } catch (error) {
     try {
-      import_node_fs8.default.rmSync(tmpPath, { force: true });
+      import_node_fs9.default.rmSync(tmpPath, { force: true });
     } catch {
     }
     throw error;
   }
   if (readLegacyRejectionMarker(cachePath, cliVersion) !== null) {
     try {
-      import_node_fs8.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+      import_node_fs9.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
     } catch {
     }
   }
@@ -3691,12 +3878,12 @@ function deleteRejectionMarker(cachePath, cliVersion) {
   if (cliVersion === "") {
     const errors = [];
     try {
-      import_node_fs8.default.rmSync(authRejectedDir(cachePath), { recursive: true, force: true });
+      import_node_fs9.default.rmSync(authRejectedDir(cachePath), { recursive: true, force: true });
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
     }
     try {
-      import_node_fs8.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+      import_node_fs9.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
     }
@@ -3704,10 +3891,10 @@ function deleteRejectionMarker(cachePath, cliVersion) {
   }
   const filePath = authRejectedFilePath(cachePath, cliVersion);
   if (filePath !== "") {
-    import_node_fs8.default.rmSync(filePath, { force: true });
+    import_node_fs9.default.rmSync(filePath, { force: true });
   }
   if (readLegacyRejectionMarker(cachePath, cliVersion) !== null) {
-    import_node_fs8.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
+    import_node_fs9.default.rmSync(legacyAuthRejectedPath(cachePath), { force: true });
   }
   return null;
 }
@@ -3809,7 +3996,7 @@ function loadRefreshStateWithFallback(candidates) {
     if (statePath === "") {
       continue;
     }
-    if (import_node_fs8.default.existsSync(statePath)) {
+    if (import_node_fs9.default.existsSync(statePath)) {
       return loadStatuslineRefreshState(statePath);
     }
   }
@@ -3820,7 +4007,7 @@ function loadStatuslineRefreshState(statePath) {
     return null;
   }
   try {
-    const raw = import_node_fs8.default.readFileSync(statePath, "utf8");
+    const raw = import_node_fs9.default.readFileSync(statePath, "utf8");
     const parsed = JSON.parse(raw);
     return {
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId : "",
@@ -3836,8 +4023,8 @@ function saveStatuslineRefreshState(statePath, state2) {
     return;
   }
   try {
-    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(statePath), { recursive: true, mode: 448 });
-    import_node_fs8.default.writeFileSync(statePath, `${JSON.stringify(state2, null, 2)}
+    import_node_fs9.default.mkdirSync(import_node_path8.default.dirname(statePath), { recursive: true, mode: 448 });
+    import_node_fs9.default.writeFileSync(statePath, `${JSON.stringify(state2, null, 2)}
 `, { encoding: "utf8", mode: 384 });
   } catch {
   }

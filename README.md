@@ -179,6 +179,7 @@ Installing the plugin does not add `agy-hud` to `PATH`. Run the bundle with your
 
 ```sh
 node <plugin-root>/dist/agy-hud.js statusline < statusline_payload.json  # render HUD from stdin
+node <plugin-root>/dist/agy-hud.js daemon                                # opt-in Unix-socket renderer daemon (macOS / Linux)
 node <plugin-root>/dist/agy-hud.js quota refresh                         # refresh local quota cache (non-zero if unreachable)
 node <plugin-root>/dist/agy-hud.js title set [--id <id>] <text>          # set this conversation's summary
 node <plugin-root>/dist/agy-hud.js title get [--id <id>]                 # print the custom summary
@@ -250,6 +251,16 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <plugin-root>/hooks/status-line.sh < /dev
 ```
 
 Output of `agy-hud` with `exit 0` means the hook found Node. Output of `agy-hud: node not found on PATH or in a known version-manager directory` with `exit 127` means it did not. In that case, find your Node path with `command -v node` and wire the bundle directly with `/statusline /full/path/to/node <plugin-root>/dist/agy-hud.js statusline`. For Windows `node.exe`, see [Windows notes](#windows-notes).
+
+### Status line killed with `signal: killed` on slow Node startups (macOS / Linux)
+
+If endpoint scanning makes cold-starting Node take 1–3 s per redraw, either [switch to Bun](#choose-a-runtime) or enable the opt-in resident daemon in `hooks/status-line.sh` (requires `curl --unix-socket`):
+
+```text
+/statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
+```
+
+The daemon listens only on `~/.cache/agy-hud/statusline.sock` (`0600`), exits after 30 min idle, and restarts automatically after plugin upgrades (restart it if you change env vars like `AGY_HUD_CONFIG`). Leaving `AGY_HUD_DAEMON` unset preserves the default behavior.
 
 ### HUD does not appear or still shows the old version
 

@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import { defaultConfig, loadFromPaths, parseJsonc, Config } from "./config";
+import { daemonSocketPath, startStatuslineDaemon } from "./daemon";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
@@ -44,6 +46,7 @@ export interface SummaryRenderDeps {
   brainDir?: string;
   homedir?: string;
   envTitle?: string;
+  cwd?: string;
 }
 
 const maxSettingsBytes = 256 * 1024;
@@ -101,8 +104,8 @@ export function renderStatusline(
     if (branch === "") {
       branch = sanitizedBranch(payload.vcs?.branch ?? "");
     }
-    if (branch === "" && shouldUseProcessCWD(payload.cwd ?? "")) {
-      branch = gitBranch(".");
+    if (branch === "" && shouldUseProcessCWD(payload.cwd ?? "", summaryDeps.cwd)) {
+      branch = gitBranch(summaryDeps.cwd ?? ".");
     }
     if (branch === "") {
       branch = sanitizedBranch(process.env.AGY_HUD_GIT_BRANCH ?? "");
@@ -261,12 +264,12 @@ function gitBranchFromPayload(payload: Payload): string {
   return "";
 }
 
-function shouldUseProcessCWD(payloadCWD: string): boolean {
+function shouldUseProcessCWD(payloadCWD: string, fallbackCwd?: string): boolean {
   if (payloadCWD.trim() === "") {
     return true;
   }
   try {
-    return path.basename(process.cwd()) === path.basename(payloadCWD);
+    return path.basename(fallbackCwd ?? process.cwd()) === path.basename(payloadCWD);
   } catch {
     return false;
   }
@@ -322,10 +325,12 @@ interface CliDeps {
   titlesDir?: string;
   summaryBrainDir?: string;
   summaryHomedir?: string;
+  cwd?: string;
+  daemonIdleMs?: number;
 }
 
 function usage(write: WriteFn): void {
-  write("usage: agy-hud [statusline|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|daemon|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 
 // Font discovery is the only part of doctor that shells out, and only on Linux. A missing or
@@ -452,9 +457,51 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
     stdout(`${renderStatusline(raw, cfg, displayCache, tokenMetrics, {
       titlesDir: deps.titlesDir,
       brainDir: deps.summaryBrainDir,
-      homedir: deps.summaryHomedir
+      homedir: deps.summaryHomedir,
+      cwd: deps.cwd
     })}\n`);
     return 0;
+  }
+
+  if (command === "daemon") {
+    if (args.length > 1) {
+      usage(stderr);
+      return args[1] === "--help" || args[1] === "-h" ? 0 : 2;
+    }
+    try {
+      const handle = await startStatuslineDaemon({
+        socketPath: daemonSocketPath(quotaCacheWritePath()),
+        idleMs: deps.daemonIdleMs,
+        bundlePath: __filename,
+        renderRequest: async (raw, cwd) => {
+          let rendered = "";
+          await runCli(["statusline"], {
+            ...deps,
+            stdin: Readable.from([raw]),
+            stdout: (chunk) => { rendered += chunk; },
+            stderr: () => {},
+            sameFrameRefreshBudgetMs: deps.sameFrameRefreshBudgetMs ?? Math.min(800, sameFrameRefreshBudgetMs),
+            stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
+            cwd
+          });
+          return rendered;
+        }
+      });
+      if (handle === null) return 0;
+      const onSignal = () => { void handle.close(); };
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+      try {
+        await handle.closed;
+      } finally {
+        process.removeListener("SIGINT", onSignal);
+        process.removeListener("SIGTERM", onSignal);
+      }
+      return 0;
+    } catch (error) {
+      stderr(`agy-hud daemon: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
   }
 
   if (command === "title" || command === "summary") {

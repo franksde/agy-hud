@@ -175,15 +175,63 @@ find_node_dir() {
   return 1
 }
 
-if ! command -v node >/dev/null 2>&1; then
-  if NODE_DIR=$(find_node_dir); then
-    # Appended, so nothing the caller's PATH already resolves changes.
-    PATH=${PATH:+$PATH:}$NODE_DIR
-    export PATH
-  else
-    echo "agy-hud: node not found on PATH or in a known version-manager directory" >&2
-    exit 127
+ensure_node() {
+  if ! command -v node >/dev/null 2>&1; then
+    if NODE_DIR=$(find_node_dir); then
+      # Appended, so nothing the caller's PATH already resolves changes.
+      PATH=${PATH:+$PATH:}$NODE_DIR
+      export PATH
+    else
+      echo "agy-hud: node not found on PATH or in a known version-manager directory" >&2
+      exit 127
+    fi
+  fi
+}
+
+# Opt-in resident daemon mode (AGY_HUD_DAEMON=1): avoids per-redraw Node cold starts.
+# The daemon keeps its startup env, so per-session overrides render directly.
+if [ "${AGY_HUD_DAEMON:-}" = 1 ] && [ -z "${AGY_HUD_TITLE:-}${AGY_HUD_GIT_BRANCH:-}" ]; then
+  DM_CURL=$(command -v curl 2>/dev/null || { [ -z "${AGY_HUD_NO_SYSTEM_CURL:-}" ] && [ -x /usr/bin/curl ] && printf /usr/bin/curl; } || :)
+  if [ -n "$DM_CURL" ]; then
+    case "${XDG_CACHE_HOME:-}" in
+      /*) DM_DEFAULT_SOCK="$XDG_CACHE_HOME/agy-hud/statusline.sock" ;;
+      *) DM_DEFAULT_SOCK="${HOME:-}/.cache/agy-hud/statusline.sock" ;;
+    esac
+    DM_SOCK=${AGY_HUD_DAEMON_SOCKET:-$DM_DEFAULT_SOCK}
+    DM_PAYLOAD=
+    DM_LINE=
+    while IFS= read -r DM_LINE; do
+      DM_PAYLOAD="${DM_PAYLOAD}${DM_LINE}
+"
+    done
+    [ -n "$DM_LINE" ] && DM_PAYLOAD="${DM_PAYLOAD}${DM_LINE}"
+
+    dm_query() {
+      printf '%s' "$DM_PAYLOAD" | "$DM_CURL" -q -sf --max-time 2 \
+        --unix-socket "$DM_SOCK" -H "X-Agy-Hud-Cwd: ${PWD:-}" \
+        --data-binary @- http://localhost/statusline
+    }
+
+    if [ -S "$DM_SOCK" ] && dm_query; then
+      exit 0
+    fi
+
+    ensure_node
+    AGY_HUD_DAEMON_SOCKET="$DM_SOCK" node "$ROOT_DIR/dist/agy-hud.js" daemon </dev/null >/dev/null 2>&1 &
+    DM_TRIES=0
+    while [ "$DM_TRIES" -lt 20 ]; do
+      /bin/sleep 0.1 2>/dev/null || sleep 1 2>/dev/null || break
+      if [ -S "$DM_SOCK" ] && dm_query; then
+        exit 0
+      fi
+      DM_TRIES=$((DM_TRIES + 1))
+    done
+
+    printf '%s' "$DM_PAYLOAD" | node "$ROOT_DIR/dist/agy-hud.js" statusline
+    exit
   fi
 fi
+
+ensure_node
 
 exec node "$ROOT_DIR/dist/agy-hud.js" statusline
