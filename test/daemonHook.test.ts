@@ -339,6 +339,20 @@ if (process.argv[2] === "quota") {
         await until(() => !box.pids().some(alive));
         assert.deepEqual(box.sockets(), []);
       }),
+      t.test("the renderer removes input files of killed hooks, but not one in use", async t => {
+        const box = fixture(t, shell);
+        const [left, busy] = [".input.1", ".input.2"].map(name => path.join(box.dir, name));
+        const age = (file: string) => { fs.writeFileSync(file, "{}"); fs.utimesSync(file, 1, 1); };
+        age(left);
+        fs.writeFileSync(busy, "{}");
+        await box.run();
+        assert.equal(fs.existsSync(left), false);
+        assert.equal(fs.existsSync(busy), true);
+        age(busy);
+        process.kill(box.pids()[0], "SIGTERM");
+        await until(() => !alive(box.pids()[0]));
+        assert.equal(fs.existsSync(busy), false);
+      }),
       t.test("six simultaneous hooks over a stale socket", async t => {
         const box = fixture(t, shell);
         await box.run();

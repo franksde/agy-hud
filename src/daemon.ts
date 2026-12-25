@@ -106,6 +106,17 @@ function mtimeMs(filePath?: string): number | null {
   try { return fs.statSync(filePath).mtimeMs; } catch { return null; }
 }
 
+// agy kills a status line that is still running when the next redraw is due, about 300 ms later, and
+// a killed hook cannot remove its input file. No live hook keeps one for more than about two seconds.
+function removeAbandonedInput(dir: string): void {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      if (/^\.input\.\d+$/.test(name) && Date.now() - (mtimeMs(file) ?? Date.now()) > 10_000) fs.rmSync(file, { force: true });
+    }
+  } catch { /* only leftovers */ }
+}
+
 // User-private HTTP-over-Unix-socket daemon keeping Node/V8 warm across status-line redraws.
 // Returns null if another live daemon already owns the socket.
 export async function startStatuslineDaemon(opts: DaemonOptions): Promise<DaemonHandle | null> {
@@ -149,6 +160,7 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     closing = true;
     if (idleTimer) clearTimeout(idleTimer);
     clearInterval(monitor);
+    removeAbandonedInput(dir);
     // Node automatically unlinks its original listen path, hence the unique bind name.
     try {
       if (ownsSocket()) {
@@ -231,6 +243,7 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     server.close();
     throw error;
   }
+  removeAbandonedInput(dir);
   monitor = setInterval(() => {
     try {
       if (ownsSocket() && mtimeMs(opts.bundlePath) === initialMtime) return;

@@ -345,6 +345,12 @@ that are easy to undo by accident:
 
 ## Resident renderer
 
+- **How agy runs the command** (measured on CLI 1.6.4, macOS arm64, 2026-12-25, without sending a prompt): in
+  the background, so typing and drawing never wait for it. Redraws come at most every 300 ms, and a new one
+  SIGKILLs a command that is still running. One left alone is killed after 5 s. So a command slower than
+  300 ms does not only lag: while redraws keep coming it never shows anything. With a 3 s Node start and a
+  redraw every 300 ms, direct Node rendered 0 of 27 redraws in 8 s; the renderer was up after 3.4 s. Expect
+  the hook to be killed at any point, and keep the renderer out of its process group.
 - Only the opt-in Unix hook may use external helpers. Bound stdin and all retries together.
   Keep the payload for fallback even when the CLI leaves stdin open. Test sh and dash without a tty.
 - Only the hook starts a renderer and picks its key and socket name. A second naming scheme for manual

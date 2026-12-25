@@ -412,6 +412,15 @@ function mtimeMs(filePath) {
     return null;
   }
 }
+function removeAbandonedInput(dir) {
+  try {
+    for (const name of import_node_fs2.default.readdirSync(dir)) {
+      const file = import_node_path.default.join(dir, name);
+      if (/^\.input\.\d+$/.test(name) && Date.now() - (mtimeMs(file) ?? Date.now()) > 1e4) import_node_fs2.default.rmSync(file, { force: true });
+    }
+  } catch {
+  }
+}
 async function startStatuslineDaemon(opts) {
   if (process.platform === "win32") {
     throw new Error("agy-hud daemon requires POSIX Unix domain sockets and is not supported on Windows.");
@@ -454,6 +463,7 @@ async function startStatuslineDaemon(opts) {
     closing = true;
     if (idleTimer) clearTimeout(idleTimer);
     clearInterval(monitor);
+    removeAbandonedInput(dir);
     try {
       if (ownsSocket()) {
         if (opts.environmentKey) import_node_fs2.default.rmSync(socketPath + ".key", { force: true });
@@ -551,6 +561,7 @@ async function startStatuslineDaemon(opts) {
     server.close();
     throw error;
   }
+  removeAbandonedInput(dir);
   monitor = setInterval(() => {
     try {
       if (ownsSocket() && mtimeMs(opts.bundlePath) === initialMtime) return;
