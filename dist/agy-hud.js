@@ -3193,7 +3193,7 @@ function sanitizedBranch(raw) {
   return raw;
 }
 function usage(write) {
-  write("usage: agy-hud [statusline|daemon [stop]|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|daemon stop|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 function fcList() {
   try {

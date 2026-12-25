@@ -335,7 +335,7 @@ interface CliDeps {
 }
 
 function usage(write: WriteFn): void {
-  write("usage: agy-hud [statusline|daemon [stop]|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|daemon stop|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 
 // Font discovery is the only part of doctor that shells out, and only on Linux. A missing or
