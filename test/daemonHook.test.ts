@@ -49,9 +49,9 @@ exec "${process.execPath}" "$@"`);
     fs.rmSync(home, { recursive: true, force: true });
     assert.deepEqual(leftovers, []);
   });
-  async function run(input = payload, extra = {}, open = false, split = false, timeout = 2500, cwd = home) {
+  async function run(input = payload, extra = {}, open = false, split = false, timeout = 2500, cwd = home, script = hook) {
     const start = performance.now();
-    const child = spawn(shell, [hook], { env: { ...env, ...extra }, cwd, detached: true });
+    const child = spawn(shell, [script], { env: { ...env, ...extra }, cwd, detached: true });
     let output = "";
     let errors = "";
     child.stdout.on("data", b => output += b);
@@ -168,11 +168,11 @@ for pid in 91001 91002 91003 91004 91005; do echo "user $pid 0.0 /opt/bin/agy"; 
       t.test("relative payload paths resolve in the session's own directory", async t => {
         const box = fixture(t, shell);
         const input = '{"cwd":"repo","model":{"display_name":"Fixture"}}';
-        for (const name of ["one", "two"]) {
+        for (const name of ["one", "two", "two\u00a0"]) {
           const cwd = path.join(box.home, name);
           fs.mkdirSync(path.join(cwd, "repo/.git"), { recursive: true });
-          fs.writeFileSync(path.join(cwd, "repo/.git/HEAD"), `ref: refs/heads/from-${name}\n`);
-          assert.match((await box.run(input, {}, false, false, 2500, cwd)).output, new RegExp("from-" + name));
+          fs.writeFileSync(path.join(cwd, "repo/.git/HEAD"), `ref: refs/heads/from-${name.replace("\u00a0", "-nbsp")}\n`);
+          assert.match((await box.run(input, {}, false, false, 2500, cwd)).output, new RegExp("from-" + name.replace("\u00a0", "-nbsp") + "\\b(?!-)"));
         }
         assert.equal(box.pids().length, 1);
       }),
@@ -190,7 +190,7 @@ if (process.argv[2] === "quota") {
         fs.writeFileSync(cache + ".lock", "setup");
         await box.run(payload, env);
         fs.unlinkSync(cache + ".lock");
-        const own = box.env.PATH + ":/会话";
+        const own = box.env.PATH + ":/会话" + ":/filler".repeat(3000);
         await box.run(payload, { ...env, PATH: own });
         await until(() => fs.existsSync(seen) && fs.readFileSync(seen, "utf8") !== "");
         assert.equal(fs.readFileSync(seen, "utf8"), own);
@@ -207,6 +207,23 @@ if (process.argv[2] === "quota") {
         const ms = performance.now() - started;
         await running;
         assert.ok(ms < 1500, Math.round(ms) + "ms before direct Node");
+      }),
+      t.test("a timer signal between the check and the wait does not leave the hook waiting", async t => {
+        const box = fixture(t, shell);
+        writeFakeExecutable(box.home, "node", "echo agy-hud");
+        // Too narrow to hit by timing, so a copy of the hook raises the signal exactly there. Its own
+        // timer is pushed out, or its signal would end the wait and hide the problem.
+        const source = fs.readFileSync(hook, "utf8");
+        const wait = '    if ! wait "$dm_reader"';
+        assert.equal(source.split(wait).length, 2);
+        assert.equal(source.split("(sleep 1;").length, 2);
+        const copy = path.join(box.home, "plugin/hooks/status-line.sh");
+        fs.mkdirSync(path.dirname(copy), { recursive: true });
+        fs.writeFileSync(copy, source.replace("(sleep 1;", "(sleep 9;").replace(wait, () => '    kill -USR1 "$$"\n' + wait));
+        for (let round = 0; round < 5; round++) {
+          const result = await box.run("", {}, true, false, 2500, box.home, copy);
+          assert.equal(result.output, "agy-hud\n");
+        }
       }),
       t.test("a renderer still starting survives a kill of the hook's group", async t => {
         const box = fixture(t, shell, "/bin/sleep 0.7");

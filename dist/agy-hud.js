@@ -464,7 +464,7 @@ async function startStatuslineDaemon(opts) {
       void close();
     }, idleMs);
   };
-  const server = import_node_http.default.createServer((req, res) => {
+  const server = import_node_http.default.createServer({ maxHeaderSize: 256 * 1024 }, (req, res) => {
     if (req.url === "/health" && req.method === "GET") {
       res.end("agy-hud");
       return;
@@ -487,7 +487,7 @@ async function startStatuslineDaemon(opts) {
     }
     const header = (name) => {
       const value = req.headers[name];
-      return typeof value === "string" ? Buffer.from(value, "latin1").toString("utf8").trim() || void 0 : void 0;
+      return typeof value === "string" ? Buffer.from(value, "latin1").toString("utf8") || void 0 : void 0;
     };
     const key = header("x-agy-hud-key");
     if (key !== void 0 && key !== opts.environmentKey) {

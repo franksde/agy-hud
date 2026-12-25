@@ -222,10 +222,10 @@ dm_short_path() {
 }
 
 dm_cleanup() {
-  kill "$dm_timer" 2>/dev/null || :
+  kill -9 "$dm_timer" 2>/dev/null || :
   wait "$dm_timer" 2>/dev/null || :
   if [ -n "$dm_reader" ]; then
-    kill "$dm_reader" 2>/dev/null || :
+    kill -9 "$dm_reader" 2>/dev/null || :
     wait "$dm_reader" 2>/dev/null || :
   fi
   rm -f "$dm_body"
@@ -306,8 +306,9 @@ dm_render() {
   dm_reader=
   dm_expired=0
   # Kill the reader here too. A signal that lands between the loop's check and
-  # its wait would otherwise leave wait blocked on a stdin that never closes.
-  trap 'dm_expired=1; [ -z "$dm_reader" ] || kill "$dm_reader" 2>/dev/null || :' USR1
+  # its wait would otherwise leave wait blocked on a stdin that never closes. A
+  # child that has not reached exec yet can lose a TERM, so use KILL throughout.
+  trap 'dm_expired=1; [ -z "$dm_reader" ] || kill -9 "$dm_reader" 2>/dev/null || :' USR1
   # One timer covers everything below, including the setup before the first read.
   (sleep 1; [ -f "$dm_body" ] && kill -USR1 "$$") </dev/null >/dev/null 2>&1 &
   dm_timer=$!
@@ -328,7 +329,7 @@ dm_render() {
     dd bs=262145 count=1 <&3 >>"$dm_body" 2>/dev/null &
     dm_reader=$!
     [ "$dm_expired" = 0 ] || break
-    if ! wait "$dm_reader"; then break; fi
+    if ! wait "$dm_reader" 2>/dev/null; then break; fi
     dm_reader=
     [ -s "$dm_body" ] || break
     if [ "$dm_try" = 1 ] && [ -S "$DM_SOCK" ]; then

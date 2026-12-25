@@ -160,7 +160,7 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     idleTimer = setTimeout(() => { void close(); }, idleMs);
   };
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer({ maxHeaderSize: 256 * 1024 }, (req, res) => {
     if (req.url === "/health" && req.method === "GET") {
       res.end("agy-hud");
       return;
@@ -176,7 +176,7 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     // curl sends raw UTF-8 bytes. Node hands them over as latin1.
     const header = (name: string): string | undefined => {
       const value = req.headers[name];
-      return typeof value === "string" ? Buffer.from(value, "latin1").toString("utf8").trim() || undefined : undefined;
+      return typeof value === "string" ? Buffer.from(value, "latin1").toString("utf8") || undefined : undefined;
     };
     const key = header("x-agy-hud-key");
     if (key !== undefined && key !== opts.environmentKey) {
