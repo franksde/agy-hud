@@ -138,7 +138,13 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
   if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
   const previous = fs.lstatSync(socketPath, { throwIfNoEntry: false });
   if (previous && !previous.isSocket()) throw new Error("Expected a socket");
-  if (previous && await control(socketPath, "health")) return null;
+  const finishLaunch = () => {
+    try { fs.rmdirSync(socketPath + ".start"); } catch { /* manual or concurrent start */ }
+  };
+  if (previous && await control(socketPath, "health")) {
+    finishLaunch();
+    return null;
+  }
   let inode: number;
   let monitor: NodeJS.Timeout;
   const ownsSocket = () => fs.lstatSync(socketPath, { throwIfNoEntry: false })?.ino === inode;
@@ -229,7 +235,7 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
       fs.writeFileSync(temporary + ".key", opts.environmentKey + "\n", { mode: 0o600, flag: "wx" });
       fs.renameSync(temporary + ".key", socketPath + ".key");
     }
-    try { fs.rmdirSync(socketPath + ".start"); } catch { /* manual start */ }
+    finishLaunch();
   } catch (error) {
     server.close();
     throw error;

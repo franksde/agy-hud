@@ -81,7 +81,70 @@ exec "${process.execPath}" "$@"`);
 }
 
 for (const shell of ["/bin/sh", "/bin/dash"].filter(file => fs.existsSync(file))) {
-  test(shell + " resident hook", { concurrency: true }, async t => {
+  test(shell + " resident hook", { concurrency: 3 }, async t => {
+    await Promise.all([
+      ...["ps", "lsof"].map(slow => t.test("two idle redraws with stalled " + slow, async t => {
+        const box = fixture(t, shell);
+        const cache = box.home + "/quota";
+        const preload = box.home + "/background.cjs";
+        const probes = box.home + "/probes";
+        fs.writeFileSync(probes, "");
+        // Observe the actual detached child before it could run discovery or contact agy.
+        fs.writeFileSync(preload, `
+if (process.argv[2] === "quota") {
+  require("node:fs").appendFileSync("${probes}", process.argv.slice(2, 4).join(" ") + " " + process.argv.includes("--background") + "\\n");
+  process.exit(0);
+}`);
+        writeFakeExecutable(box.home, "agy", "exit 1");
+        writeFakeExecutable(box.home, "ps", `
+[ "$1" = auxww ] || exit 1
+echo ps >> "${probes}"
+${slow === "ps" ? "/bin/sleep 0.6" : ""}
+for pid in 91001 91002 91003 91004 91005; do echo "user $pid 0.0 /opt/bin/agy"; done`);
+        writeFakeExecutable(box.home, "lsof", `echo lsof >> "${probes}"\n/bin/sleep 2`);
+        const env = { AGY_HUD_QUOTA_CACHE: cache, NODE_OPTIONS: "--require=" + preload };
+        fs.writeFileSync(cache, JSON.stringify({
+          timestamp: new Date().toISOString(), models: { Fixture: { remainingFraction: 0.8 } }
+        }));
+        fs.writeFileSync(cache + ".lock", "setup");
+        await box.run('{"agent_state":"working","model":{"display_name":"Fixture"}}', env);
+        fs.unlinkSync(cache + ".lock");
+        const state = cache + ".statusline.json";
+        assert.equal(JSON.parse(fs.readFileSync(state, "utf8")).agentState, "working");
+        fs.writeFileSync(state, JSON.stringify({ agentState: "working" }));
+        const started = performance.now();
+        const results = await Promise.all(["1.6.3", "1.6.4"].map(version =>
+          box.run(JSON.stringify({ version, agent_state: "idle", model: { display_name: "Fixture" } }), env)));
+        const elapsed = performance.now() - started;
+        await until(() => fs.readFileSync(probes, "utf8").includes("quota refresh true"));
+        const calls = fs.readFileSync(probes, "utf8").trim().split("\n");
+        t.diagnostic(`${slow}: ${Math.round(elapsed)} ms, ${calls.join(", ")}`);
+        for (const result of results) assert.match(result.output, /Fixture/);
+        assert.equal(calls.filter(call => call === slow).length, 2);
+        assert.equal(calls.filter(call => call === "quota refresh true").length, 1);
+        assert.equal(box.starts().length, 1, box.starts().join(", "));
+        assert.ok(elapsed < 550, "two concurrent redraws exceeded the shared wall-clock bound");
+      })),
+      t.test("slow renderer with a responsive health endpoint avoids relaunch", async t => {
+        const box = fixture(t, shell);
+        await box.run();
+        const sock = box.sockets()[0];
+        process.kill(box.pids()[0], "SIGKILL");
+        await until(() => !alive(box.pids()[0]));
+        fs.unlinkSync(sock);
+        const server = http.createServer((req, res) => {
+          req.resume();
+          if (req.url === "/health") res.end("agy-hud");
+          else setTimeout(() => res.end("late"), 600);
+        });
+        await new Promise<void>(resolve => server.listen(sock, resolve));
+        t.after(() => { server.close(); });
+        assert.match((await box.run()).output, /Fixture/);
+        assert.equal(box.pids().length, 1);
+        assert.equal(fs.existsSync(sock + ".start"), false);
+      }),
+    ]);
+    // Keep the paired idle measurements independent of the six-way startup stress below.
     await Promise.all([
       t.test("warm hook uses at most four programs without timeout, nanosecond date or openssl", async t => {
         const box = fixture(t, shell);
@@ -135,11 +198,16 @@ for (const shell of ["/bin/sh", "/bin/dash"].filter(file => fs.existsSync(file))
         const box = fixture(t, shell);
         await box.run();
         const pid = box.pids()[0];
+        const socket = box.sockets()[0];
+        const original = fs.statSync(socket).ino;
         process.kill(pid, "SIGSTOP");
         const result = await box.run(payload, {}, true, true);
         assert.match(result.output, /Fixture/);
         assert.ok(result.ms < 1950);
-        await until(() => box.pids().length === 2);
+        // The replacement may still be starting after the hook falls back. Keep
+        // the old server stopped through its health check and socket publication.
+        await until(() => fs.statSync(socket).ino !== original);
+        assert.equal(box.pids().length, 2);
         process.kill(pid, "SIGCONT");
         await until(() => !alive(pid));
         const calls = box.starts().length;

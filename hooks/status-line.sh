@@ -239,7 +239,7 @@ dm_cleanup() {
 }
 
 dm_query() {
-  # At most one 400 ms request after the one-second input/startup timer.
+  # Keep margin over the daemon's 180 ms same-frame quota budget in main.ts.
   if dm_reply=$("$DM_CURL" -q -s --noproxy '*' --max-time 0.4 --unix-socket "$DM_SOCK" \
     -H "X-Agy-Hud-Cwd: $PWD" -H "X-Agy-Hud-Key: $dm_key" \
     --data-binary "@$dm_body" -w '%{http_code}' http://localhost/statusline); then
@@ -250,7 +250,14 @@ dm_query() {
     esac
   else
     dm_error=$?
-    [ "$dm_error" = 7 ] || [ "$dm_error" = 28 ]
+    if [ "$dm_error" = 28 ]; then
+      # A slow render can still answer health requests. Avoid a redundant Node start.
+      dm_health=$("$DM_CURL" -q -sf --noproxy '*' --max-time 0.075 \
+        --unix-socket "$DM_SOCK" http://localhost/health) || return 0
+      [ "$dm_health" != agy-hud ]
+    else
+      [ "$dm_error" = 7 ]
+    fi
   fi
 }
 

@@ -497,7 +497,9 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
             stdin: Readable.from([raw]),
             stdout: (chunk) => { rendered += chunk; },
             stderr: () => {},
-            sameFrameRefreshBudgetMs: deps.sameFrameRefreshBudgetMs ?? Math.min(800, sameFrameRefreshBudgetMs),
+            // dm_query allows 400 ms including rendering and IPC. On expiry the
+            // working-to-idle transition still schedules the locked background refresh.
+            sameFrameRefreshBudgetMs: Math.min(180, deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
             cwd: cwd ?? "" // never fall back to the daemon's own directory
           });

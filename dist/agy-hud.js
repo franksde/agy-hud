@@ -449,7 +449,16 @@ async function startStatuslineDaemon(opts) {
   if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
   const previous = import_node_fs2.default.lstatSync(socketPath, { throwIfNoEntry: false });
   if (previous && !previous.isSocket()) throw new Error("Expected a socket");
-  if (previous && await control(socketPath, "health")) return null;
+  const finishLaunch = () => {
+    try {
+      import_node_fs2.default.rmdirSync(socketPath + ".start");
+    } catch {
+    }
+  };
+  if (previous && await control(socketPath, "health")) {
+    finishLaunch();
+    return null;
+  }
   let inode;
   let monitor;
   const ownsSocket = () => import_node_fs2.default.lstatSync(socketPath, { throwIfNoEntry: false })?.ino === inode;
@@ -553,10 +562,7 @@ async function startStatuslineDaemon(opts) {
       import_node_fs2.default.writeFileSync(temporary + ".key", opts.environmentKey + "\n", { mode: 384, flag: "wx" });
       import_node_fs2.default.renameSync(temporary + ".key", socketPath + ".key");
     }
-    try {
-      import_node_fs2.default.rmdirSync(socketPath + ".start");
-    } catch {
-    }
+    finishLaunch();
   } catch (error) {
     server.close();
     throw error;
@@ -3364,7 +3370,9 @@ async function runCli(args, deps = {}) {
             },
             stderr: () => {
             },
-            sameFrameRefreshBudgetMs: deps.sameFrameRefreshBudgetMs ?? Math.min(800, sameFrameRefreshBudgetMs),
+            // dm_query allows 400 ms including rendering and IPC. On expiry the
+            // working-to-idle transition still schedules the locked background refresh.
+            sameFrameRefreshBudgetMs: Math.min(180, deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
             cwd: cwd ?? ""
             // never fall back to the daemon's own directory

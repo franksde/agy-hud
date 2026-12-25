@@ -102,12 +102,15 @@ test("daemon replaces stale socket, yields to live daemon, and auto-exits on idl
     renderRequest: async () => "live\n"
   });
   assert.ok(first);
+  fs.mkdirSync(sock + ".start");
   assert.equal(await startStatuslineDaemon({ socketPath: sock, idleMs: 60_000, renderRequest: async () => "dup\n" }), null);
+  const leftStartMarker = fs.existsSync(sock + ".start");
 
   const future = new Date(Date.now() + 5000);
   fs.utimesSync(fakeBundle, future, future);
   assert.equal((await unixRequest(sock, "POST", "/statusline", "{}")).body, "live\n");
   await first.closed;
+  assert.equal(leftStartMarker, false);
   assert.equal(fs.existsSync(sock), false);
 
   const idle = await startStatuslineDaemon({ socketPath: sock, idleMs: 60, renderRequest: async () => "ok\n" });
