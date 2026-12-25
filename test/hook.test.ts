@@ -387,42 +387,11 @@ for (const shell of shells) {
     assert.equal(result.stdout, "agy-hud\n");
   });
 
-  test(`status-line.sh (${path.basename(shell)}) with AGY_HUD_DAEMON=1 queries a live daemon socket without starting node`, { skip: process.platform === "win32" }, async () => {
+  test(`status-line.sh (${path.basename(shell)}) uses direct Node when daemon helpers are missing`, () => {
     const box = sandbox();
-    fakeNode(box.bin, "should-not-run");
-    const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hs-"));
-    const sock = path.join(sockDir, "s.sock");
-    // Fake curl checks that -q is first, --unix-socket points at the socket, and echoes the payload back.
-    writeFakeExecutable(box.bin, "curl", `
-[ "$1" = "-q" ] || exit 6
-sock=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --unix-socket) sock="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-[ "$sock" = "${sock}" ] || exit 7
-printf 'from-daemon|'
-while IFS= read -r line; do printf '%s' "$line"; done
-printf '%s\\n' "$line"
-`);
-    // Create a real Unix socket file so [ -S "$SOCK" ] succeeds.
-    const srv = net.createServer();
-    await new Promise<void>((resolve) => srv.listen(sock, resolve));
-    try {
-      const result = spawnSync(shell, [hook], {
-        encoding: "utf8",
-        input: '{"model":{"display_name":"Test"}}\n',
-        env: { HOME: box.home, PATH: box.bin, AGY_HUD_DAEMON: "1", AGY_HUD_DAEMON_SOCKET: sock }
-      });
-      assert.equal(result.status, 0);
-      assert.equal(result.stderr, "");
-      assert.equal(result.stdout, 'from-daemon|{"model":{"display_name":"Test"}}\n');
-    } finally {
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
-      fs.rmSync(sockDir, { recursive: true, force: true });
-    }
+    fakeNode(box.bin, "direct");
+    writeFakeExecutable(box.bin, "curl", "exit 1");
+    assertRan(shell, box, "direct", { AGY_HUD_DAEMON: "1" });
   });
 
   test(`status-line.sh (${path.basename(shell)}) with AGY_HUD_DAEMON=1 falls back to node when curl is unavailable`, { skip: process.platform === "win32" }, () => {
@@ -440,38 +409,7 @@ printf '%s\\n' "$line"
     assert.equal(args, `${bundle} statusline`);
   });
 
-  test(`status-line.sh (${path.basename(shell)}) with AGY_HUD_DAEMON=1 passes matching socket and runs fallback node once`, { skip: process.platform === "win32" }, () => {
-    const box = sandbox();
-    const daemonLog = path.join(box.home, "daemon.log");
-    const cacheDir = path.join(box.home, "cache");
-    const expectedSock = path.join(cacheDir, "agy-hud", "statusline.sock");
-    writeFakeExecutable(box.bin, "curl", "exit 7");
-    // Fake node records the daemon's socket env without binding, forcing the fallback path.
-    writeFakeExecutable(box.bin, "node", `
-if [ "$2" = "daemon" ]; then
-  printf '%s\\n' "$AGY_HUD_DAEMON_SOCKET" > "${daemonLog}"
-  exit 0
-fi
-printf 'fallback|'
-while IFS= read -r line; do printf '%s' "$line"; done
-printf '%s\\n' "$line"
-`);
-    const result = spawnSync(shell, [hook], {
-      encoding: "utf8",
-      input: '{"model":{"display_name":"Test"}}\n',
-      env: {
-        HOME: box.home,
-        PATH: box.bin,
-        XDG_CACHE_HOME: cacheDir,
-        AGY_HUD_QUOTA_CACHE: path.join(box.home, "other", "quota_cache.json"),
-        AGY_HUD_DAEMON: "1"
-      }
-    });
-    assert.equal(result.status, 0);
-    assert.equal(result.stderr, "");
-    assert.equal(result.stdout, 'fallback|{"model":{"display_name":"Test"}}\n');
-    assert.equal(fs.readFileSync(daemonLog, "utf8").trim(), expectedSock);
-  });
+  // Real curl, startup and replay are exercised in daemonHook.test.ts.
 
   test(`status-line.sh (${path.basename(shell)}) with AGY_HUD_DAEMON=1 does not wait for stdin to close`, { skip: process.platform === "win32" }, async () => {
     const box = sandbox();

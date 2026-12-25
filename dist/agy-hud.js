@@ -168,7 +168,7 @@ var import_node_fs9 = __toESM(require("node:fs"));
 var import_node_os4 = __toESM(require("node:os"));
 var import_node_path8 = __toESM(require("node:path"));
 var import_node_child_process3 = require("node:child_process");
-var import_node_crypto = require("node:crypto");
+var import_node_crypto2 = require("node:crypto");
 var import_node_stream = require("node:stream");
 
 // src/config.ts
@@ -323,26 +323,81 @@ function merge(base, patch) {
 // src/daemon.ts
 var import_node_fs2 = __toESM(require("node:fs"));
 var import_node_http = __toESM(require("node:http"));
-var import_node_net = __toESM(require("node:net"));
+var import_node_crypto = require("node:crypto");
 var import_node_path = __toESM(require("node:path"));
 var defaultDaemonIdleMs = 30 * 60 * 1e3;
 var maxPayloadBytes = 256 * 1024;
 function daemonSocketPath(quotaCachePath, env = process.env) {
   const explicit = env.AGY_HUD_DAEMON_SOCKET?.trim();
   if (explicit) return explicit;
-  return quotaCachePath ? import_node_path.default.join(import_node_path.default.dirname(quotaCachePath), "statusline.sock") : "";
+  if (!quotaCachePath) return "";
+  const base = env.XDG_CACHE_HOME && import_node_path.default.isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : import_node_path.default.join(env.HOME ?? "", ".cache");
+  const paths = [env.HOME, env.XDG_CONFIG_HOME, env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR];
+  const relative = paths.some((value) => value && !import_node_path.default.isAbsolute(value));
+  const key = [
+    import_node_path.default.dirname(__dirname),
+    env.HOME,
+    env.XDG_CONFIG_HOME,
+    env.XDG_CACHE_HOME,
+    env.AGY_HUD_CONFIG,
+    env.AGY_HUD_QUOTA_CACHE,
+    env.AGY_HUD_TITLES_DIR,
+    env.TZ,
+    env.LANG,
+    env.LC_ALL,
+    env.LC_CTYPE,
+    env.LC_TIME,
+    relative ? env.PWD : "",
+    ""
+  ].join("\0");
+  const id = (0, import_node_crypto.createHash)("sha256").update(key).digest("hex").slice(0, 16);
+  return import_node_path.default.join(base, "agy-hud", "d", id + ".sock");
 }
-function probeLiveSocket(socketPath) {
+function control(socketPath, action) {
   return new Promise((resolve) => {
-    const conn = import_node_net.default.createConnection(socketPath);
-    const done = (alive) => {
-      conn.destroy();
-      resolve(alive);
-    };
-    conn.setTimeout(300, () => done(false));
-    conn.once("connect", () => done(true));
-    conn.once("error", () => done(false));
+    const req = import_node_http.default.request({
+      socketPath,
+      method: action === "health" ? "GET" : "POST",
+      path: "/" + action,
+      agent: false
+    });
+    const timer = setTimeout(() => finish(false), 300);
+    function finish(ok) {
+      clearTimeout(timer);
+      req.destroy();
+      resolve(ok);
+    }
+    req.once("error", () => finish(false));
+    req.once("response", (res) => {
+      let body = "";
+      res.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 7) finish(false);
+      });
+      res.once("error", () => finish(false));
+      res.once("end", () => finish(res.statusCode === 200 && body === "agy-hud"));
+    });
+    req.end();
   });
+}
+function privateDirectory(dir) {
+  const info = import_node_fs2.default.lstatSync(dir);
+  return info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 511) === 448;
+}
+async function stopDaemons(cachePath) {
+  const explicit = process.env.AGY_HUD_DAEMON_SOCKET;
+  const socket = daemonSocketPath(cachePath);
+  if (!socket || process.platform === "win32") throw new Error("Unix socket required");
+  const dir = import_node_path.default.dirname(socket);
+  if (!import_node_fs2.default.existsSync(dir)) return;
+  if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
+  const sockets = explicit ? [socket] : import_node_fs2.default.readdirSync(dir).filter((name) => /^(?:statusline|[a-f0-9]{16})\.sock$/.test(name)).map((name) => import_node_path.default.join(dir, name));
+  const results = await Promise.all(sockets.map(async (file) => {
+    const info = import_node_fs2.default.lstatSync(file, { throwIfNoEntry: false });
+    if (!info?.isSocket() || info.uid !== process.getuid?.()) return true;
+    return await control(file, "health") && await control(file, "stop");
+  }));
+  if (results.includes(false)) throw new Error("Some daemon sockets did not respond");
 }
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
@@ -381,14 +436,19 @@ async function startStatuslineDaemon(opts) {
   const idleMs = opts.idleMs ?? defaultDaemonIdleMs;
   const limit = opts.maxBytes ?? maxPayloadBytes;
   const initialMtime = mtimeMs(opts.bundlePath);
-  import_node_fs2.default.mkdirSync(import_node_path.default.dirname(socketPath), { recursive: true, mode: 448 });
-  if (import_node_fs2.default.existsSync(socketPath)) {
-    if (await probeLiveSocket(socketPath)) return null;
-    try {
-      import_node_fs2.default.unlinkSync(socketPath);
-    } catch {
-    }
+  const dir = import_node_path.default.dirname(socketPath);
+  const temporary = import_node_path.default.join(dir, "." + (0, import_node_crypto.randomBytes)(6).toString("hex"));
+  if (Math.max(Buffer.byteLength(temporary), Buffer.byteLength(socketPath)) > 103) {
+    throw new Error("Socket path too long");
   }
+  import_node_fs2.default.mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
+  const previous = import_node_fs2.default.lstatSync(socketPath, { throwIfNoEntry: false });
+  if (previous && !previous.isSocket()) throw new Error("Expected a socket");
+  if (previous && await control(socketPath, "health")) return null;
+  let inode;
+  let monitor;
+  const ownsSocket = () => import_node_fs2.default.lstatSync(socketPath, { throwIfNoEntry: false })?.ino === inode;
   let idleTimer;
   let closing = false;
   let resolveClosed;
@@ -399,6 +459,11 @@ async function startStatuslineDaemon(opts) {
     if (closing) return closed;
     closing = true;
     if (idleTimer) clearTimeout(idleTimer);
+    clearInterval(monitor);
+    try {
+      if (ownsSocket()) import_node_fs2.default.unlinkSync(socketPath);
+    } catch {
+    }
     server.close(() => resolveClosed());
     server.closeIdleConnections?.();
     return closed;
@@ -411,6 +476,15 @@ async function startStatuslineDaemon(opts) {
     }, idleMs);
   };
   const server = import_node_http.default.createServer((req, res) => {
+    if (req.url === "/health" && req.method === "GET") {
+      res.end("agy-hud");
+      return;
+    }
+    if (req.url === "/stop" && req.method === "POST") {
+      res.end("agy-hud");
+      void close();
+      return;
+    }
     bumpIdle();
     if (req.url !== "/statusline") {
       res.statusCode = 404;
@@ -440,23 +514,38 @@ async function startStatuslineDaemon(opts) {
       res.end();
     });
   });
-  const started = await new Promise((resolve, reject) => {
-    const onError = (err) => {
-      if (err.code === "EADDRINUSE") resolve(false);
-      else reject(err);
-    };
-    server.once("error", onError);
-    server.listen(socketPath, () => {
-      server.removeListener("error", onError);
-      try {
-        import_node_fs2.default.chmodSync(socketPath, 384);
-      } catch {
-      }
-      bumpIdle();
-      resolve(true);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(temporary, () => {
+      server.removeListener("error", reject);
+      resolve();
     });
   });
-  return started ? { socketPath, close, closed } : null;
+  try {
+    import_node_fs2.default.chmodSync(temporary, 384);
+    inode = import_node_fs2.default.lstatSync(temporary).ino;
+    if (import_node_fs2.default.lstatSync(socketPath, { throwIfNoEntry: false })?.ino !== previous?.ino) {
+      server.close();
+      return null;
+    }
+    import_node_fs2.default.renameSync(temporary, socketPath);
+    try {
+      import_node_fs2.default.rmdirSync(socketPath + ".start");
+    } catch {
+    }
+  } catch (error) {
+    server.close();
+    throw error;
+  }
+  monitor = setInterval(() => {
+    try {
+      if (ownsSocket() && mtimeMs(opts.bundlePath) === initialMtime) return;
+    } catch {
+    }
+    void close();
+  }, 500);
+  bumpIdle();
+  return { socketPath, close, closed };
 }
 
 // src/quota.ts
@@ -3095,7 +3184,7 @@ function sanitizedBranch(raw) {
   return raw;
 }
 function usage(write) {
-  write("usage: agy-hud [statusline|daemon|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|daemon [stop]|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 function fcList() {
   try {
@@ -3211,11 +3300,15 @@ async function runCli(args, deps = {}) {
     return 0;
   }
   if (command === "daemon") {
-    if (args.length > 1) {
+    if (args.length > 2 || args.length === 2 && args[1] !== "stop") {
       usage(stderr);
       return args[1] === "--help" || args[1] === "-h" ? 0 : 2;
     }
     try {
+      if (args[1] === "stop") {
+        await stopDaemons(quotaCacheWritePath());
+        return 0;
+      }
       const handle = await startStatuslineDaemon({
         socketPath: daemonSocketPath(quotaCacheWritePath()),
         idleMs: deps.daemonIdleMs,
@@ -3242,6 +3335,9 @@ async function runCli(args, deps = {}) {
       const onSignal = () => {
         void handle.close();
       };
+      const ignoreHangup = () => {
+      };
+      process.on("SIGHUP", ignoreHangup);
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
       process.on("SIGHUP", () => {
@@ -3250,6 +3346,7 @@ async function runCli(args, deps = {}) {
         await handle.closed;
       } finally {
         process.removeListener("SIGINT", onSignal);
+        process.removeListener("SIGHUP", ignoreHangup);
         process.removeListener("SIGTERM", onSignal);
       }
       return 0;
@@ -3561,7 +3658,7 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
   const nextState = mergeStatuslineRefreshState(prevState, payload, activityRefresh, now);
   saveStatuslineRefreshState(statePath, nextState);
   const lockPath = cachePath + ".lock";
-  const lockToken = (0, import_node_crypto.randomUUID)();
+  const lockToken = (0, import_node_crypto2.randomUUID)();
   if (probeRejected) {
     if (!usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath, cliVersion), now)) return;
   } else if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
@@ -3856,7 +3953,7 @@ function writeRejectionMarker(cachePath, cliVersion, entry) {
   const dir = import_node_path8.default.dirname(filePath);
   import_node_fs9.default.mkdirSync(dir, { recursive: true, mode: 448 });
   import_node_fs9.default.chmodSync(dir, 448);
-  const tmpPath = import_node_path8.default.join(dir, `.tmp-${(0, import_node_crypto.randomUUID)()}`);
+  const tmpPath = import_node_path8.default.join(dir, `.tmp-${(0, import_node_crypto2.randomUUID)()}`);
   try {
     import_node_fs9.default.writeFileSync(tmpPath, `${JSON.stringify(entry)}
 `, { encoding: "utf8", mode: 384 });

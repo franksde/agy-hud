@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { defaultConfig, loadFromPaths, parseJsonc, Config } from "./config";
-import { daemonSocketPath, startStatuslineDaemon } from "./daemon";
+import { daemonSocketPath, startStatuslineDaemon, stopDaemons } from "./daemon";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
@@ -330,7 +330,7 @@ interface CliDeps {
 }
 
 function usage(write: WriteFn): void {
-  write("usage: agy-hud [statusline|daemon|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
+  write("usage: agy-hud [statusline|daemon [stop]|quota refresh|title <set|get|clear|list>|doctor [--json]|version]\n");
 }
 
 // Font discovery is the only part of doctor that shells out, and only on Linux. A missing or
@@ -464,11 +464,15 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
   }
 
   if (command === "daemon") {
-    if (args.length > 1) {
+    if (args.length > 2 || (args.length === 2 && args[1] !== "stop")) {
       usage(stderr);
       return args[1] === "--help" || args[1] === "-h" ? 0 : 2;
     }
     try {
+      if (args[1] === "stop") {
+        await stopDaemons(quotaCacheWritePath());
+        return 0;
+      }
       const handle = await startStatuslineDaemon({
         socketPath: daemonSocketPath(quotaCacheWritePath()),
         idleMs: deps.daemonIdleMs,
@@ -489,6 +493,8 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
       });
       if (handle === null) return 0;
       const onSignal = () => { void handle.close(); };
+      const ignoreHangup = () => {};
+      process.on("SIGHUP", ignoreHangup);
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
       process.on("SIGHUP", () => {}); // shared by other sessions: outlive the terminal that started it
@@ -496,6 +502,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         await handle.closed;
       } finally {
         process.removeListener("SIGINT", onSignal);
+        process.removeListener("SIGHUP", ignoreHangup);
         process.removeListener("SIGTERM", onSignal);
       }
       return 0;

@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-# Everything up to the final exec uses shell builtins alone: the status line is
+# In default mode everything up to the final exec uses shell builtins alone: the status line is
 # redrawn often, and the PATH this hook is started with can be short of more
 # than node.
 
@@ -188,54 +188,135 @@ ensure_node() {
   fi
 }
 
-# Opt-in resident daemon mode (AGY_HUD_DAEMON=1): avoids per-redraw Node cold starts.
-# The daemon keeps its startup env, so per-session overrides render directly.
+# Only the opt-in path needs external tools. Unsupported clocks fall back before reading.
+dm_clock() {
+  dm_ns=$(date +%s%N 2>/dev/null) || return 1
+  case $dm_ns in ''|*[!0-9]*) return 1 ;; esac
+  DM_NOW=$((dm_ns / 1000000))
+}
+
+dm_fits() {
+  [ "${#1}" -le "$2" ]
+}
+
+dm_read() {
+  # Preserve trailing newlines across command substitution with a sentinel.
+  dm_left=$((DM_INPUT_END - DM_NOW))
+  [ "$dm_left" -gt 0 ] || return 1
+  dm_limit=1
+  if [ "$dm_left" -lt 1000 ]; then dm_limit=$(printf '0.%03d' "$dm_left"); fi
+  dm_chunk=$(timeout "$dm_limit" dd bs=262145 count=1 2>/dev/null; printf .)
+  [ "$dm_chunk" != . ] || return 1
+  DM_BODY=$DM_BODY${dm_chunk%.}
+}
+
+dm_complete() {
+  # Count braces outside strings before spending any of the deadline on curl.
+  printf '%s' "$DM_BODY" | LC_ALL=C awk '
+    { gsub(/\\./, ""); gsub(/"[^"]*"/, "");
+      if (index($0, "\"")) exit 1
+      opened += gsub(/{/, "")
+      closed += gsub(/}/, "")
+    }
+    END { if (!opened || opened != closed) exit 1 }
+  '
+}
+
+dm_query() {
+  dm_clock || return 1
+  dm_left=$((DM_END - DM_NOW))
+  [ "$dm_left" -gt 10 ] || return 1
+  [ "$dm_left" -le 950 ] || dm_left=950
+  # During a failed replacement, probe briefly so a recovered server can still win.
+  if [ -d "$DM_SOCK.start" ] && [ "$dm_left" -gt 100 ]; then dm_left=100; fi
+  case $dm_left in
+    ??) dm_timeout=0.0$dm_left ;;
+    *) dm_timeout=0.$dm_left ;;
+  esac
+  if dm_reply=$(printf '%s' "$DM_BODY" | "$DM_CURL" -q -s --noproxy '*' --max-time "$dm_timeout" \
+      --unix-socket "$DM_SOCK" -H "X-Agy-Hud-Cwd: $PWD" \
+      --data-binary @- -w '%{http_code}' http://localhost/statusline); then
+    case $dm_reply in
+      *200) printf '%s' "${dm_reply%200}"; exit 0 ;;
+      *) return 1 ;;
+    esac
+  else
+    dm_error=$?
+    [ "$dm_error" = 7 ] || [ "$dm_error" = 28 ]
+  fi
+}
+
+dm_start() {
+  # mkdir elects one launcher. A slow start can still serve the very next redraw.
+  dm_lock=$DM_SOCK.start
+  if ! mkdir "$dm_lock" 2>/dev/null; then
+    dm_stamp=$(stat -c %Y "$dm_lock" 2>/dev/null || stat -f %m "$dm_lock" 2>/dev/null) || return 1
+    dm_age=$((DM_NOW / 1000 - dm_stamp))
+    [ "$dm_age" -lt 0 ] || [ "$dm_age" -ge 60 ] || return 1
+    rmdir "$dm_lock" 2>/dev/null && mkdir "$dm_lock" 2>/dev/null || return 1
+  fi
+  export AGY_HUD_DAEMON_SOCKET="$DM_SOCK"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid node "$ROOT_DIR/dist/agy-hud.js" daemon </dev/null >/dev/null 2>&1 &
+  else
+    # macOS /bin/sh supports job control without a tty. dash alone does not.
+    /bin/sh -c 'trap "" HUP; set -m; node "$1" daemon &' sh "$ROOT_DIR/dist/agy-hud.js" </dev/null >/dev/null 2>&1
+  fi
+  while dm_clock && [ "$DM_NOW" -lt "$DM_END" ]; do
+    if [ -S "$DM_SOCK" ] && [ ! -d "$dm_lock" ]; then
+      dm_query
+      return
+    fi
+    sleep 0.03
+  done
+}
+
+dm_render() {
+  dm_clock || return 1
+  DM_END=$((DM_NOW + 1450))
+  DM_INPUT_END=$((DM_NOW + 1000))
+  for dm_tool in dd awk mkdir timeout rmdir sleep stat openssl; do
+    command -v "$dm_tool" >/dev/null 2>&1 || return 1
+  done
+  case $PWD in *'
+'*) return 1 ;; esac
+  case ${XDG_CACHE_HOME:-} in
+    /*) dm_dir=$XDG_CACHE_HOME/agy-hud/d ;;
+    *) dm_dir=${HOME:-}/.cache/agy-hud/d ;;
+  esac
+  # PATH varies per terminal and only affects how the refresh finds agy.
+  dm_relative=
+  for dm_value in "${HOME:-}" "${XDG_CONFIG_HOME:-}" "${AGY_HUD_CONFIG:-}" "${AGY_HUD_QUOTA_CACHE:-}" "${AGY_HUD_TITLES_DIR:-}"; do
+    case $dm_value in ''|/*) ;; *) dm_relative=$PWD ;; esac
+  done
+  dm_key=$(printf '%s\0' "$ROOT_DIR" "${HOME:-}" "${XDG_CONFIG_HOME:-}" "${XDG_CACHE_HOME:-}" \
+    "${AGY_HUD_CONFIG:-}" "${AGY_HUD_QUOTA_CACHE:-}" "${AGY_HUD_TITLES_DIR:-}" \
+    "${TZ:-}" "${LANG:-}" "${LC_ALL:-}" "${LC_CTYPE:-}" "${LC_TIME:-}" "$dm_relative" |
+    openssl dgst -sha256 2>/dev/null) || return 1
+  dm_key=${dm_key##* }
+  [ "${#dm_key}" = 64 ] || return 1
+  dm_id=${dm_key%"${dm_key#????????????????}"}
+  DM_SOCK=$dm_dir/$dm_id.sock
+  LC_ALL=C dm_fits "$DM_SOCK" 103 || return 1
+  [ -d "$dm_dir" ] || mkdir -p -m 700 "$dm_dir" 2>/dev/null || return 1
+  DM_BODY=
+  while dm_read; do
+    if dm_complete; then
+      LC_ALL=C dm_fits "$DM_BODY" 262144 || break
+      if [ ! -S "$DM_SOCK" ] || dm_query; then dm_start || :; fi
+      break
+    fi
+    dm_clock || break
+  done
+  printf '%s' "$DM_BODY" | node "$ROOT_DIR/dist/agy-hud.js" statusline
+  exit $?
+}
+
+ensure_node
 if [ "${AGY_HUD_DAEMON:-}" = 1 ] && [ -z "${AGY_HUD_TITLE:-}${AGY_HUD_GIT_BRANCH:-}" ]; then
   DM_CURL=$(command -v curl 2>/dev/null || { [ -z "${AGY_HUD_NO_SYSTEM_CURL:-}" ] && [ -x /usr/bin/curl ] && printf /usr/bin/curl; } || :)
   if [ -n "$DM_CURL" ]; then
-    case "${XDG_CACHE_HOME:-}" in
-      /*) DM_DEFAULT_SOCK="$XDG_CACHE_HOME/agy-hud/statusline.sock" ;;
-      *) DM_DEFAULT_SOCK="${HOME:-}/.cache/agy-hud/statusline.sock" ;;
-    esac
-    DM_SOCK=${AGY_HUD_DAEMON_SOCKET:-$DM_DEFAULT_SOCK}
-    # The CLI can hold stdin open (antigravity-cli#698), so stop reading after 1 s.
-    exec 3<&0
-    DM_PAYLOAD=$(
-      exec 2>/dev/null
-      /bin/cat <&3 &
-      DM_CAT=$!
-      { /bin/sleep 1; kill "$DM_CAT"; } >/dev/null &
-      wait "$DM_CAT" || :
-      kill $! || :
-    )
-    exec 3<&-
-
-    dm_query() {
-      printf '%s' "$DM_PAYLOAD" | "$DM_CURL" -q -sf --max-time 2 \
-        --unix-socket "$DM_SOCK" -H "X-Agy-Hud-Cwd: ${PWD:-}" \
-        --data-binary @- http://localhost/statusline
-    }
-
-    if [ -S "$DM_SOCK" ] && dm_query; then
-      exit 0
-    fi
-
-    ensure_node
-    AGY_HUD_DAEMON_SOCKET="$DM_SOCK" node "$ROOT_DIR/dist/agy-hud.js" daemon </dev/null >/dev/null 2>&1 &
-    DM_TRIES=0
-    while [ "$DM_TRIES" -lt 20 ]; do
-      /bin/sleep 0.1 2>/dev/null || sleep 1 2>/dev/null || break
-      if [ -S "$DM_SOCK" ] && dm_query; then
-        exit 0
-      fi
-      DM_TRIES=$((DM_TRIES + 1))
-    done
-
-    printf '%s' "$DM_PAYLOAD" | node "$ROOT_DIR/dist/agy-hud.js" statusline
-    exit
+    dm_render || :
   fi
 fi
-
-ensure_node
-
 exec node "$ROOT_DIR/dist/agy-hud.js" statusline

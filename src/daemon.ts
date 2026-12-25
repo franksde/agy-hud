@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
-import net from "node:net";
+import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 
 export const defaultDaemonIdleMs = 30 * 60 * 1000;
@@ -26,17 +26,64 @@ export function daemonSocketPath(
 ): string {
   const explicit = env.AGY_HUD_DAEMON_SOCKET?.trim();
   if (explicit) return explicit;
-  return quotaCachePath ? path.join(path.dirname(quotaCachePath), "statusline.sock") : "";
+  if (!quotaCachePath) return "";
+  const base = env.XDG_CACHE_HOME && path.isAbsolute(env.XDG_CACHE_HOME)
+    ? env.XDG_CACHE_HOME : path.join(env.HOME ?? "", ".cache");
+  const paths = [env.HOME, env.XDG_CONFIG_HOME, env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR];
+  const relative = paths.some(value => value && !path.isAbsolute(value));
+  const key = [path.dirname(__dirname), env.HOME, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME,
+    env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR, env.TZ, env.LANG,
+    env.LC_ALL, env.LC_CTYPE, env.LC_TIME, relative ? env.PWD : "", ""].join("\0");
+  const id = createHash("sha256").update(key).digest("hex").slice(0, 16);
+  return path.join(base, "agy-hud", "d", id + ".sock");
 }
 
-function probeLiveSocket(socketPath: string): Promise<boolean> {
+function control(socketPath: string, action: "health" | "stop"): Promise<boolean> {
   return new Promise((resolve) => {
-    const conn = net.createConnection(socketPath);
-    const done = (alive: boolean) => { conn.destroy(); resolve(alive); };
-    conn.setTimeout(300, () => done(false));
-    conn.once("connect", () => done(true));
-    conn.once("error", () => done(false));
+    const req = http.request({
+      socketPath, method: action === "health" ? "GET" : "POST", path: "/" + action, agent: false
+    });
+    const timer = setTimeout(() => finish(false), 300);
+    function finish(ok: boolean) {
+      clearTimeout(timer);
+      req.destroy();
+      resolve(ok);
+    }
+    req.once("error", () => finish(false));
+    req.once("response", res => {
+      let body = "";
+      res.on("data", chunk => {
+        body += chunk;
+        if (body.length > 7) finish(false);
+      });
+      res.once("error", () => finish(false));
+      res.once("end", () => finish(res.statusCode === 200 && body === "agy-hud"));
+    });
+    req.end();
   });
+}
+
+function privateDirectory(dir: string): boolean {
+  const info = fs.lstatSync(dir);
+  return info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o777) === 0o700;
+}
+
+export async function stopDaemons(cachePath: string): Promise<void> {
+  const explicit = process.env.AGY_HUD_DAEMON_SOCKET;
+  const socket = daemonSocketPath(cachePath);
+  if (!socket || process.platform === "win32") throw new Error("Unix socket required");
+  const dir = path.dirname(socket);
+  if (!fs.existsSync(dir)) return;
+  if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
+  const sockets = explicit ? [socket] : fs.readdirSync(dir)
+    .filter(name => /^(?:statusline|[a-f0-9]{16})\.sock$/.test(name))
+    .map(name => path.join(dir, name));
+  const results = await Promise.all(sockets.map(async file => {
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!info?.isSocket() || info.uid !== process.getuid?.()) return true;
+    return await control(file, "health") && await control(file, "stop");
+  }));
+  if (results.includes(false)) throw new Error("Some daemon sockets did not respond");
 }
 
 function readBody(req: http.IncomingMessage, limit: number): Promise<string | null> {
@@ -76,11 +123,19 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
   const limit = opts.maxBytes ?? maxPayloadBytes;
   const initialMtime = mtimeMs(opts.bundlePath);
 
-  fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-  if (fs.existsSync(socketPath)) {
-    if (await probeLiveSocket(socketPath)) return null;
-    try { fs.unlinkSync(socketPath); } catch { /* ignore race */ }
+  const dir = path.dirname(socketPath);
+  const temporary = path.join(dir, "." + randomBytes(6).toString("hex"));
+  if (Math.max(Buffer.byteLength(temporary), Buffer.byteLength(socketPath)) > 103) {
+    throw new Error("Socket path too long");
   }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
+  const previous = fs.lstatSync(socketPath, { throwIfNoEntry: false });
+  if (previous && !previous.isSocket()) throw new Error("Expected a socket");
+  if (previous && await control(socketPath, "health")) return null;
+  let inode: number;
+  let monitor: NodeJS.Timeout;
+  const ownsSocket = () => fs.lstatSync(socketPath, { throwIfNoEntry: false })?.ino === inode;
 
   let idleTimer: NodeJS.Timeout | undefined;
   let closing = false;
@@ -91,7 +146,9 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     if (closing) return closed;
     closing = true;
     if (idleTimer) clearTimeout(idleTimer);
-    // Node unlinks the socket itself when closing; unlinking here could remove a successor's socket.
+    clearInterval(monitor);
+    // Node automatically unlinks its original listen path, hence the unique bind name.
+    try { if (ownsSocket()) fs.unlinkSync(socketPath); } catch { /* stale socket on next start */ }
     server.close(() => resolveClosed());
     server.closeIdleConnections?.();
     return closed;
@@ -104,6 +161,15 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
   };
 
   const server = http.createServer((req, res) => {
+    if (req.url === "/health" && req.method === "GET") {
+      res.end("agy-hud");
+      return;
+    }
+    if (req.url === "/stop" && req.method === "POST") {
+      res.end("agy-hud");
+      void close();
+      return;
+    }
     bumpIdle();
     if (req.url !== "/statusline") { res.statusCode = 404; res.end(); return; }
     if (req.method !== "POST") { res.statusCode = 405; res.end(); return; }
@@ -125,19 +191,32 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
       .catch(() => { if (!res.headersSent) res.statusCode = 500; res.end(); });
   });
 
-  const started = await new Promise<boolean>((resolve, reject) => {
-    const onError = (err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE") resolve(false);
-      else reject(err);
-    };
-    server.once("error", onError);
-    server.listen(socketPath, () => {
-      server.removeListener("error", onError);
-      try { fs.chmodSync(socketPath, 0o600); } catch { /* best effort inside 0700 dir */ }
-      bumpIdle();
-      resolve(true);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(temporary, () => {
+      server.removeListener("error", reject);
+      resolve();
     });
   });
-
-  return started ? { socketPath, close, closed } : null;
+  try {
+    fs.chmodSync(temporary, 0o600);
+    inode = fs.lstatSync(temporary).ino;
+    if (fs.lstatSync(socketPath, { throwIfNoEntry: false })?.ino !== previous?.ino) {
+      server.close();
+      return null;
+    }
+    fs.renameSync(temporary, socketPath);
+    try { fs.rmdirSync(socketPath + ".start"); } catch { /* manual start */ }
+  } catch (error) {
+    server.close();
+    throw error;
+  }
+  monitor = setInterval(() => {
+    try {
+      if (ownsSocket() && mtimeMs(opts.bundlePath) === initialMtime) return;
+    } catch { /* directory no longer accessible */ }
+    void close();
+  }, 500);
+  bumpIdle();
+  return { socketPath, close, closed };
 }

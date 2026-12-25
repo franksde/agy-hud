@@ -33,7 +33,7 @@ function unixRequest(
 
 test("daemonSocketPath honours AGY_HUD_DAEMON_SOCKET and defaults beside quota cache", () => {
   assert.equal(daemonSocketPath("/tmp/c/quota_cache.json", { AGY_HUD_DAEMON_SOCKET: "/tmp/x.sock" }), "/tmp/x.sock");
-  assert.equal(daemonSocketPath("/tmp/c/quota_cache.json", {}), path.join("/tmp/c", "statusline.sock"));
+  assert.match(daemonSocketPath("/tmp/c/quota_cache.json", { HOME: "/tmp" }), /^\/tmp\/\.cache\/agy-hud\/d\/[a-f0-9]{16}\.sock$/);
   assert.equal(daemonSocketPath("", {}), "");
 });
 
@@ -90,9 +90,10 @@ test("daemon replaces stale socket, yields to live daemon, and auto-exits on idl
   fs.writeFileSync(fakeBundle, "// v1\n");
 
   const stale = net.createServer();
-  await new Promise<void>((r) => stale.listen(sock, r));
+  const temporary = path.join(dir, "stale");
+  await new Promise<void>((r) => stale.listen(temporary, r));
+  fs.renameSync(temporary, sock);
   await new Promise<void>((r) => stale.close(() => r()));
-  if (!fs.existsSync(sock)) fs.writeFileSync(sock, "");
 
   const first = await startStatuslineDaemon({
     socketPath: sock,
@@ -166,6 +167,9 @@ test("runCli daemon serves statusline and exits cleanly on idle", { skip: proces
   const dir = makeTempDir();
   const sock = path.join(dir, "cli.sock");
   const prev = process.env.AGY_HUD_DAEMON_SOCKET;
+  const oldCache = process.env.AGY_HUD_QUOTA_CACHE;
+  process.env.AGY_HUD_QUOTA_CACHE = path.join(dir, "file", "quota");
+  fs.writeFileSync(path.join(dir, "file"), "");
   process.env.AGY_HUD_DAEMON_SOCKET = sock;
   try {
     const running = runCli(["daemon"], { daemonIdleMs: 120, stdout: () => {}, stderr: () => {} });
@@ -181,6 +185,46 @@ test("runCli daemon serves statusline and exits cleanly on idle", { skip: proces
   } finally {
     if (prev === undefined) delete process.env.AGY_HUD_DAEMON_SOCKET;
     else process.env.AGY_HUD_DAEMON_SOCKET = prev;
+    if (oldCache === undefined) delete process.env.AGY_HUD_QUOTA_CACHE;
+    else process.env.AGY_HUD_QUOTA_CACHE = oldCache;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a listener that accepts but never responds yields to a single healthy owner", { skip: process.platform === "win32" }, async t => {
+  const dir = makeTempDir();
+  const sock = path.join(dir, "statusline.sock");
+  const stalled = net.createServer(client => client.resume());
+  await new Promise<void>(resolve => stalled.listen(sock, resolve));
+  const options = { socketPath: sock, renderRequest: async () => "ok" };
+  const handles = await Promise.all(Array.from({ length: 6 }, () => startStatuslineDaemon(options)));
+  t.after(async () => {
+    await Promise.all(handles.map(handle => handle?.close()));
+    stalled.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise(resolve => setTimeout(resolve, 650));
+  const live = new Set(handles.filter(Boolean));
+  for (const handle of live) void handle!.closed.then(() => live.delete(handle));
+  await Promise.resolve();
+  assert.equal(live.size, 1);
+  assert.equal((await unixRequest(sock, "GET", "/health")).body, "agy-hud");
+  assert.equal((await unixRequest(sock, "POST", "/statusline", "{}")).body, "ok");
+});
+
+test("daemon stop shuts down the selected socket", { skip: process.platform === "win32" }, async () => {
+  const dir = makeTempDir();
+  const sock = path.join(dir, "cli.sock");
+  const handle = await startStatuslineDaemon({ socketPath: sock, renderRequest: async () => "ok" });
+  const previous = process.env.AGY_HUD_DAEMON_SOCKET;
+  process.env.AGY_HUD_DAEMON_SOCKET = sock;
+  try {
+    assert.equal(await runCli(["daemon", "stop"], { stderr: () => {} }), 0);
+    assert.equal(fs.existsSync(sock), false);
+  } finally {
+    if (previous === undefined) delete process.env.AGY_HUD_DAEMON_SOCKET;
+    else process.env.AGY_HUD_DAEMON_SOCKET = previous;
+    await handle?.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
