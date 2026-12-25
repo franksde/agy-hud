@@ -327,35 +327,9 @@ var import_node_crypto = require("node:crypto");
 var import_node_path = __toESM(require("node:path"));
 var defaultDaemonIdleMs = 30 * 60 * 1e3;
 var maxPayloadBytes = 256 * 1024;
-function daemonSocketPath(quotaCachePath, env = process.env) {
-  const explicit = env.AGY_HUD_DAEMON_SOCKET?.trim();
-  if (explicit) return explicit;
-  if (!quotaCachePath) return "";
+function daemonDirectory(env = process.env) {
   const base = env.XDG_CACHE_HOME && import_node_path.default.isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : import_node_path.default.join(env.HOME ?? "", ".cache");
-  const id = (0, import_node_crypto.createHash)("sha256").update(daemonEnvironmentKey(env)).digest("hex").slice(0, 16);
-  return import_node_path.default.join(base, "agy-hud", "d", id + ".sock");
-}
-function daemonEnvironmentKey(env) {
-  const paths = [
-    import_node_path.default.dirname(__dirname),
-    env.HOME,
-    env.XDG_CONFIG_HOME,
-    env.XDG_CACHE_HOME,
-    env.AGY_HUD_CONFIG,
-    env.AGY_HUD_QUOTA_CACHE,
-    env.AGY_HUD_TITLES_DIR
-  ];
-  const relative = paths.some((value) => value && !import_node_path.default.isAbsolute(value));
-  return [
-    ...paths,
-    env.TZ,
-    env.LANG,
-    env.LC_ALL,
-    env.LC_CTYPE,
-    env.LC_TIME,
-    relative ? env.PWD : "",
-    ""
-  ].join("|");
+  return import_node_path.default.join(base, "agy-hud", "d");
 }
 function control(socketPath, action) {
   return new Promise((resolve) => {
@@ -388,14 +362,13 @@ function privateDirectory(dir) {
   const info = import_node_fs2.default.lstatSync(dir);
   return info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 511) === 448;
 }
-async function stopDaemons(cachePath) {
+async function stopDaemons() {
   const explicit = process.env.AGY_HUD_DAEMON_SOCKET;
-  const socket = daemonSocketPath(cachePath);
-  if (!socket || process.platform === "win32") throw new Error("Unix socket required");
-  const dir = import_node_path.default.dirname(socket);
+  if (process.platform === "win32") throw new Error("Unix socket required");
+  const dir = explicit ? import_node_path.default.dirname(explicit) : daemonDirectory();
   if (!import_node_fs2.default.existsSync(dir)) return;
   if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
-  const sockets = explicit ? [socket] : import_node_fs2.default.readdirSync(dir).filter((name) => /^(?:[0-9]{1,10}|[a-f0-9]{16})\.sock$/.test(name)).map((name) => import_node_path.default.join(dir, name));
+  const sockets = explicit ? [explicit] : import_node_fs2.default.readdirSync(dir).filter((name) => /^[0-9]{1,10}\.sock$/.test(name)).map((name) => import_node_path.default.join(dir, name));
   const results = await Promise.all(sockets.map(async (file) => {
     const info = import_node_fs2.default.lstatSync(file, { throwIfNoEntry: false });
     if (!info?.isSocket() || info.uid !== process.getuid?.()) return true;
@@ -512,12 +485,15 @@ async function startStatuslineDaemon(opts) {
       res.end();
       return;
     }
-    const key = req.headers["x-agy-hud-key"];
-    if (typeof key === "string" && Buffer.from(key, "latin1").toString("utf8") !== opts.environmentKey) {
+    const header = (name) => {
+      const value = req.headers[name];
+      return typeof value === "string" ? Buffer.from(value, "latin1").toString("utf8").trim() || void 0 : void 0;
+    };
+    const key = header("x-agy-hud-key");
+    if (key !== void 0 && key !== opts.environmentKey) {
       res.writeHead(409).end();
       return;
     }
-    const cwdHeader = typeof req.headers["x-agy-hud-cwd"] === "string" ? Buffer.from(req.headers["x-agy-hud-cwd"], "latin1").toString("utf8").trim() || void 0 : void 0;
     readBody(req, limit).then(async (raw) => {
       if (raw === null) {
         res.statusCode = 413;
@@ -532,7 +508,7 @@ async function startStatuslineDaemon(opts) {
           return;
         }
       }
-      const out = await opts.renderRequest(raw, cwdHeader);
+      const out = await opts.renderRequest(raw, header("x-agy-hud-cwd"), header("x-agy-hud-path"));
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
       res.end(out);
       if (initialMtime !== null && mtimeMs(opts.bundlePath) !== initialMtime) {
@@ -3041,7 +3017,7 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
   }
   let branch2 = "";
   if (cfg.showGitBranch) {
-    branch2 = gitBranchFromPayload(payload);
+    branch2 = gitBranchFromPayload(payload, summaryDeps.cwd);
     if (branch2 === "") {
       branch2 = sanitizedBranch(payload.vcs?.branch ?? "");
     }
@@ -3163,14 +3139,15 @@ function loadQuotaFromCandidates(candidates) {
   }
   return [null, false, primaryUnloadable];
 }
-function gitBranchFromPayload(payload) {
+function gitBranchFromPayload(payload, cwd) {
   const paths = [
     payload.workspace?.current_dir ?? "",
     payload.cwd ?? "",
     payload.vcs?.root ?? "",
     payload.workspace?.project_dir ?? ""
   ];
-  for (const candidate of paths) {
+  for (const raw of paths) {
+    const candidate = cwd && typeof raw === "string" && raw.trim() !== "" ? import_node_path8.default.resolve(cwd, raw) : raw;
     if (!validGitCandidatePath(candidate)) {
       continue;
     }
@@ -3321,7 +3298,7 @@ async function runCli(args, deps = {}) {
       probeRejected,
       deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs
     );
-    triggerBackgroundRefreshIfNeeded(cachePath, displayCache, payload, primaryUnloadable && !refreshed, cliVersion, probeRejected);
+    triggerBackgroundRefreshIfNeeded(cachePath, displayCache, payload, primaryUnloadable && !refreshed, cliVersion, probeRejected, deps.searchPath);
     let tokenMetrics = null;
     if (cfg.showTokens || cfg.showTokenSpeed) {
       try {
@@ -3352,15 +3329,20 @@ async function runCli(args, deps = {}) {
     }
     try {
       if (args[1] === "stop") {
-        await stopDaemons(quotaCacheWritePath());
+        await stopDaemons();
         return 0;
       }
+      const socketPath = process.env.AGY_HUD_DAEMON_SOCKET;
+      if (!socketPath) {
+        stderr("agy-hud daemon: hooks/status-line.sh starts the renderer when AGY_HUD_DAEMON=1 is set.\n");
+        return 2;
+      }
       const handle = await startStatuslineDaemon({
-        socketPath: daemonSocketPath(quotaCacheWritePath()),
-        environmentKey: process.env.AGY_HUD_DAEMON_KEY ?? daemonEnvironmentKey(process.env),
+        socketPath,
+        environmentKey: process.env.AGY_HUD_DAEMON_KEY,
         idleMs: deps.daemonIdleMs,
         bundlePath: __filename,
-        renderRequest: async (raw, cwd) => {
+        renderRequest: async (raw, cwd, searchPath) => {
           let rendered = "";
           await runCli(["statusline"], {
             ...deps,
@@ -3374,8 +3356,8 @@ async function runCli(args, deps = {}) {
             // working-to-idle transition still schedules the locked background refresh.
             sameFrameRefreshBudgetMs: Math.min(180, deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
-            cwd: cwd ?? ""
-            // never fall back to the daemon's own directory
+            cwd,
+            searchPath
           });
           return rendered;
         }
@@ -3699,7 +3681,7 @@ function shouldRefreshBeforeRender(cachePath, payload, now) {
   }
   return true;
 }
-function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repairRefresh = false, cliVersion = "", probeRejected = false) {
+function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repairRefresh = false, cliVersion = "", probeRejected = false, searchPath) {
   const now = /* @__PURE__ */ new Date();
   const statePath = refreshStatePath(cachePath);
   const prevState = loadRefreshStateWithFallback(quotaCacheReadCandidates());
@@ -3713,9 +3695,9 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
   } else if (!quotaCacheNeedsRefresh(cache, now) && !activityRefresh && !repairRefresh) {
     return;
   }
-  if (takeUsageLock(lockPath, lockToken, now)) spawnQuotaRefresh(cliVersion, lockToken);
+  if (takeUsageLock(lockPath, lockToken, now)) spawnQuotaRefresh(cliVersion, lockToken, searchPath);
 }
-function spawnQuotaRefresh(cliVersion, lockToken) {
+function spawnQuotaRefresh(cliVersion, lockToken, searchPath) {
   try {
     const runtimeArgs = process.versions.bun ? [`--config=${import_node_path8.default.resolve(__dirname, "../bunfig.toml")}`] : [];
     const args = [
@@ -3729,6 +3711,7 @@ function spawnQuotaRefresh(cliVersion, lockToken) {
       lockToken
     ];
     const child = (0, import_node_child_process3.spawn)(process.argv[0], args, {
+      ...searchPath ? { env: { ...process.env, PATH: searchPath } } : {},
       detached: true,
       stdio: "ignore",
       windowsHide: true

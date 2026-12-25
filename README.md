@@ -263,6 +263,8 @@ If endpoint scanning makes starting Node take seconds per redraw, you can [switc
 
 The hook gives the daemon about 1.5 seconds including input, then runs Node directly. A slow start can finish in the background. Further starts are limited to one per minute while it is unavailable. Missing tools or an overly long socket path also select direct Node.
 
+The renderer spends less time than direct Node on refreshing quota when a turn ends. If the refresh is slow, that frame shows the previous quota and the next redraw shows the new one.
+
 Each plugin root and rendering environment gets a private socket in `$XDG_CACHE_HOME/agy-hud/d` (default `~/.cache/agy-hud/d`). A renderer exits after 30 minutes idle or a bundle change. Run `node <plugin-root>/dist/agy-hud.js daemon stop` to stop all responsive renderers in that cache. The next enabled redraw starts one again. Remove `AGY_HUD_DAEMON=1` to disable it.
 
 ### HUD does not appear or still shows the old version

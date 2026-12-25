@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 
 export const defaultDaemonIdleMs = 30 * 60 * 1000;
@@ -8,7 +8,7 @@ const maxPayloadBytes = 256 * 1024;
 
 export interface DaemonOptions {
   socketPath: string;
-  renderRequest: (raw: string, cwd?: string) => Promise<string>;
+  renderRequest: (raw: string, cwd?: string, searchPath?: string) => Promise<string>;
   idleMs?: number;
   maxBytes?: number;
   bundlePath?: string;
@@ -21,27 +21,11 @@ export interface DaemonHandle {
   closed: Promise<void>;
 }
 
-export function daemonSocketPath(
-  quotaCachePath: string,
-  env: Record<string, string | undefined> = process.env
-): string {
-  const explicit = env.AGY_HUD_DAEMON_SOCKET?.trim();
-  if (explicit) return explicit;
-  if (!quotaCachePath) return "";
+// Where the hook puts its sockets. The hook alone picks the name and the environment key.
+export function daemonDirectory(env: Record<string, string | undefined> = process.env): string {
   const base = env.XDG_CACHE_HOME && path.isAbsolute(env.XDG_CACHE_HOME)
     ? env.XDG_CACHE_HOME : path.join(env.HOME ?? "", ".cache");
-  const id = createHash("sha256").update(daemonEnvironmentKey(env)).digest("hex").slice(0, 16);
-  return path.join(base, "agy-hud", "d", id + ".sock");
-}
-
-// Manual starts publish the same lookup key as the hook. A checksum is only a
-// filename hint. Verify the full key on every request before rendering.
-export function daemonEnvironmentKey(env: NodeJS.ProcessEnv): string {
-  const paths = [path.dirname(__dirname), env.HOME, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME,
-    env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR];
-  const relative = paths.some(value => value && !path.isAbsolute(value));
-  return [...paths, env.TZ, env.LANG, env.LC_ALL, env.LC_CTYPE, env.LC_TIME,
-    relative ? env.PWD : "", ""].join("|");
+  return path.join(base, "agy-hud", "d");
 }
 
 function control(socketPath: string, action: "health" | "stop"): Promise<boolean> {
@@ -74,15 +58,14 @@ function privateDirectory(dir: string): boolean {
   return info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o777) === 0o700;
 }
 
-export async function stopDaemons(cachePath: string): Promise<void> {
+export async function stopDaemons(): Promise<void> {
   const explicit = process.env.AGY_HUD_DAEMON_SOCKET;
-  const socket = daemonSocketPath(cachePath);
-  if (!socket || process.platform === "win32") throw new Error("Unix socket required");
-  const dir = path.dirname(socket);
+  if (process.platform === "win32") throw new Error("Unix socket required");
+  const dir = explicit ? path.dirname(explicit) : daemonDirectory();
   if (!fs.existsSync(dir)) return;
   if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
-  const sockets = explicit ? [socket] : fs.readdirSync(dir)
-    .filter(name => /^(?:[0-9]{1,10}|[a-f0-9]{16})\.sock$/.test(name))
+  const sockets = explicit ? [explicit] : fs.readdirSync(dir)
+    .filter(name => /^[0-9]{1,10}\.sock$/.test(name))
     .map(name => path.join(dir, name));
   const results = await Promise.all(sockets.map(async file => {
     const info = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -190,15 +173,16 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     bumpIdle();
     if (req.url !== "/statusline") { res.statusCode = 404; res.end(); return; }
     if (req.method !== "POST") { res.statusCode = 405; res.end(); return; }
-    const key = req.headers["x-agy-hud-key"];
-    if (typeof key === "string" && Buffer.from(key, "latin1").toString("utf8") !== opts.environmentKey) {
+    // curl sends raw UTF-8 bytes. Node hands them over as latin1.
+    const header = (name: string): string | undefined => {
+      const value = req.headers[name];
+      return typeof value === "string" ? Buffer.from(value, "latin1").toString("utf8").trim() || undefined : undefined;
+    };
+    const key = header("x-agy-hud-key");
+    if (key !== undefined && key !== opts.environmentKey) {
       res.writeHead(409).end();
       return;
     }
-
-    const cwdHeader = typeof req.headers["x-agy-hud-cwd"] === "string"
-      ? Buffer.from(req.headers["x-agy-hud-cwd"], "latin1").toString("utf8").trim() || undefined
-      : undefined;
 
     readBody(req, limit)
       .then(async (raw) => {
@@ -206,7 +190,7 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
         if (key) {
           try { JSON.parse(raw); } catch { res.writeHead(422).end(); return; }
         }
-        const out = await opts.renderRequest(raw, cwdHeader);
+        const out = await opts.renderRequest(raw, header("x-agy-hud-cwd"), header("x-agy-hud-path"));
         res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
         res.end(out);
         if (initialMtime !== null && mtimeMs(opts.bundlePath) !== initialMtime) {

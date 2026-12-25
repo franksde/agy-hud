@@ -263,6 +263,8 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 
 hook 等待约 1.5 秒（含读取输入），超时就直接运行 Node。慢启动可在后台完成，服务不可用期间每分钟最多尝试启动一次。工具缺失或 socket 路径过长时也会直接运行 Node。
 
+每轮任务结束时，常驻进程等待额度刷新的时间比直接运行 Node 更短。刷新较慢时，这一帧先显示旧额度，下次重绘再显示新额度。
+
 不同插件根目录和渲染环境各用一个私有 socket，保存在 `$XDG_CACHE_HOME/agy-hud/d`（默认 `~/.cache/agy-hud/d`）。常驻进程空闲 30 分钟或 bundle 变更后退出。运行 `node <插件根目录>/dist/agy-hud.js daemon stop` 可停止该缓存目录内所有能响应的常驻进程。下次重绘会重新启动，移除 `AGY_HUD_DAEMON=1` 即可禁用。
 
 ### HUD 不显示或仍显示旧版本

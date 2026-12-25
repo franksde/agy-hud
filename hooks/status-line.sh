@@ -188,16 +188,10 @@ ensure_node() {
   fi
 }
 
-# Only the opt-in hook uses external tools. PATH varies per terminal and only
-# affects how the quota refresh finds agy. The server checks the entire key.
+# Only the opt-in hook uses external tools. The server checks the entire key.
+# PATH varies per terminal and only affects how the quota refresh finds agy, so
+# it travels with each request instead of selecting another renderer.
 dm_select() {
-  for dm_tool in dd sleep rm mkdir rmdir stat date awk cksum; do
-    command -v "$dm_tool" >/dev/null 2>&1 || return 1
-  done
-  case ${XDG_CACHE_HOME:-} in
-    /*) dm_dir=$XDG_CACHE_HOME/agy-hud/d ;;
-    *) dm_dir=${HOME:-}/.cache/agy-hud/d ;;
-  esac
   dm_key=
   dm_relative=
   for dm_value in "$ROOT_DIR" "${HOME:-}" "${XDG_CONFIG_HOME:-}" "${XDG_CACHE_HOME:-}" \
@@ -210,8 +204,7 @@ dm_select() {
     case $dm_value in *'|'*) return 1 ;; esac
     dm_key=$dm_key$dm_value'|'
   done
-  case $dm_key$PWD in *[[:cntrl:]]*) return 1 ;; esac
-  [ -d "$dm_dir" ] || mkdir -p -m 700 "$dm_dir" 2>/dev/null || return 1
+  case $dm_key$PWD$PATH in *[[:cntrl:]]*) return 1 ;; esac
   for dm_file in "$dm_dir"/*.sock.key; do
     [ -f "$dm_file" ] || continue
     if IFS= read -r dm_saved 2>/dev/null <"$dm_file" && [ "$dm_saved" = "$dm_key" ]; then
@@ -241,7 +234,7 @@ dm_cleanup() {
 dm_query() {
   # Keep margin over the daemon's 180 ms same-frame quota budget in main.ts.
   if dm_reply=$("$DM_CURL" -q -s --noproxy '*' --max-time 0.4 --unix-socket "$DM_SOCK" \
-    -H "X-Agy-Hud-Cwd: $PWD" -H "X-Agy-Hud-Key: $dm_key" \
+    -H "X-Agy-Hud-Cwd: $PWD" -H "X-Agy-Hud-Path: $PATH" -H "X-Agy-Hud-Key: $dm_key" \
     --data-binary "@$dm_body" -w '%{http_code}' http://localhost/statusline); then
     case $dm_reply in
       *200) printf '%s' "${dm_reply%200}"; exit 0 ;;
@@ -300,22 +293,38 @@ dm_complete() {
 }
 
 dm_render() {
-  dm_select || return 1
+  for dm_tool in dd sleep rm mkdir rmdir stat date awk cksum; do
+    command -v "$dm_tool" >/dev/null 2>&1 || return 1
+  done
+  case ${XDG_CACHE_HOME:-} in
+    /*) dm_dir=$XDG_CACHE_HOME/agy-hud/d ;;
+    *) dm_dir=${HOME:-}/.cache/agy-hud/d ;;
+  esac
+  [ -d "$dm_dir" ] || mkdir -p -m 700 "$dm_dir" 2>/dev/null || return 1
   dm_body=$dm_dir/.input.$$
   (umask 077; set -C; : >"$dm_body") 2>/dev/null || return 1
   dm_reader=
   dm_expired=0
-  trap 'dm_expired=1' USR1
-  # The timer interrupts wait even when the writer never supplies the first byte.
+  # Kill the reader here too. A signal that lands between the loop's check and
+  # its wait would otherwise leave wait blocked on a stdin that never closes.
+  trap 'dm_expired=1; [ -z "$dm_reader" ] || kill "$dm_reader" 2>/dev/null || :' USR1
+  # One timer covers everything below, including the setup before the first read.
   (sleep 1; [ -f "$dm_body" ] && kill -USR1 "$$") </dev/null >/dev/null 2>&1 &
   dm_timer=$!
   trap dm_cleanup EXIT
   trap 'exit 1' HUP INT TERM
+  if ! dm_select; then
+    dm_cleanup
+    trap - EXIT HUP INT TERM USR1
+    return 1
+  fi
   exec 3<&0
+  dm_read=0
   dm_status=0
   dm_try=1
   dm_previous=0
   while [ "$dm_expired" = 0 ]; do
+    dm_read=1
     dd bs=262145 count=1 <&3 >>"$dm_body" 2>/dev/null &
     dm_reader=$!
     [ "$dm_expired" = 0 ] || break
@@ -338,7 +347,9 @@ dm_render() {
     [ "$dm_size" != "$dm_previous" ] || break
     dm_previous=$dm_size
   done
-  exec 0<"$dm_body"
+  # Like the bundle's own one-second limit, input that is still incomplete now is
+  # given up on. Stdin that nothing has read yet is left for Node.
+  [ "$dm_read" = 0 ] || exec 0<"$dm_body"
   exec 3<&-
   dm_cleanup
   trap - EXIT HUP INT TERM USR1

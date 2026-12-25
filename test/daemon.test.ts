@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { daemonSocketPath, startStatuslineDaemon } from "../src/daemon";
+import { daemonDirectory, startStatuslineDaemon } from "../src/daemon";
 import { runCli } from "../src/main";
 
 function makeTempDir(): string {
@@ -31,10 +31,22 @@ function unixRequest(
   });
 }
 
-test("daemonSocketPath honours AGY_HUD_DAEMON_SOCKET and defaults beside quota cache", () => {
-  assert.equal(daemonSocketPath("/tmp/c/quota_cache.json", { AGY_HUD_DAEMON_SOCKET: "/tmp/x.sock" }), "/tmp/x.sock");
-  assert.match(daemonSocketPath("/tmp/c/quota_cache.json", { HOME: "/tmp" }), /^\/tmp\/\.cache\/agy-hud\/d\/[a-f0-9]{16}\.sock$/);
-  assert.equal(daemonSocketPath("", {}), "");
+test("daemon stop looks where the hook puts its sockets", () => {
+  assert.equal(daemonDirectory({ HOME: "/tmp" }), "/tmp/.cache/agy-hud/d");
+  assert.equal(daemonDirectory({ HOME: "/tmp", XDG_CACHE_HOME: "/c" }), "/c/agy-hud/d");
+  assert.equal(daemonDirectory({ HOME: "/tmp", XDG_CACHE_HOME: "relative" }), "/tmp/.cache/agy-hud/d");
+});
+
+test("only the hook starts a daemon, so socket names have one source", { skip: process.platform === "win32" }, async () => {
+  const previous = process.env.AGY_HUD_DAEMON_SOCKET;
+  delete process.env.AGY_HUD_DAEMON_SOCKET;
+  let errors = "";
+  try {
+    assert.equal(await runCli(["daemon"], { stderr: chunk => { errors += chunk; } }), 2);
+    assert.match(errors, /AGY_HUD_DAEMON=1/);
+  } finally {
+    if (previous !== undefined) process.env.AGY_HUD_DAEMON_SOCKET = previous;
+  }
 });
 
 test("daemon serves POST /statusline over 0600 socket, isolates per-request cwd, and enforces bounds", { skip: process.platform === "win32" }, async () => {

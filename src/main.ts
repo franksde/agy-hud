@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { defaultConfig, loadFromPaths, parseJsonc, Config } from "./config";
-import { daemonEnvironmentKey, daemonSocketPath, startStatuslineDaemon, stopDaemons } from "./daemon";
+import { startStatuslineDaemon, stopDaemons } from "./daemon";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
@@ -100,7 +100,7 @@ export function renderStatusline(
   }
   let branch = "";
   if (cfg.showGitBranch) {
-    branch = gitBranchFromPayload(payload);
+    branch = gitBranchFromPayload(payload, summaryDeps.cwd);
     if (branch === "") {
       branch = sanitizedBranch(payload.vcs?.branch ?? "");
     }
@@ -245,14 +245,17 @@ function loadQuotaFromCandidates(candidates: string[]): [Cache | null, boolean, 
   return [null, false, primaryUnloadable];
 }
 
-function gitBranchFromPayload(payload: Payload): string {
+function gitBranchFromPayload(payload: Payload, cwd?: string): string {
   const paths = [
     payload.workspace?.current_dir ?? "",
     payload.cwd ?? "",
     payload.vcs?.root ?? "",
     payload.workspace?.project_dir ?? ""
   ];
-  for (const candidate of paths) {
+  for (const raw of paths) {
+    // The resident renderer keeps the directory it was started in, so a relative path has to be
+    // resolved against the directory of the session that sent it.
+    const candidate = cwd && typeof raw === "string" && raw.trim() !== "" ? path.resolve(cwd, raw) : raw;
     if (!validGitCandidatePath(candidate)) {
       continue;
     }
@@ -326,6 +329,8 @@ interface CliDeps {
   summaryBrainDir?: string;
   summaryHomedir?: string;
   cwd?: string;
+  // PATH of the session a resident renderer answers, for the background refresh to find its agy.
+  searchPath?: string;
   daemonIdleMs?: number;
 }
 
@@ -451,7 +456,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
     );
     // A same-frame refresh already rewrote the write path, so a corrupt primary is repaired by now.
     // Passing the stale flag on would spawn a second probe for damage that no longer exists.
-    triggerBackgroundRefreshIfNeeded(cachePath, displayCache, payload, primaryUnloadable && !refreshed, cliVersion, probeRejected);
+    triggerBackgroundRefreshIfNeeded(cachePath, displayCache, payload, primaryUnloadable && !refreshed, cliVersion, probeRejected, deps.searchPath);
     let tokenMetrics: TokenMetrics | null = null;
     if (cfg.showTokens || cfg.showTokenSpeed) {
       try {
@@ -482,15 +487,20 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
     }
     try {
       if (args[1] === "stop") {
-        await stopDaemons(quotaCacheWritePath());
+        await stopDaemons();
         return 0;
       }
+      const socketPath = process.env.AGY_HUD_DAEMON_SOCKET;
+      if (!socketPath) {
+        stderr("agy-hud daemon: hooks/status-line.sh starts the renderer when AGY_HUD_DAEMON=1 is set.\n");
+        return 2;
+      }
       const handle = await startStatuslineDaemon({
-        socketPath: daemonSocketPath(quotaCacheWritePath()),
-        environmentKey: process.env.AGY_HUD_DAEMON_KEY ?? daemonEnvironmentKey(process.env),
+        socketPath,
+        environmentKey: process.env.AGY_HUD_DAEMON_KEY,
         idleMs: deps.daemonIdleMs,
         bundlePath: __filename,
-        renderRequest: async (raw, cwd) => {
+        renderRequest: async (raw, cwd, searchPath) => {
           let rendered = "";
           await runCli(["statusline"], {
             ...deps,
@@ -501,7 +511,8 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
             // working-to-idle transition still schedules the locked background refresh.
             sameFrameRefreshBudgetMs: Math.min(180, deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
-            cwd: cwd ?? "" // never fall back to the daemon's own directory
+            cwd,
+            searchPath
           });
           return rendered;
         }
@@ -877,7 +888,8 @@ function triggerBackgroundRefreshIfNeeded(
   payload: Payload | null = null,
   repairRefresh = false,
   cliVersion = "",
-  probeRejected = false
+  probeRejected = false,
+  searchPath?: string
 ): void {
   const now = new Date();
   const statePath = refreshStatePath(cachePath);
@@ -899,10 +911,10 @@ function triggerBackgroundRefreshIfNeeded(
   }
   // Discovery can fall through to the same slow quota command as a known refusal.
   // Both paths must own the same exclusive lock for the whole background run.
-  if (takeUsageLock(lockPath, lockToken, now)) spawnQuotaRefresh(cliVersion, lockToken);
+  if (takeUsageLock(lockPath, lockToken, now)) spawnQuotaRefresh(cliVersion, lockToken, searchPath);
 }
 
-function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
+function spawnQuotaRefresh(cliVersion: string, lockToken: string, searchPath?: string): void {
   try {
     // Use the shipped configuration again so the child ignores workspace bunfig.toml and .env files.
     const runtimeArgs = process.versions.bun ? [`--config=${path.resolve(__dirname, "../bunfig.toml")}`] : [];
@@ -915,6 +927,7 @@ function spawnQuotaRefresh(cliVersion: string, lockToken: string): void {
     // node child without a console, which is fine: it opens no window, and runAgy starts agy attached
     // so agy gets a console with no window. windowsHide is kept as a guard.
     const child = spawn(process.argv[0], args, {
+      ...(searchPath ? { env: { ...process.env, PATH: searchPath } } : {}),
       detached: true,
       stdio: "ignore",
       windowsHide: true

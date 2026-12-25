@@ -347,8 +347,11 @@ that are easy to undo by accident:
 
 - Only the opt-in Unix hook may use external helpers. Bound stdin and all retries together.
   Keep the payload for fallback even when the CLI leaves stdin open. Test sh and dash without a tty.
-- Keep the key in the hook and `daemonEnvironmentKey` in sync. Check the socket even during
-  startup cooldown. A successful connect alone says nothing about a stopped server.
+- Only the hook starts a renderer and picks its key and socket name. A second naming scheme for manual
+  starts left two renderers for one environment. Resolve every path from a payload against the
+  request's cwd, and run quota commands with the request's PATH: the renderer keeps the directory
+  and environment of whichever session started it.
+- Check the socket even during startup cooldown. A successful connect alone says nothing about a stopped server.
 - Bind a unique name before renaming. Node unlinks the original bind name on close. Check ownership
   before removing the published socket. Stop renderers only over their private sockets.
 
