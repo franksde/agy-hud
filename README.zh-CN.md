@@ -255,15 +255,22 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 
 ### Node 启动慢导致状态栏被 `signal: killed` 终止（macOS / Linux）
 
-若终端实时扫描导致每次重绘启动 Node 耗时数秒，可[切换到 Bun](#选择运行时)，或在 macOS/Linux 的 Node hook 中开启常驻模式。需要支持 Unix socket 的 curl 和常用 shell 工具。运行 `AGY_HUD_DAEMON=1 node <插件根目录>/dist/agy-hud.js doctor` 可列出缺少的命令。
+若安全软件的实时扫描拖慢每次程序启动，可在 macOS/Linux 的 hook 中开启常驻模式。它让一个 Node 或 Bun 进程一直运行，重绘时不再重新启动运行时。需要支持 Unix socket 的 curl 和常用 shell 工具。运行 `AGY_HUD_DAEMON=1 node <插件根目录>/dist/agy-hud.js doctor` 可列出缺少的命令。
 
 ```text
+# Node
 /statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
+# Bun，不需要安装 Node
+/statusline AGY_HUD_DAEMON=1 AGY_HUD_RUNTIME=bun ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
 ```
 
-hook 等待约 1.5 秒（含读取输入），超时就直接运行 Node。慢启动可在后台完成，服务不可用期间每分钟最多尝试启动一次。工具缺失或 socket 路径过长时也会直接运行 Node。
+直接用 Bun 接线避不开扫描。在一台有扫描的 Mac（M3 Pro）上，每次重绘的中位耗时：Node 551 毫秒，Bun 589 毫秒，Node 常驻模式 30 毫秒。如果 HUD 本来就显示正常，不需要开启：常驻进程在两次重绘之间一直占用约 45 到 70 MB 内存，直接接线则不占。
 
-每轮任务结束时，常驻进程等待额度刷新的时间比直接运行 Node 更短。刷新较慢时，这一帧先显示旧额度，下次重绘再显示新额度。
+设置 `AGY_HUD_RUNTIME=bun` 后，hook 依次在 `PATH`、`$BUN_INSTALL/bin`、`~/.bun/bin` 和 Homebrew 目录里查找 `bun`，找不到时以退出码 127 退出。
+
+hook 等待约 1.5 秒（含读取输入），超时就直接启动运行时。慢启动可在后台完成，服务不可用期间每分钟最多尝试启动一次。工具缺失或 socket 路径过长时也会直接启动。
+
+每轮任务结束时，常驻进程等待额度刷新的时间比直接启动更短。刷新较慢时，这一帧先显示旧额度，下次重绘再显示新额度。
 
 不同插件根目录和渲染环境各用一个私有 socket，保存在 `$XDG_CACHE_HOME/agy-hud/d`（默认 `~/.cache/agy-hud/d`）。常驻进程空闲 30 分钟或 bundle 变更后退出。运行 `node <插件根目录>/dist/agy-hud.js daemon stop` 可停止该缓存目录内所有能响应的常驻进程。下次重绘会重新启动，移除 `AGY_HUD_DAEMON=1` 即可禁用。
 

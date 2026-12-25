@@ -409,6 +409,48 @@ for (const shell of shells) {
     assert.equal(args, `${bundle} statusline`);
   });
 
+  for (const [name, dir, custom] of [["on PATH", "bin"], ["under ~/.bun", "home/.bun/bin"], ["under BUN_INSTALL", "custom/bin", "custom"]]) {
+    for (const daemon of ["", "1"]) {
+      test(`status-line.sh (${path.basename(shell)}) runs Bun ${name} without Node${daemon && ", daemon helpers missing"}`, { skip: process.platform === "win32" }, () => {
+        const box = sandbox();
+        const base = path.dirname(box.home);
+        writeFakeExecutable(path.join(base, dir), "bun", `echo "bun|$*"`);
+        const result = runHook(shell, box, {
+          AGY_HUD_RUNTIME: "bun", AGY_HUD_DAEMON: daemon, AGY_HUD_NO_SYSTEM_NODE: "1",
+          ...(custom ? { BUN_INSTALL: path.join(base, custom) } : {})
+        });
+        assert.equal(result.stderr, "");
+        assert.equal(result.status, 0);
+        assert.equal(result.stdout.trimEnd(), `bun|--config=${path.join(root, "bunfig.toml")} ${bundle} statusline`);
+      });
+    }
+  }
+
+  // The hook starts in the user's workspace, so a relative directory would name a program there.
+  test(`status-line.sh (${path.basename(shell)}) never runs a workspace Bun through a relative BUN_INSTALL`, { skip: process.platform === "win32" }, () => {
+    const box = sandbox();
+    const workspace = path.join(path.dirname(box.home), "workspace");
+    writeFakeExecutable(path.join(workspace, "tools/bin"), "bun", "echo workspace");
+    const run = () => spawnSync(shell, [hook], {
+      encoding: "utf8", input: "", cwd: workspace,
+      env: { HOME: box.home, PATH: box.bin, BUN_INSTALL: "tools", AGY_HUD_RUNTIME: "bun", AGY_HUD_NO_SYSTEM_NODE: "1" }
+    });
+    const missing = run();
+    assert.equal(missing.stdout, "");
+    assert.equal(missing.status, 127);
+    writeFakeExecutable(path.join(box.home, ".bun/bin"), "bun", "echo installed");
+    assert.equal(run().stdout, "installed\n");
+  });
+
+  test(`status-line.sh (${path.basename(shell)}) says so and exits 127 when the chosen Bun is not found`, { skip: process.platform === "win32" }, () => {
+    const box = sandbox();
+    fakeNode(box.bin, "path");
+    const result = runHook(shell, box, { AGY_HUD_RUNTIME: "bun", AGY_HUD_NO_SYSTEM_NODE: "1" });
+    assert.equal(result.status, 127);
+    assert.match(result.stderr, /^agy-hud: bun not found/);
+    assert.equal(result.stdout, "");
+  });
+
   // Real curl, startup and replay are exercised in daemonHook.test.ts.
 
   test(`status-line.sh (${path.basename(shell)}) with AGY_HUD_DAEMON=1 does not wait for stdin to close`, { skip: process.platform === "win32" }, async () => {

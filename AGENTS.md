@@ -360,11 +360,23 @@ that are easy to undo by accident:
 - Check the socket even during startup cooldown. A successful connect alone says nothing about a stopped server.
 - Bind a unique name before renaming. Node unlinks the original bind name on close. Check ownership
   before removing the published socket. Stop renderers only over their private sockets.
+- **It is for hosts that scan every program start, not a general speed option.** The PR #31 reporter measured
+  `0eea445` on macOS 14.6, M3 Pro, CLI 1.6.4 with Sangfor endpoint security (2026-12-25). Medians per redraw:
+  Node 551 ms, Bun 1.5.0 589 ms, a compiled Bun executable 297 ms (8 of 20 over 300 ms), warm renderer 30 ms.
+  With a redraw about every 450 ms, direct Node finished 2 of 15 and the renderer 27 of 27. So do not suggest
+  Bun alone as the fix. No scanned Linux host has been measured.
+- On an unscanned Apple silicon Mac (2026-12-25, load 8, 40 redraws, two rounds), CPU time per redraw was about
+  75 ms with direct Node, 37 ms with direct Bun, and 29 ms plus about 2 ms in the renderer with either runtime.
+  The renderer holds 45–70 MB between redraws; direct wiring holds nothing.
 
 ## Bun
 
-Bun is an opt-in runtime for the same bundle, wired straight to `dist/agy-hud.js`; the hooks start Node
-only. Rules that are easy to undo by accident:
+Bun is an opt-in runtime for the same bundle, wired straight to `dist/agy-hud.js`. `hooks/status-line.sh`
+starts it only with `AGY_HUD_RUNTIME=bun`, which exists for the resident renderer; `status-line.cmd` starts
+Node only. The runtime is part of the renderer key, so switching it never reuses the other one's renderer.
+Cold start, warm redraw, a non-ASCII workspace and `daemon stop` worked on macOS with Bun 1.0.36, 1.1.45,
+1.2.23, 1.3.3, 1.3.14, 1.4.0, 1.4.5 and 1.5.0 (2026-12-25).
+Rules that are easy to undo by accident:
 
 - **1.4+ is a recommendation, not a floor (Frank, 2026-12-01).** Do not reject an older Bun or call it
   unsupported, in doctor or the docs. On macOS, 1.0.36, 1.1.45, 1.2.23, 1.3.0, 1.3.2, 1.3.3, 1.3.4,

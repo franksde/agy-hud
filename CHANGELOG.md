@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added opt-in `AGY_HUD_DAEMON=1` for the macOS/Linux Node hook on hosts with slow Node startup (#31). The hook reuses a local renderer, falls back to direct Node after about 1.5 seconds and limits failed launches to once per minute. Update both hooks when upgrading. Use `agy-hud daemon stop` to stop responsive renderers in the active cache.
+- Added opt-in `AGY_HUD_DAEMON=1` for the macOS/Linux hook on hosts where a security scanner slows every program start (#31, by @SijiaCui). The hook reuses a local renderer, falls back to a direct start after about 1.5 seconds and limits failed launches to once per minute. Add `AGY_HUD_RUNTIME=bun` to run the renderer and the fallback on Bun, without Node. Update both hooks when upgrading. Use `agy-hud daemon stop` to stop responsive renderers in the active cache.
 
 ## 0.1.25 — 2026-12-24
 

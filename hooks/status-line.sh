@@ -188,6 +188,43 @@ ensure_node() {
   fi
 }
 
+# Bun's installer writes to ~/.bun/bin and adds it to PATH in the shell profile,
+# which the CLI may not have loaded. Shell builtins only, like the Node lookup.
+# Absolute paths only: a relative one would name a program in the workspace.
+bun_file() {
+  case $1 in
+    /*) [ -f "$1" ] && [ -x "$1" ] && printf '%s\n' "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+find_bun() {
+  bun_file "$(command -v bun 2>/dev/null || :)" && return 0
+  bun_file "${BUN_INSTALL:+$BUN_INSTALL/bin/bun}" && return 0
+  bun_file "${HOME:+$HOME/.bun/bin/bun}" && return 0
+  [ -z "${AGY_HUD_NO_SYSTEM_NODE:-}" ] || return 1
+  for fb_dir in "${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local /home/linuxbrew/.linuxbrew; do
+    [ -n "$fb_dir" ] && bun_file "$fb_dir/bin/bun" && return 0
+  done
+  return 1
+}
+
+# Sets HUD_BIN, and HUD_CONFIG for Bun: without --config, Bun would run the
+# preloads and read the .env of the workspace this hook starts in.
+select_runtime() {
+  HUD_CONFIG=
+  if [ "${AGY_HUD_RUNTIME:-}" = bun ]; then
+    if ! HUD_BIN=$(find_bun); then
+      echo "agy-hud: bun not found on PATH or in a known install directory" >&2
+      exit 127
+    fi
+    HUD_CONFIG=--config=$ROOT_DIR/bunfig.toml
+  else
+    ensure_node
+    HUD_BIN=node
+  fi
+}
+
 # Only the opt-in hook uses external tools. The server checks the entire key.
 # PATH varies per terminal and only affects how the quota refresh finds agy, so
 # it travels with each request instead of selecting another renderer.
@@ -200,7 +237,7 @@ dm_select() {
     case $dm_value in *'|'*) return 1 ;; esac
     dm_key=$dm_key$dm_value'|'
   done
-  for dm_value in "${TZ:-}" "${LANG:-}" "${LC_ALL:-}" "${LC_CTYPE:-}" "${LC_TIME:-}" "$dm_relative"; do
+  for dm_value in "${TZ:-}" "${LANG:-}" "${LC_ALL:-}" "${LC_CTYPE:-}" "${LC_TIME:-}" "$dm_relative" "$HUD_BIN"; do
     case $dm_value in *'|'*) return 1 ;; esac
     dm_key=$dm_key$dm_value'|'
   done
@@ -265,10 +302,10 @@ dm_start() {
     rmdir "$dm_lock" 2>/dev/null && mkdir "$dm_lock" 2>/dev/null || return 1
   fi
   if command -v setsid >/dev/null 2>&1; then
-    AGY_HUD_DAEMON_SOCKET=$DM_SOCK AGY_HUD_DAEMON_KEY=$dm_key setsid node "$ROOT_DIR/dist/agy-hud.js" daemon 3<&- </dev/null >/dev/null 2>&1 &
+    AGY_HUD_DAEMON_SOCKET=$DM_SOCK AGY_HUD_DAEMON_KEY=$dm_key setsid "$HUD_BIN" ${HUD_CONFIG:+"$HUD_CONFIG"} "$ROOT_DIR/dist/agy-hud.js" daemon 3<&- </dev/null >/dev/null 2>&1 &
   else
     # macOS /bin/sh supports job control without a tty. dash alone does not.
-    AGY_HUD_DAEMON_SOCKET=$DM_SOCK AGY_HUD_DAEMON_KEY=$dm_key /bin/sh -c 'trap "" HUP; set -m; node "$1" daemon &' sh "$ROOT_DIR/dist/agy-hud.js" 3<&- </dev/null >/dev/null 2>&1
+    AGY_HUD_DAEMON_SOCKET=$DM_SOCK AGY_HUD_DAEMON_KEY=$dm_key /bin/sh -c 'trap "" HUP; set -m; "$@" daemon &' sh "$HUD_BIN" ${HUD_CONFIG:+"$HUD_CONFIG"} "$ROOT_DIR/dist/agy-hud.js" 3<&- </dev/null >/dev/null 2>&1
   fi
   while [ "$dm_expired" = 0 ]; do
     if [ -S "$DM_SOCK" ] && [ ! -d "$dm_lock" ]; then
@@ -353,14 +390,14 @@ dm_render() {
   exec 3<&-
   dm_cleanup
   trap - EXIT HUP INT TERM USR1
-  exec node "$ROOT_DIR/dist/agy-hud.js" statusline
+  exec "$HUD_BIN" ${HUD_CONFIG:+"$HUD_CONFIG"} "$ROOT_DIR/dist/agy-hud.js" statusline
 }
 
-ensure_node
+select_runtime
 if [ "${AGY_HUD_DAEMON:-}" = 1 ] && [ -z "${AGY_HUD_TITLE:-}${AGY_HUD_GIT_BRANCH:-}" ]; then
   DM_CURL=$(command -v curl 2>/dev/null || { [ -z "${AGY_HUD_NO_SYSTEM_CURL:-}" ] && [ -x /usr/bin/curl ] && printf /usr/bin/curl; } || :)
   if [ -n "$DM_CURL" ]; then
     dm_render || :
   fi
 fi
-exec node "$ROOT_DIR/dist/agy-hud.js" statusline
+exec "$HUD_BIN" ${HUD_CONFIG:+"$HUD_CONFIG"} "$ROOT_DIR/dist/agy-hud.js" statusline

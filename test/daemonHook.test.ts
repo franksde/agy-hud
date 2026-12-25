@@ -324,6 +324,31 @@ if (process.argv[2] === "quota") {
         assert.ok(warm.ms < 800);
         assert.equal(box.pids().length, 1);
       }),
+      t.test("Bun gets its own renderer and also runs the direct path", async t => {
+        const box = fixture(t, shell);
+        // CI has no Bun: this stand-in checks the config argument and runs the bundle with Node.
+        writeFakeExecutable(path.join(box.home, ".bun/bin"), "bun", `
+[ "$1" = "--config=${path.resolve("bunfig.toml")}" ] || exit 9
+echo "$3 $$ bun" >> "${box.home}/starts"
+shift
+exec "${process.execPath}" "$@"`);
+        const kinds = () => box.starts().map(line => line.replace(/ \d+/, ""));
+        const env = { AGY_HUD_RUNTIME: "bun", BUN_INSTALL: "" };
+        assert.match((await box.run(payload, env)).output, /Fixture/);
+        await until(() => box.sockets().length === 1);
+        const cold = kinds();
+        assert.equal(cold[0], "daemon bun");
+        assert.ok(cold.every(kind => kind.endsWith(" bun")), "Node must not start: " + cold.join(", "));
+        assert.match((await box.run(payload, env)).output, /Fixture/);
+        assert.deepEqual(kinds(), cold);
+        // A per-session override skips the renderer and stays on Bun.
+        assert.match((await box.run(payload, { ...env, AGY_HUD_TITLE: "own" })).output, /Fixture/);
+        assert.deepEqual(kinds(), [...cold, "statusline bun"]);
+        // Switching the runtime must not keep using the other runtime's renderer.
+        await box.run();
+        await until(() => box.sockets().length === 2);
+        assert.ok(kinds().includes("daemon"));
+      }),
       t.test("different configs and stop all", async t => {
         const box = fixture(t, shell);
         const file = box.home + "/config";
