@@ -12,6 +12,7 @@ export interface DaemonOptions {
   idleMs?: number;
   maxBytes?: number;
   bundlePath?: string;
+  environmentKey?: string;
 }
 
 export interface DaemonHandle {
@@ -29,13 +30,18 @@ export function daemonSocketPath(
   if (!quotaCachePath) return "";
   const base = env.XDG_CACHE_HOME && path.isAbsolute(env.XDG_CACHE_HOME)
     ? env.XDG_CACHE_HOME : path.join(env.HOME ?? "", ".cache");
-  const paths = [env.HOME, env.XDG_CONFIG_HOME, env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR];
-  const relative = paths.some(value => value && !path.isAbsolute(value));
-  const key = [path.dirname(__dirname), env.HOME, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME,
-    env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR, env.TZ, env.LANG,
-    env.LC_ALL, env.LC_CTYPE, env.LC_TIME, relative ? env.PWD : "", ""].join("\0");
-  const id = createHash("sha256").update(key).digest("hex").slice(0, 16);
+  const id = createHash("sha256").update(daemonEnvironmentKey(env)).digest("hex").slice(0, 16);
   return path.join(base, "agy-hud", "d", id + ".sock");
+}
+
+// Manual starts publish the same lookup key as the hook. A checksum is only a
+// filename hint. Verify the full key on every request before rendering.
+export function daemonEnvironmentKey(env: NodeJS.ProcessEnv): string {
+  const paths = [path.dirname(__dirname), env.HOME, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME,
+    env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR];
+  const relative = paths.some(value => value && !path.isAbsolute(value));
+  return [...paths, env.TZ, env.LANG, env.LC_ALL, env.LC_CTYPE, env.LC_TIME,
+    relative ? env.PWD : "", ""].join("|");
 }
 
 function control(socketPath: string, action: "health" | "stop"): Promise<boolean> {
@@ -76,7 +82,7 @@ export async function stopDaemons(cachePath: string): Promise<void> {
   if (!fs.existsSync(dir)) return;
   if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
   const sockets = explicit ? [socket] : fs.readdirSync(dir)
-    .filter(name => /^(?:statusline|[a-f0-9]{16})\.sock$/.test(name))
+    .filter(name => /^(?:[0-9]{1,10}|[a-f0-9]{16})\.sock$/.test(name))
     .map(name => path.join(dir, name));
   const results = await Promise.all(sockets.map(async file => {
     const info = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -148,7 +154,12 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     if (idleTimer) clearTimeout(idleTimer);
     clearInterval(monitor);
     // Node automatically unlinks its original listen path, hence the unique bind name.
-    try { if (ownsSocket()) fs.unlinkSync(socketPath); } catch { /* stale socket on next start */ }
+    try {
+      if (ownsSocket()) {
+        if (opts.environmentKey) fs.rmSync(socketPath + ".key", { force: true });
+        fs.unlinkSync(socketPath);
+      }
+    } catch { /* stale socket on next start */ }
     server.close(() => resolveClosed());
     server.closeIdleConnections?.();
     return closed;
@@ -173,6 +184,11 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     bumpIdle();
     if (req.url !== "/statusline") { res.statusCode = 404; res.end(); return; }
     if (req.method !== "POST") { res.statusCode = 405; res.end(); return; }
+    const key = req.headers["x-agy-hud-key"];
+    if (typeof key === "string" && Buffer.from(key, "latin1").toString("utf8") !== opts.environmentKey) {
+      res.writeHead(409).end();
+      return;
+    }
 
     const cwdHeader = typeof req.headers["x-agy-hud-cwd"] === "string"
       ? Buffer.from(req.headers["x-agy-hud-cwd"], "latin1").toString("utf8").trim() || undefined
@@ -181,6 +197,9 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
     readBody(req, limit)
       .then(async (raw) => {
         if (raw === null) { res.statusCode = 413; res.end(); return; }
+        if (key) {
+          try { JSON.parse(raw); } catch { res.writeHead(422).end(); return; }
+        }
         const out = await opts.renderRequest(raw, cwdHeader);
         res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
         res.end(out);
@@ -206,6 +225,10 @@ export async function startStatuslineDaemon(opts: DaemonOptions): Promise<Daemon
       return null;
     }
     fs.renameSync(temporary, socketPath);
+    if (opts.environmentKey) {
+      fs.writeFileSync(temporary + ".key", opts.environmentKey + "\n", { mode: 0o600, flag: "wx" });
+      fs.renameSync(temporary + ".key", socketPath + ".key");
+    }
     try { fs.rmdirSync(socketPath + ".start"); } catch { /* manual start */ }
   } catch (error) {
     server.close();

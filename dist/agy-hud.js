@@ -332,16 +332,22 @@ function daemonSocketPath(quotaCachePath, env = process.env) {
   if (explicit) return explicit;
   if (!quotaCachePath) return "";
   const base = env.XDG_CACHE_HOME && import_node_path.default.isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : import_node_path.default.join(env.HOME ?? "", ".cache");
-  const paths = [env.HOME, env.XDG_CONFIG_HOME, env.AGY_HUD_CONFIG, env.AGY_HUD_QUOTA_CACHE, env.AGY_HUD_TITLES_DIR];
-  const relative = paths.some((value) => value && !import_node_path.default.isAbsolute(value));
-  const key = [
+  const id = (0, import_node_crypto.createHash)("sha256").update(daemonEnvironmentKey(env)).digest("hex").slice(0, 16);
+  return import_node_path.default.join(base, "agy-hud", "d", id + ".sock");
+}
+function daemonEnvironmentKey(env) {
+  const paths = [
     import_node_path.default.dirname(__dirname),
     env.HOME,
     env.XDG_CONFIG_HOME,
     env.XDG_CACHE_HOME,
     env.AGY_HUD_CONFIG,
     env.AGY_HUD_QUOTA_CACHE,
-    env.AGY_HUD_TITLES_DIR,
+    env.AGY_HUD_TITLES_DIR
+  ];
+  const relative = paths.some((value) => value && !import_node_path.default.isAbsolute(value));
+  return [
+    ...paths,
     env.TZ,
     env.LANG,
     env.LC_ALL,
@@ -349,9 +355,7 @@ function daemonSocketPath(quotaCachePath, env = process.env) {
     env.LC_TIME,
     relative ? env.PWD : "",
     ""
-  ].join("\0");
-  const id = (0, import_node_crypto.createHash)("sha256").update(key).digest("hex").slice(0, 16);
-  return import_node_path.default.join(base, "agy-hud", "d", id + ".sock");
+  ].join("|");
 }
 function control(socketPath, action) {
   return new Promise((resolve) => {
@@ -391,7 +395,7 @@ async function stopDaemons(cachePath) {
   const dir = import_node_path.default.dirname(socket);
   if (!import_node_fs2.default.existsSync(dir)) return;
   if (!privateDirectory(dir)) throw new Error("Expected a private daemon directory");
-  const sockets = explicit ? [socket] : import_node_fs2.default.readdirSync(dir).filter((name) => /^(?:statusline|[a-f0-9]{16})\.sock$/.test(name)).map((name) => import_node_path.default.join(dir, name));
+  const sockets = explicit ? [socket] : import_node_fs2.default.readdirSync(dir).filter((name) => /^(?:[0-9]{1,10}|[a-f0-9]{16})\.sock$/.test(name)).map((name) => import_node_path.default.join(dir, name));
   const results = await Promise.all(sockets.map(async (file) => {
     const info = import_node_fs2.default.lstatSync(file, { throwIfNoEntry: false });
     if (!info?.isSocket() || info.uid !== process.getuid?.()) return true;
@@ -461,7 +465,10 @@ async function startStatuslineDaemon(opts) {
     if (idleTimer) clearTimeout(idleTimer);
     clearInterval(monitor);
     try {
-      if (ownsSocket()) import_node_fs2.default.unlinkSync(socketPath);
+      if (ownsSocket()) {
+        if (opts.environmentKey) import_node_fs2.default.rmSync(socketPath + ".key", { force: true });
+        import_node_fs2.default.unlinkSync(socketPath);
+      }
     } catch {
     }
     server.close(() => resolveClosed());
@@ -496,12 +503,25 @@ async function startStatuslineDaemon(opts) {
       res.end();
       return;
     }
+    const key = req.headers["x-agy-hud-key"];
+    if (typeof key === "string" && Buffer.from(key, "latin1").toString("utf8") !== opts.environmentKey) {
+      res.writeHead(409).end();
+      return;
+    }
     const cwdHeader = typeof req.headers["x-agy-hud-cwd"] === "string" ? Buffer.from(req.headers["x-agy-hud-cwd"], "latin1").toString("utf8").trim() || void 0 : void 0;
     readBody(req, limit).then(async (raw) => {
       if (raw === null) {
         res.statusCode = 413;
         res.end();
         return;
+      }
+      if (key) {
+        try {
+          JSON.parse(raw);
+        } catch {
+          res.writeHead(422).end();
+          return;
+        }
       }
       const out = await opts.renderRequest(raw, cwdHeader);
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -529,6 +549,10 @@ async function startStatuslineDaemon(opts) {
       return null;
     }
     import_node_fs2.default.renameSync(temporary, socketPath);
+    if (opts.environmentKey) {
+      import_node_fs2.default.writeFileSync(temporary + ".key", opts.environmentKey + "\n", { mode: 384, flag: "wx" });
+      import_node_fs2.default.renameSync(temporary + ".key", socketPath + ".key");
+    }
     try {
       import_node_fs2.default.rmdirSync(socketPath + ".start");
     } catch {
@@ -2606,6 +2630,7 @@ function collectDoctorReport(deps) {
     statuslineCommand: statusline.command,
     statuslineEnabled: statusline.enabled,
     statuslineWired: statusline.wired,
+    daemonMissing: deps.platform !== "win32" && (deps.env.AGY_HUD_DAEMON === "1" || statusline.command?.includes("AGY_HUD_DAEMON=1")) ? deps.daemonMissing?.() : void 0,
     configPath: config.path,
     suggestedConfigPath: suggested,
     userConfigPath: homeConfigPath(deps),
@@ -2845,6 +2870,7 @@ function formatDoctorReport(report) {
     row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
   }
   rows("statusline", statuslineLines(report, short, sep));
+  if (report.daemonMissing?.length) rows("daemon", ["missing: " + report.daemonMissing.join(", ")]);
   rows("installed", installedLines(report, short));
   rows("config", [
     report.configPath ? `${short(report.configPath)} (show_icons: ${report.showIcons})` : `none found, using defaults (show_icons: ${report.showIcons})`,
@@ -3238,7 +3264,21 @@ function doctorDepsFromEnv() {
       }
     },
     fcList,
-    pluginList: agyPluginList
+    pluginList: agyPluginList,
+    daemonMissing: () => {
+      const dirs = (process.env.PATH ?? "").split(import_node_path8.default.delimiter);
+      return ["dd", "sleep", "rm", "mkdir", "rmdir", "stat", "date", "awk", "cksum", "curl"].filter((name) => {
+        const search = name === "curl" ? [...dirs, "/usr/bin"] : dirs;
+        return !search.some((dir) => {
+          try {
+            import_node_fs9.default.accessSync(import_node_path8.default.join(dir, name), import_node_fs9.default.constants.X_OK);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+      });
+    }
   };
 }
 async function runCli(args, deps = {}) {
@@ -3311,6 +3351,7 @@ async function runCli(args, deps = {}) {
       }
       const handle = await startStatuslineDaemon({
         socketPath: daemonSocketPath(quotaCacheWritePath()),
+        environmentKey: process.env.AGY_HUD_DAEMON_KEY ?? daemonEnvironmentKey(process.env),
         idleMs: deps.daemonIdleMs,
         bundlePath: __filename,
         renderRequest: async (raw, cwd) => {

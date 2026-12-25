@@ -255,7 +255,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 
 ### Node 启动慢导致状态栏被 `signal: killed` 终止（macOS / Linux）
 
-若终端实时扫描导致每次重绘启动 Node 耗时数秒，可[切换到 Bun](#选择运行时)，或在 macOS/Linux 的 Node hook 中开启常驻模式。需要支持 Unix socket 的 curl、OpenSSL、`timeout`、`date +%s%N` 和常用 shell 工具。
+若终端实时扫描导致每次重绘启动 Node 耗时数秒，可[切换到 Bun](#选择运行时)，或在 macOS/Linux 的 Node hook 中开启常驻模式。需要支持 Unix socket 的 curl 和常用 shell 工具。可运行 `doctor` 检查缺少的命令。
 
 ```text
 /statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh

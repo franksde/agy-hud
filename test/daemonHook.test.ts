@@ -45,7 +45,9 @@ exec "${process.execPath}" "$@"`);
       try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
     }
     await until(() => !pids().some(alive));
+    const leftovers = fs.readdirSync(dir).filter(name => name.startsWith(".input."));
     fs.rmSync(home, { recursive: true, force: true });
+    assert.deepEqual(leftovers, []);
   });
   async function run(input = payload, extra = {}, open = false, split = false, timeout = 2500) {
     const start = performance.now();
@@ -81,6 +83,42 @@ exec "${process.execPath}" "$@"`);
 for (const shell of ["/bin/sh", "/bin/dash"].filter(file => fs.existsSync(file))) {
   test(shell + " resident hook", { concurrency: true }, async t => {
     await Promise.all([
+      t.test("warm hook uses at most four programs without timeout, nanosecond date or openssl", async t => {
+        const box = fixture(t, shell);
+        const log = box.home + "/tools";
+        const tools = ["curl", "dd", "sleep", "stat", "mkdir", "rmdir", "rm", "cksum", "awk", "setsid"];
+        for (const name of tools) {
+          const exe = ["/usr/bin/", "/bin/"].map(dir => dir + name).find(file => fs.existsSync(file));
+          if (exe) writeFakeExecutable(box.home, name, `echo ${name} >> "${log}"\nexec "${exe}" "$@"`);
+        }
+        writeFakeExecutable(box.home, "date", `echo date >> "${log}"\necho 1798202303N`);
+        const extra = { PATH: box.home };
+        assert.match((await box.run(payload, extra)).output, /Fixture/);
+        assert.equal(box.pids().length, 1);
+        fs.writeFileSync(log, "");
+        assert.match((await box.run(payload, extra)).output, /Fixture/);
+        const programs = fs.readFileSync(log, "utf8").trim().split("\n");
+        assert.ok(programs.includes("curl") && programs.length <= 4, programs.join(" "));
+        assert.equal(box.starts().length, 1);
+      }),
+      t.test("doctor reports absent daemon prerequisites", t => {
+        const box = fixture(t, shell);
+        const result = spawnSync(process.execPath, [bundle, "doctor"], {
+          env: { ...box.env, PATH: box.home }, encoding: "utf8"
+        });
+        assert.match(result.stdout, /daemon.*dd/i);
+      }),
+      t.test("a checksum collision cannot render with another environment", async t => {
+        const box = fixture(t, shell);
+        writeFakeExecutable(box.home, "cksum", "echo '123 456'");
+        const file = box.home + "/config";
+        fs.writeFileSync(file, '{"show_model":false}');
+        assert.match((await box.run()).output, /Fixture/);
+        const other = await box.run(payload, { AGY_HUD_CONFIG: file });
+        assert.doesNotMatch(other.output, /Fixture/);
+        assert.match((await box.run()).output, /Fixture/);
+        assert.equal(box.pids().length, 1);
+      }),
       ...["open", "newline", "split", "empty"].map(kind => t.test(kind, async t => {
         const box = fixture(t, shell);
         const input = kind === "empty" ? "" : payload + (kind === "newline" ? "\n" : "");

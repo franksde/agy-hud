@@ -33,6 +33,7 @@ export interface DoctorDeps {
   // stdout of `agy plugin list --json` (Antigravity CLI 1.3.4+). `null` means the command failed or
   // is unavailable, which is reported as unknown rather than as a plugin that is not installed.
   pluginList?: () => string | null;
+  daemonMissing?: () => string[];
 }
 
 export interface InstalledPlugin {
@@ -51,6 +52,7 @@ export interface DoctorReport {
   statuslineCommand: string | null;
   statuslineEnabled: boolean;
   statuslineWired: boolean;
+  daemonMissing?: string[];
   configPath: string | null;
   suggestedConfigPath: string;
   userConfigPath: string;
@@ -91,6 +93,8 @@ export function collectDoctorReport(deps: DoctorDeps): DoctorReport {
     statuslineCommand: statusline.command,
     statuslineEnabled: statusline.enabled,
     statuslineWired: statusline.wired,
+    daemonMissing: deps.platform !== "win32" && (deps.env.AGY_HUD_DAEMON === "1" ||
+      statusline.command?.includes("AGY_HUD_DAEMON=1")) ? deps.daemonMissing?.() : undefined,
     configPath: config.path,
     suggestedConfigPath: suggested,
     userConfigPath: homeConfigPath(deps),
@@ -387,6 +391,7 @@ export function formatDoctorReport(report: DoctorReport): string {
     row("node", `${report.nodeVersion}${report.nodeOk ? "" : "   too old, 18+ required"}`);
   }
   rows("statusline", statuslineLines(report, short, sep));
+  if (report.daemonMissing?.length) rows("daemon", ["missing: " + report.daemonMissing.join(", ")]);
   rows("installed", installedLines(report, short));
   rows("config", [
     report.configPath

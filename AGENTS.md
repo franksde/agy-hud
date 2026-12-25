@@ -347,7 +347,7 @@ that are easy to undo by accident:
 
 - Only the opt-in Unix hook may use external helpers. Bound stdin and all retries together.
   Keep the payload for fallback even when the CLI leaves stdin open. Test sh and dash without a tty.
-- Keep the fingerprint in the hook and `daemonSocketPath` in sync. Check the socket even during
+- Keep the key in the hook and `daemonEnvironmentKey` in sync. Check the socket even during
   startup cooldown. A successful connect alone says nothing about a stopped server.
 - Bind a unique name before renaming. Node unlinks the original bind name on close. Check ownership
   before removing the published socket. Stop renderers only over their private sockets.

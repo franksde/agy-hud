@@ -188,56 +188,64 @@ ensure_node() {
   fi
 }
 
-# Only the opt-in path needs external tools. Unsupported clocks fall back before reading.
-dm_clock() {
-  dm_ns=$(date +%s%N 2>/dev/null) || return 1
-  case $dm_ns in ''|*[!0-9]*) return 1 ;; esac
-  DM_NOW=$((dm_ns / 1000000))
+# Only the opt-in hook uses external tools. PATH varies per terminal and only
+# affects how the quota refresh finds agy. The server checks the entire key.
+dm_select() {
+  for dm_tool in dd sleep rm mkdir rmdir stat date awk cksum; do
+    command -v "$dm_tool" >/dev/null 2>&1 || return 1
+  done
+  case ${XDG_CACHE_HOME:-} in
+    /*) dm_dir=$XDG_CACHE_HOME/agy-hud/d ;;
+    *) dm_dir=${HOME:-}/.cache/agy-hud/d ;;
+  esac
+  dm_key=
+  dm_relative=
+  for dm_value in "$ROOT_DIR" "${HOME:-}" "${XDG_CONFIG_HOME:-}" "${XDG_CACHE_HOME:-}" \
+    "${AGY_HUD_CONFIG:-}" "${AGY_HUD_QUOTA_CACHE:-}" "${AGY_HUD_TITLES_DIR:-}"; do
+    case $dm_value in ''|/*) ;; *) dm_relative=$PWD ;; esac
+    case $dm_value in *'|'*) return 1 ;; esac
+    dm_key=$dm_key$dm_value'|'
+  done
+  for dm_value in "${TZ:-}" "${LANG:-}" "${LC_ALL:-}" "${LC_CTYPE:-}" "${LC_TIME:-}" "$dm_relative"; do
+    case $dm_value in *'|'*) return 1 ;; esac
+    dm_key=$dm_key$dm_value'|'
+  done
+  case $dm_key$PWD in *[[:cntrl:]]*) return 1 ;; esac
+  [ -d "$dm_dir" ] || mkdir -p -m 700 "$dm_dir" 2>/dev/null || return 1
+  for dm_file in "$dm_dir"/*.sock.key; do
+    [ -f "$dm_file" ] || continue
+    if IFS= read -r dm_saved 2>/dev/null <"$dm_file" && [ "$dm_saved" = "$dm_key" ]; then
+      DM_SOCK=${dm_file%.key}
+      return 0
+    fi
+  done
+  dm_id=$(printf %s "$dm_key" | cksum) || return 1
+  DM_SOCK=$dm_dir/${dm_id%% *}.sock
+  LC_ALL=C dm_short_path "$DM_SOCK"
 }
 
-dm_fits() {
-  [ "${#1}" -le "$2" ]
+dm_short_path() {
+  [ "${#1}" -le 103 ]
 }
 
-dm_read() {
-  # Preserve trailing newlines across command substitution with a sentinel.
-  dm_left=$((DM_INPUT_END - DM_NOW))
-  [ "$dm_left" -gt 0 ] || return 1
-  dm_limit=1
-  if [ "$dm_left" -lt 1000 ]; then dm_limit=$(printf '0.%03d' "$dm_left"); fi
-  dm_chunk=$(timeout "$dm_limit" dd bs=262145 count=1 2>/dev/null; printf .)
-  [ "$dm_chunk" != . ] || return 1
-  DM_BODY=$DM_BODY${dm_chunk%.}
-}
-
-dm_complete() {
-  # Count braces outside strings before spending any of the deadline on curl.
-  printf '%s' "$DM_BODY" | LC_ALL=C awk '
-    { gsub(/\\./, ""); gsub(/"[^"]*"/, "");
-      if (index($0, "\"")) exit 1
-      opened += gsub(/{/, "")
-      closed += gsub(/}/, "")
-    }
-    END { if (!opened || opened != closed) exit 1 }
-  '
+dm_cleanup() {
+  kill "$dm_timer" 2>/dev/null || :
+  wait "$dm_timer" 2>/dev/null || :
+  if [ -n "$dm_reader" ]; then
+    kill "$dm_reader" 2>/dev/null || :
+    wait "$dm_reader" 2>/dev/null || :
+  fi
+  rm -f "$dm_body"
 }
 
 dm_query() {
-  dm_clock || return 1
-  dm_left=$((DM_END - DM_NOW))
-  [ "$dm_left" -gt 10 ] || return 1
-  [ "$dm_left" -le 950 ] || dm_left=950
-  # During a failed replacement, probe briefly so a recovered server can still win.
-  if [ -d "$DM_SOCK.start" ] && [ "$dm_left" -gt 100 ]; then dm_left=100; fi
-  case $dm_left in
-    ??) dm_timeout=0.0$dm_left ;;
-    *) dm_timeout=0.$dm_left ;;
-  esac
-  if dm_reply=$(printf '%s' "$DM_BODY" | "$DM_CURL" -q -s --noproxy '*' --max-time "$dm_timeout" \
-      --unix-socket "$DM_SOCK" -H "X-Agy-Hud-Cwd: $PWD" \
-      --data-binary @- -w '%{http_code}' http://localhost/statusline); then
+  # At most one 400 ms request after the one-second input/startup timer.
+  if dm_reply=$("$DM_CURL" -q -s --noproxy '*' --max-time 0.4 --unix-socket "$DM_SOCK" \
+    -H "X-Agy-Hud-Cwd: $PWD" -H "X-Agy-Hud-Key: $dm_key" \
+    --data-binary "@$dm_body" -w '%{http_code}' http://localhost/statusline); then
     case $dm_reply in
       *200) printf '%s' "${dm_reply%200}"; exit 0 ;;
+      *422) return 2 ;;
       *) return 1 ;;
     esac
   else
@@ -247,22 +255,23 @@ dm_query() {
 }
 
 dm_start() {
-  # mkdir elects one launcher. A slow start can still serve the very next redraw.
   dm_lock=$DM_SOCK.start
   if ! mkdir "$dm_lock" 2>/dev/null; then
     dm_stamp=$(stat -c %Y "$dm_lock" 2>/dev/null || stat -f %m "$dm_lock" 2>/dev/null) || return 1
-    dm_age=$((DM_NOW / 1000 - dm_stamp))
+    dm_now=$(date +%s) || return 1
+    case $dm_now$dm_stamp in *[!0-9]*) return 1 ;; esac
+    dm_age=$((dm_now - dm_stamp))
     [ "$dm_age" -lt 0 ] || [ "$dm_age" -ge 60 ] || return 1
     rmdir "$dm_lock" 2>/dev/null && mkdir "$dm_lock" 2>/dev/null || return 1
   fi
-  export AGY_HUD_DAEMON_SOCKET="$DM_SOCK"
+  export AGY_HUD_DAEMON_SOCKET="$DM_SOCK" AGY_HUD_DAEMON_KEY="$dm_key"
   if command -v setsid >/dev/null 2>&1; then
-    setsid node "$ROOT_DIR/dist/agy-hud.js" daemon </dev/null >/dev/null 2>&1 &
+    setsid node "$ROOT_DIR/dist/agy-hud.js" daemon 3<&- </dev/null >/dev/null 2>&1 &
   else
     # macOS /bin/sh supports job control without a tty. dash alone does not.
-    /bin/sh -c 'trap "" HUP; set -m; node "$1" daemon &' sh "$ROOT_DIR/dist/agy-hud.js" </dev/null >/dev/null 2>&1
+    /bin/sh -c 'trap "" HUP; set -m; node "$1" daemon &' sh "$ROOT_DIR/dist/agy-hud.js" 3<&- </dev/null >/dev/null 2>&1
   fi
-  while dm_clock && [ "$DM_NOW" -lt "$DM_END" ]; do
+  while [ "$dm_expired" = 0 ]; do
     if [ -S "$DM_SOCK" ] && [ ! -d "$dm_lock" ]; then
       dm_query
       return
@@ -271,45 +280,62 @@ dm_start() {
   done
 }
 
+dm_complete() {
+  LC_ALL=C awk '
+    { size += length($0) + 1
+      gsub(/\\./, ""); gsub(/"[^"]*"/, "");
+      if (index($0, "\"")) exit 1
+      opened += gsub(/{/, "")
+      closed += gsub(/}/, "")
+    }
+    END { if (!opened || opened != closed) exit 1; if (size > 262145) exit 2 }
+  ' "$dm_body"
+}
+
 dm_render() {
-  dm_clock || return 1
-  DM_END=$((DM_NOW + 1450))
-  DM_INPUT_END=$((DM_NOW + 1000))
-  for dm_tool in dd awk mkdir timeout rmdir sleep stat openssl; do
-    command -v "$dm_tool" >/dev/null 2>&1 || return 1
-  done
-  case $PWD in *'
-'*) return 1 ;; esac
-  case ${XDG_CACHE_HOME:-} in
-    /*) dm_dir=$XDG_CACHE_HOME/agy-hud/d ;;
-    *) dm_dir=${HOME:-}/.cache/agy-hud/d ;;
-  esac
-  # PATH varies per terminal and only affects how the refresh finds agy.
-  dm_relative=
-  for dm_value in "${HOME:-}" "${XDG_CONFIG_HOME:-}" "${AGY_HUD_CONFIG:-}" "${AGY_HUD_QUOTA_CACHE:-}" "${AGY_HUD_TITLES_DIR:-}"; do
-    case $dm_value in ''|/*) ;; *) dm_relative=$PWD ;; esac
-  done
-  dm_key=$(printf '%s\0' "$ROOT_DIR" "${HOME:-}" "${XDG_CONFIG_HOME:-}" "${XDG_CACHE_HOME:-}" \
-    "${AGY_HUD_CONFIG:-}" "${AGY_HUD_QUOTA_CACHE:-}" "${AGY_HUD_TITLES_DIR:-}" \
-    "${TZ:-}" "${LANG:-}" "${LC_ALL:-}" "${LC_CTYPE:-}" "${LC_TIME:-}" "$dm_relative" |
-    openssl dgst -sha256 2>/dev/null) || return 1
-  dm_key=${dm_key##* }
-  [ "${#dm_key}" = 64 ] || return 1
-  dm_id=${dm_key%"${dm_key#????????????????}"}
-  DM_SOCK=$dm_dir/$dm_id.sock
-  LC_ALL=C dm_fits "$DM_SOCK" 103 || return 1
-  [ -d "$dm_dir" ] || mkdir -p -m 700 "$dm_dir" 2>/dev/null || return 1
-  DM_BODY=
-  while dm_read; do
+  dm_select || return 1
+  dm_body=$dm_dir/.input.$$
+  (umask 077; set -C; : >"$dm_body") 2>/dev/null || return 1
+  dm_reader=
+  dm_expired=0
+  trap 'dm_expired=1' USR1
+  # The timer interrupts wait even when the writer never supplies the first byte.
+  (sleep 1; [ -f "$dm_body" ] && kill -USR1 "$$") </dev/null >/dev/null 2>&1 &
+  dm_timer=$!
+  trap dm_cleanup EXIT
+  trap 'exit 1' HUP INT TERM
+  exec 3<&0
+  dm_status=0
+  dm_try=1
+  dm_previous=0
+  while [ "$dm_expired" = 0 ]; do
+    dd bs=262145 count=1 <&3 >>"$dm_body" 2>/dev/null &
+    dm_reader=$!
+    [ "$dm_expired" = 0 ] || break
+    if ! wait "$dm_reader"; then break; fi
+    dm_reader=
+    [ -s "$dm_body" ] || break
+    if [ "$dm_try" = 1 ] && [ -S "$DM_SOCK" ]; then
+      dm_status=0
+      dm_query || dm_status=$?
+      if [ "$dm_status" = 2 ]; then dm_status=0; else dm_try=0; fi
+    fi
     if dm_complete; then
-      LC_ALL=C dm_fits "$DM_BODY" 262144 || break
-      if [ ! -S "$DM_SOCK" ] || dm_query; then dm_start || :; fi
+      if [ "$dm_status" = 0 ]; then dm_start || :; fi
+      break
+    elif [ "$?" = 2 ]; then
       break
     fi
-    dm_clock || break
+    # EOF on malformed JSON must not spin up dd and curl until the deadline.
+    dm_size=$(stat -c %s "$dm_body" 2>/dev/null || stat -f %z "$dm_body") || break
+    [ "$dm_size" != "$dm_previous" ] || break
+    dm_previous=$dm_size
   done
-  printf '%s' "$DM_BODY" | node "$ROOT_DIR/dist/agy-hud.js" statusline
-  exit $?
+  exec 0<"$dm_body"
+  exec 3<&-
+  dm_cleanup
+  trap - EXIT HUP INT TERM USR1
+  exec node "$ROOT_DIR/dist/agy-hud.js" statusline
 }
 
 ensure_node

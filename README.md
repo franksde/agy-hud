@@ -255,7 +255,7 @@ Output of `agy-hud` with `exit 0` means the hook found Node. Output of `agy-hud:
 
 ### Status line killed with `signal: killed` on slow Node startups (macOS / Linux)
 
-If endpoint scanning makes starting Node take seconds per redraw, you can [switch to Bun](#choose-a-runtime) or enable the resident renderer in the macOS/Linux Node hook. It needs curl with Unix sockets, OpenSSL, `timeout`, `date +%s%N` and standard shell utilities.
+If endpoint scanning makes starting Node take seconds per redraw, you can [switch to Bun](#choose-a-runtime) or enable the resident renderer in the macOS/Linux Node hook. It needs curl with Unix sockets and standard shell utilities. Run `doctor` to check for missing commands.
 
 ```text
 /statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh

@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { defaultConfig, loadFromPaths, parseJsonc, Config } from "./config";
-import { daemonSocketPath, startStatuslineDaemon, stopDaemons } from "./daemon";
+import { daemonEnvironmentKey, daemonSocketPath, startStatuslineDaemon, stopDaemons } from "./daemon";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchModel } from "./quota";
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
@@ -394,7 +394,19 @@ export function doctorDepsFromEnv(): DoctorDeps {
       }
     },
     fcList,
-    pluginList: agyPluginList
+    pluginList: agyPluginList,
+    daemonMissing: () => {
+      const dirs = (process.env.PATH ?? "").split(path.delimiter);
+      return ["dd", "sleep", "rm", "mkdir", "rmdir", "stat", "date", "awk", "cksum", "curl"].filter(name => {
+        const search = name === "curl" ? [...dirs, "/usr/bin"] : dirs;
+        return !search.some(dir => {
+          try {
+            fs.accessSync(path.join(dir, name), fs.constants.X_OK);
+            return true;
+          } catch { return false; }
+        });
+      });
+    }
   };
 }
 
@@ -475,6 +487,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
       }
       const handle = await startStatuslineDaemon({
         socketPath: daemonSocketPath(quotaCacheWritePath()),
+        environmentKey: process.env.AGY_HUD_DAEMON_KEY ?? daemonEnvironmentKey(process.env),
         idleMs: deps.daemonIdleMs,
         bundlePath: __filename,
         renderRequest: async (raw, cwd) => {
