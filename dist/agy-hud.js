@@ -3147,7 +3147,8 @@ function gitBranchFromPayload(payload, cwd) {
     payload.workspace?.project_dir ?? ""
   ];
   for (const raw of paths) {
-    const candidate = cwd && typeof raw === "string" && raw.trim() !== "" ? import_node_path8.default.resolve(cwd, raw) : raw;
+    const relative = cwd !== void 0 && typeof raw === "string" && raw.trim() !== "" && !import_node_path8.default.isAbsolute(raw.trim());
+    const candidate = !relative ? raw : cwd ? import_node_path8.default.resolve(cwd, raw) : "";
     if (!validGitCandidatePath(candidate)) {
       continue;
     }
@@ -3356,7 +3357,8 @@ async function runCli(args, deps = {}) {
             // working-to-idle transition still schedules the locked background refresh.
             sameFrameRefreshBudgetMs: Math.min(180, deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
-            cwd,
+            cwd: cwd ?? "",
+            // never fall back to the daemon's own directory
             searchPath
           });
           return rendered;
@@ -3371,8 +3373,6 @@ async function runCli(args, deps = {}) {
       process.on("SIGHUP", ignoreHangup);
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
-      process.on("SIGHUP", () => {
-      });
       try {
         await handle.closed;
       } finally {

@@ -419,7 +419,11 @@ for (const shell of shells) {
 IFS= read -r line || :
 printf 'direct|%s\\n' "$line"
 `);
-    const child = spawn(shell, [hook], { env: { HOME: box.home, PATH: box.bin, AGY_HUD_DAEMON: "1" } });
+    // macOS temporary paths are too long for a socket, and then the hook leaves stdin to node.
+    const cache = fs.mkdtempSync("/tmp/ah-");
+    const child = spawn(shell, [hook], {
+      env: { HOME: box.home, XDG_CACHE_HOME: cache, PATH: box.bin + ":/usr/bin:/bin", AGY_HUD_DAEMON: "1" }
+    });
     const guard = setTimeout(() => child.kill("SIGKILL"), 10_000);
     let stdout = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
@@ -427,6 +431,7 @@ printf 'direct|%s\\n' "$line"
     const code = await new Promise((resolve) => child.on("close", resolve));
     clearTimeout(guard);
     child.stdin.destroy();
+    fs.rmSync(cache, { recursive: true, force: true });
     assert.equal(code, 0);
     assert.equal(stdout, 'direct|{"a":1}\n');
   });

@@ -255,7 +255,8 @@ function gitBranchFromPayload(payload: Payload, cwd?: string): string {
   for (const raw of paths) {
     // The resident renderer keeps the directory it was started in, so a relative path has to be
     // resolved against the directory of the session that sent it.
-    const candidate = cwd && typeof raw === "string" && raw.trim() !== "" ? path.resolve(cwd, raw) : raw;
+    const relative = cwd !== undefined && typeof raw === "string" && raw.trim() !== "" && !path.isAbsolute(raw.trim());
+    const candidate = !relative ? raw : cwd ? path.resolve(cwd, raw) : "";
     if (!validGitCandidatePath(candidate)) {
       continue;
     }
@@ -511,7 +512,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
             // working-to-idle transition still schedules the locked background refresh.
             sameFrameRefreshBudgetMs: Math.min(180, deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
-            cwd,
+            cwd: cwd ?? "", // never fall back to the daemon's own directory
             searchPath
           });
           return rendered;
@@ -519,11 +520,10 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
       });
       if (handle === null) return 0;
       const onSignal = () => { void handle.close(); };
-      const ignoreHangup = () => {};
+      const ignoreHangup = () => {}; // shared by other sessions: outlive the terminal that started it
       process.on("SIGHUP", ignoreHangup);
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
-      process.on("SIGHUP", () => {}); // shared by other sessions: outlive the terminal that started it
       try {
         await handle.closed;
       } finally {
