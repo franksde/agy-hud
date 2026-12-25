@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { writeFakeExecutable } from "./fakeExecutable";
 
 const root = path.join(__dirname, "..", "..");
@@ -471,6 +471,26 @@ printf '%s\\n' "$line"
     assert.equal(result.stderr, "");
     assert.equal(result.stdout, 'fallback|{"model":{"display_name":"Test"}}\n');
     assert.equal(fs.readFileSync(daemonLog, "utf8").trim(), expectedSock);
+  });
+
+  test(`status-line.sh (${path.basename(shell)}) with AGY_HUD_DAEMON=1 does not wait for stdin to close`, { skip: process.platform === "win32" }, async () => {
+    const box = sandbox();
+    writeFakeExecutable(box.bin, "curl", "exit 7");
+    writeFakeExecutable(box.bin, "node", `
+[ "$2" = statusline ] || exit 0
+IFS= read -r line || :
+printf 'direct|%s\\n' "$line"
+`);
+    const child = spawn(shell, [hook], { env: { HOME: box.home, PATH: box.bin, AGY_HUD_DAEMON: "1" } });
+    const guard = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stdin.write('{"a":1}'); // no newline, and stdin stays open
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    clearTimeout(guard);
+    child.stdin.destroy();
+    assert.equal(code, 0);
+    assert.equal(stdout, 'direct|{"a":1}\n');
   });
 
   test(`status-line.sh (${path.basename(shell)}) with AGY_HUD_DAEMON=1 bypasses daemon for per-session env overrides`, { skip: process.platform === "win32" }, async () => {

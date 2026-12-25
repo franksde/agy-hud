@@ -482,7 +482,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
             stderr: () => {},
             sameFrameRefreshBudgetMs: deps.sameFrameRefreshBudgetMs ?? Math.min(800, sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
-            cwd
+            cwd: cwd ?? "" // never fall back to the daemon's own directory
           });
           return rendered;
         }
@@ -491,6 +491,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
       const onSignal = () => { void handle.close(); };
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
+      process.on("SIGHUP", () => {}); // shared by other sessions: outlive the terminal that started it
       try {
         await handle.closed;
       } finally {

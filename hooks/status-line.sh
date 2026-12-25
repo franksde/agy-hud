@@ -198,13 +198,17 @@ if [ "${AGY_HUD_DAEMON:-}" = 1 ] && [ -z "${AGY_HUD_TITLE:-}${AGY_HUD_GIT_BRANCH
       *) DM_DEFAULT_SOCK="${HOME:-}/.cache/agy-hud/statusline.sock" ;;
     esac
     DM_SOCK=${AGY_HUD_DAEMON_SOCKET:-$DM_DEFAULT_SOCK}
-    DM_PAYLOAD=
-    DM_LINE=
-    while IFS= read -r DM_LINE; do
-      DM_PAYLOAD="${DM_PAYLOAD}${DM_LINE}
-"
-    done
-    [ -n "$DM_LINE" ] && DM_PAYLOAD="${DM_PAYLOAD}${DM_LINE}"
+    # The CLI can hold stdin open (antigravity-cli#698), so stop reading after 1 s.
+    exec 3<&0
+    DM_PAYLOAD=$(
+      exec 2>/dev/null
+      /bin/cat <&3 &
+      DM_CAT=$!
+      { /bin/sleep 1; kill "$DM_CAT"; } >/dev/null &
+      wait "$DM_CAT" || :
+      kill $! || :
+    )
+    exec 3<&-
 
     dm_query() {
       printf '%s' "$DM_PAYLOAD" | "$DM_CURL" -q -sf --max-time 2 \

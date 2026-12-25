@@ -3232,7 +3232,8 @@ async function runCli(args, deps = {}) {
             },
             sameFrameRefreshBudgetMs: deps.sameFrameRefreshBudgetMs ?? Math.min(800, sameFrameRefreshBudgetMs),
             stdinTimeoutMs: deps.stdinTimeoutMs ?? 500,
-            cwd
+            cwd: cwd ?? ""
+            // never fall back to the daemon's own directory
           });
           return rendered;
         }
@@ -3243,6 +3244,8 @@ async function runCli(args, deps = {}) {
       };
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
+      process.on("SIGHUP", () => {
+      });
       try {
         await handle.closed;
       } finally {
