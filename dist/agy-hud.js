@@ -331,7 +331,7 @@ function daemonDirectory(env = process.env) {
   const base = env.XDG_CACHE_HOME && import_node_path.default.isAbsolute(env.XDG_CACHE_HOME) ? env.XDG_CACHE_HOME : import_node_path.default.join(env.HOME ?? "", ".cache");
   return import_node_path.default.join(base, "agy-hud", "d");
 }
-function control(socketPath, action) {
+function control(socketPath, action, onRefused) {
   return new Promise((resolve) => {
     const req = import_node_http.default.request({
       socketPath,
@@ -345,7 +345,10 @@ function control(socketPath, action) {
       req.destroy();
       resolve(ok);
     }
-    req.once("error", () => finish(false));
+    req.once("error", (error) => {
+      if (error.code === "ECONNREFUSED") onRefused?.();
+      finish(false);
+    });
     req.once("response", (res) => {
       let body = "";
       res.on("data", (chunk) => {
@@ -372,7 +375,12 @@ async function stopDaemons() {
   const results = await Promise.all(sockets.map(async (file) => {
     const info = import_node_fs2.default.lstatSync(file, { throwIfNoEntry: false });
     if (!info?.isSocket() || info.uid !== process.getuid?.()) return true;
-    return await control(file, "health") && await control(file, "stop");
+    let stale = false;
+    if (await control(file, "health", () => {
+      stale = true;
+    })) return control(file, "stop");
+    if (stale) for (const leftover of [file, file + ".key"]) import_node_fs2.default.rmSync(leftover, { force: true });
+    return stale;
   }));
   if (results.includes(false)) throw new Error("Some daemon sockets did not respond");
 }

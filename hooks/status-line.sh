@@ -264,12 +264,11 @@ dm_start() {
     [ "$dm_age" -lt 0 ] || [ "$dm_age" -ge 60 ] || return 1
     rmdir "$dm_lock" 2>/dev/null && mkdir "$dm_lock" 2>/dev/null || return 1
   fi
-  export AGY_HUD_DAEMON_SOCKET="$DM_SOCK" AGY_HUD_DAEMON_KEY="$dm_key"
   if command -v setsid >/dev/null 2>&1; then
-    setsid node "$ROOT_DIR/dist/agy-hud.js" daemon 3<&- </dev/null >/dev/null 2>&1 &
+    AGY_HUD_DAEMON_SOCKET=$DM_SOCK AGY_HUD_DAEMON_KEY=$dm_key setsid node "$ROOT_DIR/dist/agy-hud.js" daemon 3<&- </dev/null >/dev/null 2>&1 &
   else
     # macOS /bin/sh supports job control without a tty. dash alone does not.
-    /bin/sh -c 'trap "" HUP; set -m; node "$1" daemon &' sh "$ROOT_DIR/dist/agy-hud.js" 3<&- </dev/null >/dev/null 2>&1
+    AGY_HUD_DAEMON_SOCKET=$DM_SOCK AGY_HUD_DAEMON_KEY=$dm_key /bin/sh -c 'trap "" HUP; set -m; node "$1" daemon &' sh "$ROOT_DIR/dist/agy-hud.js" 3<&- </dev/null >/dev/null 2>&1
   fi
   while [ "$dm_expired" = 0 ]; do
     if [ -S "$DM_SOCK" ] && [ ! -d "$dm_lock" ]; then

@@ -255,7 +255,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 
 ### Node 启动慢导致状态栏被 `signal: killed` 终止（macOS / Linux）
 
-若终端实时扫描导致每次重绘启动 Node 耗时数秒，可[切换到 Bun](#选择运行时)，或在 macOS/Linux 的 Node hook 中开启常驻模式。需要支持 Unix socket 的 curl 和常用 shell 工具。可运行 `doctor` 检查缺少的命令。
+若终端实时扫描导致每次重绘启动 Node 耗时数秒，可[切换到 Bun](#选择运行时)，或在 macOS/Linux 的 Node hook 中开启常驻模式。需要支持 Unix socket 的 curl 和常用 shell 工具。运行 `AGY_HUD_DAEMON=1 node <插件根目录>/dist/agy-hud.js doctor` 可列出缺少的命令。
 
 ```text
 /statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
@@ -296,7 +296,7 @@ GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,�
 
 ### doctor JSON 字段参考
 
-`doctor --json` 会输出 `version`、`homedir`、`nodeVersion`、`nodeOk`、`platform`、`statuslineCommand`、`statuslineEnabled`、`statuslineWired`、`configPath`、`suggestedConfigPath`、`userConfigPath`、`configInPluginDir`、`showIcons`、`terminal`、`remoteSession`、`nerdFont`、`nerdFontMatches`、`installedPlugin`(`{ version, path, enabled }`)、`installedPluginStatus` 和 `statuslineRunsInstalled`。用 Bun 运行时，还会输出 `bunVersion`。
+`doctor --json` 会输出 `version`、`homedir`、`nodeVersion`、`nodeOk`、`platform`、`statuslineCommand`、`statuslineEnabled`、`statuslineWired`、`configPath`、`suggestedConfigPath`、`userConfigPath`、`configInPluginDir`、`showIcons`、`terminal`、`remoteSession`、`nerdFont`、`nerdFontMatches`、`installedPlugin`(`{ version, path, enabled }`)、`installedPluginStatus` 和 `statuslineRunsInstalled`。用 Bun 运行时，还会输出 `bunVersion`。环境变量或状态栏命令里有 `AGY_HUD_DAEMON=1` 时，还会输出 `daemonMissing`。
 
 | 字段 / 取值 | 处理方式 |
 | --- | --- |
@@ -307,6 +307,7 @@ GitHub release 发布的是单一平台无关插件归档包 `agy-hud.tar.gz`,�
 | `showIcons` | 确认当前生效的图标开关。 |
 | `configInPluginDir: true` | CLI 1.1.28+ 重跑 `agy plugin install` 时会删除插件目录里的配置。征得用户同意后合并迁至 `userConfigPath`,再删掉插件目录副本,免得它继续压住新配置。 |
 | `statuslineRunsInstalled: false` | 状态栏当前运行的不是 `installedPlugin.path` 里的副本。用 `installedPlugin.path` 和选定的运行时重新接线。取值为 `null` 表示未接线,或者 `installedPluginStatus` 不是 `found`(CLI 1.3.4 之前为 `unknown`)。 |
+| `daemonMissing` | 常驻模式需要、但 `PATH` 里没有的命令。列表非空时，hook 每次重绘都直接运行 Node。 |
 | `nerdFont` | 只是提示,不能作为判据。不要仅凭这一字段关闭图标或建议安装字体,以用户答复或普通 `doctor` 的探针为准。 |
 
 ### 配额缓存

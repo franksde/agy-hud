@@ -255,7 +255,7 @@ Output of `agy-hud` with `exit 0` means the hook found Node. Output of `agy-hud:
 
 ### Status line killed with `signal: killed` on slow Node startups (macOS / Linux)
 
-If endpoint scanning makes starting Node take seconds per redraw, you can [switch to Bun](#choose-a-runtime) or enable the resident renderer in the macOS/Linux Node hook. It needs curl with Unix sockets and standard shell utilities. Run `doctor` to check for missing commands.
+If endpoint scanning makes starting Node take seconds per redraw, you can [switch to Bun](#choose-a-runtime) or enable the resident renderer in the macOS/Linux Node hook. It needs curl with Unix sockets and standard shell utilities. `AGY_HUD_DAEMON=1 node <plugin-root>/dist/agy-hud.js doctor` lists the ones you are missing.
 
 ```text
 /statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
@@ -296,7 +296,7 @@ GitHub releases publish a single platform-independent plugin archive, `agy-hud.t
 
 ### Doctor JSON reference
 
-`doctor --json` outputs `version`, `homedir`, `nodeVersion`, `nodeOk`, `platform`, `statuslineCommand`, `statuslineEnabled`, `statuslineWired`, `configPath`, `suggestedConfigPath`, `userConfigPath`, `configInPluginDir`, `showIcons`, `terminal`, `remoteSession`, `nerdFont`, `nerdFontMatches`, `installedPlugin` (`{ version, path, enabled }`), `installedPluginStatus`, and `statuslineRunsInstalled`. When run with Bun it also includes `bunVersion`.
+`doctor --json` outputs `version`, `homedir`, `nodeVersion`, `nodeOk`, `platform`, `statuslineCommand`, `statuslineEnabled`, `statuslineWired`, `configPath`, `suggestedConfigPath`, `userConfigPath`, `configInPluginDir`, `showIcons`, `terminal`, `remoteSession`, `nerdFont`, `nerdFontMatches`, `installedPlugin` (`{ version, path, enabled }`), `installedPluginStatus`, and `statuslineRunsInstalled`. When run with Bun it also includes `bunVersion`. With `AGY_HUD_DAEMON=1` in its environment or in the status-line command it also includes `daemonMissing`.
 
 | Field / value | Action |
 | --- | --- |
@@ -307,6 +307,7 @@ GitHub releases publish a single platform-independent plugin archive, `agy-hud.t
 | `showIcons` | Confirms the active icon setting. |
 | `configInPluginDir: true` | CLI 1.1.28+ deletes configs inside the plugin directory during `agy plugin install`. Ask to merge the file into `userConfigPath` and remove the plugin-directory copy so it stops shadowing. |
 | `statuslineRunsInstalled: false` | The status line runs a copy other than `installedPlugin.path`. Rewire using `installedPlugin.path` and the chosen runtime. A `null` value means the status line is unwired or `installedPluginStatus` is not `found` (it is `unknown` before CLI 1.3.4). |
+| `daemonMissing` | Commands the resident renderer needs and `PATH` lacks. If the list is not empty, the hook runs Node directly on every redraw. |
 | `nerdFont` | Hint only, never a decision. Do not disable icons or suggest installing fonts from this field alone; rely on the user's answer or plain `doctor`'s probe. |
 
 ### Quota cache

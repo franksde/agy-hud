@@ -331,6 +331,9 @@ if (process.argv[2] === "quota") {
         assert.match((await box.run()).output, /Fixture/);
         assert.doesNotMatch((await box.run(payload, { AGY_HUD_CONFIG: file })).output, /Fixture/);
         assert.equal(box.sockets().length, 2);
+        // One of them dies the way a reboot leaves it: the socket stays and nothing listens.
+        process.kill(box.pids()[0], "SIGKILL");
+        await until(() => !alive(box.pids()[0]));
         const stop = spawnSync(process.execPath, [bundle, "daemon", "stop"], { env: box.env, timeout: 2000 });
         assert.equal(stop.status, 0, stop.stderr.toString());
         await until(() => !box.pids().some(alive));

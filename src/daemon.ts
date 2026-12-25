@@ -28,7 +28,7 @@ export function daemonDirectory(env: Record<string, string | undefined> = proces
   return path.join(base, "agy-hud", "d");
 }
 
-function control(socketPath: string, action: "health" | "stop"): Promise<boolean> {
+function control(socketPath: string, action: "health" | "stop", onRefused?: () => void): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.request({
       socketPath, method: action === "health" ? "GET" : "POST", path: "/" + action, agent: false
@@ -39,7 +39,10 @@ function control(socketPath: string, action: "health" | "stop"): Promise<boolean
       req.destroy();
       resolve(ok);
     }
-    req.once("error", () => finish(false));
+    req.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "ECONNREFUSED") onRefused?.();
+      finish(false);
+    });
     req.once("response", res => {
       let body = "";
       res.on("data", chunk => {
@@ -70,7 +73,11 @@ export async function stopDaemons(): Promise<void> {
   const results = await Promise.all(sockets.map(async file => {
     const info = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!info?.isSocket() || info.uid !== process.getuid?.()) return true;
-    return await control(file, "health") && await control(file, "stop");
+    // Nothing listens on a socket that a reboot or a hard kill left behind, so clear it away.
+    let stale = false;
+    if (await control(file, "health", () => { stale = true; })) return control(file, "stop");
+    if (stale) for (const leftover of [file, file + ".key"]) fs.rmSync(leftover, { force: true });
+    return stale;
   }));
   if (results.includes(false)) throw new Error("Some daemon sockets did not respond");
 }
