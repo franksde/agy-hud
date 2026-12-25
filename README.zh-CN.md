@@ -107,12 +107,13 @@ agy plugin install .\agy-hud
 
 ### 升级
 
-`agy plugin install` 不会更新 `statusLine.command`。先查出当前运行的 `<插件根目录>`（路径里的 `agy-hud` 目录），按上文下载并解压最新归档，再复制 bundle 和 Bun 配置：
+`agy plugin install` 不会更新 `statusLine.command`。先查出当前运行的 `<插件根目录>`（路径里的 `agy-hud` 目录），按上文下载并解压最新归档，再更新两个 hook、bundle 和 Bun 配置。保留 shell hook 的执行权限和 Windows hook 的 CRLF 换行。
 
 ```sh
 grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json
 cp agy-hud/dist/agy-hud.js <插件根目录>/dist/agy-hud.js
 cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
+cp -p agy-hud/hooks/status-line.sh agy-hud/hooks/status-line.cmd <插件根目录>/hooks/
 ```
 
 升级完成后，用当前运行时执行下文的 `version` 命令。切换运行时时，按[选择运行时](#选择运行时)重新接线。如果配置文件放在插件目录内,重装前请先把它迁到 `~/.config/agy-hud/config.json`(见[Git 分支与配置查找](#git-分支与配置查找))。
@@ -167,7 +168,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 - 渲染读取标准输入、本地配置与缓存、Git 元数据,开启 token 行时还会读取会话数据库。在显示模型的 Orchestrator 会话中，还会读取 `~/.gemini/antigravity-cli/settings.json`（只读普通文件，最多 256 KiB），只使用 `orchestrator.planner` 和 `orchestrator.executor`。每项只以模型家族的形式显示，且只接受纯模型名称、CLI ID 或 `gemini-api://…/models/<id>` URI（只取其中的 ID）。路径、邮箱、其他 URL 和控制字符一律忽略。
 - `agy-hud` 只直接请求本机 Antigravity loopback 服务。回退到 `/usage` 时,由官方 `agy` 进程使用你自己的登录态对外请求。`agy-hud` 不保存 loopback CSRF token,也不打印 token、cookie、原始探测响应或 `/usage` 错误文本。
 - 渲染器不会输出邮箱、session ID、transcript 路径、token、CSRF 值、cookie、密钥或完整工作区路径。会话 ID 默认不显示,只有打开 `show_conversation_id` 才会输出;打开后,终端截图和录屏里也会带上它。获取 git 分支时直接读取 `.git/HEAD`,不调用 `git`。
-- `PATH` 里找不到 `node` 时,`hooks/status-line.sh` 只读取版本管理器目录名、nvm alias 和 nodenv `version` 文件。未设置 `AGY_HUD_DAEMON=1` 时,它不写磁盘,也不启动该 Node 之外的程序。
+- 默认模式下，`PATH` 里找不到 `node` 时，`hooks/status-line.sh` 只读取版本管理器目录名、nvm alias 和 nodenv `version` 文件。它只启动找到的 Node，不写磁盘。
 - `doctor` 读取本地文件并运行 `agy plugin list --json`,在 Linux 上还会运行 `fc-list` 查找字体,不写文件也不外传数据。普通 `doctor` 会把家目录下的路径缩写为 `~/…`,其他绝对路径会保留。分享纯文本或 JSON 输出前都请检查其中的本机路径。
 - `show_tokens` 和 `show_token_speed` 通过 Bun 或支持只读 `node:sqlite` 的 Node，以只读方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`。CLI 开着数据库时，`-wal` 和 `-shm` 文件都在，SQLite 以普通只读方式打开，可能更新已有 `-shm` 共享索引的修改时间和字节，主库和 `-wal` 的内容保持不变。回合结束约 30 秒后 CLI 会关闭数据库，这时用 SQLite 的 `immutable=1` 打开，读取不会修改或创建文件。使用 Node 时，后一种情况需要 Node 22.15+、23.10+ 或 24+，更早的受支持 Node 版本会把这一行隐藏到下一轮。如果 CLI 恰好在检查之后、普通只读读取结束之前关库,SQLite 会留下这两个文件,直到 CLI 下次使用并关闭该数据库;数据不会丢。它们只解码 `gen_metadata` 中的 token 数、耗时和模型名，不读消息正文。`agy-hud` 不保存 token 数据。
 - 没有标题覆盖值时,`first_prompt` 和 `both` 会读取 `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` 的前 16 KB,以显示首条提问的开头。`auto` 只有在还没有标题时才读取 transcript 并显示首条提问。默认的 `title` 不会打开 transcript。`title set` 保存的摘要是明文,在 macOS 和 Linux 上只有你自己可读。
@@ -179,7 +180,7 @@ cp agy-hud/bunfig.toml <插件根目录>/bunfig.toml
 
 ```sh
 node <插件根目录>/dist/agy-hud.js statusline < statusline_payload.json  # 从 stdin 渲染 HUD
-node <插件根目录>/dist/agy-hud.js daemon                                # 可选 Unix Socket 常驻渲染守护进程（macOS / Linux）
+node <插件根目录>/dist/agy-hud.js daemon stop                           # 停止当前缓存目录内的常驻渲染进程（macOS / Linux）
 node <插件根目录>/dist/agy-hud.js quota refresh                         # 刷新本地配额缓存(不可达时非零退出)
 node <插件根目录>/dist/agy-hud.js title set [--id <id>] <文本>          # 设置会话的自定义摘要
 node <插件根目录>/dist/agy-hud.js title get [--id <id>]                 # 查看会话的自定义摘要
@@ -254,13 +255,15 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin <插件根目录>/hooks/status-line.sh < 
 
 ### Node 启动慢导致状态栏被 `signal: killed` 终止（macOS / Linux）
 
-若终端实时扫描导致每次重绘冷启动 Node 耗时 1–3 秒，可[切换到 Bun](#选择运行时)，或在 `hooks/status-line.sh` 中开启可选常驻模式（需支持 `--unix-socket` 的 `curl`）：
+若终端实时扫描导致每次重绘启动 Node 耗时数秒，可[切换到 Bun](#选择运行时)，或在 macOS/Linux 的 Node hook 中开启常驻模式。需要支持 Unix socket 的 curl、OpenSSL、`timeout`、`date +%s%N` 和常用 shell 工具。
 
 ```text
 /statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
 ```
 
-守护进程仅监听 `~/.cache/agy-hud/statusline.sock`（`0600`），空闲 30 分钟自动退出，插件升级后自动切换新版本（修改 `AGY_HUD_CONFIG` 等环境变量后，运行 `pkill -f 'agy-hud.js daemon'` 生效）；未设置 `AGY_HUD_DAEMON` 时保持默认行为不变。
+hook 等待约 1.5 秒（含读取输入），超时就直接运行 Node。慢启动可在后台完成，服务不可用期间每分钟最多尝试启动一次。工具缺失或 socket 路径过长时也会直接运行 Node。
+
+不同插件根目录和渲染环境各用一个私有 socket，保存在 `$XDG_CACHE_HOME/agy-hud/d`（默认 `~/.cache/agy-hud/d`）。常驻进程空闲 30 分钟或 bundle 变更后退出。运行 `node <插件根目录>/dist/agy-hud.js daemon stop` 可停止该缓存目录内所有能响应的常驻进程。下次重绘会重新启动，移除 `AGY_HUD_DAEMON=1` 即可禁用。
 
 ### HUD 不显示或仍显示旧版本
 

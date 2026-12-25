@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added opt-in `AGY_HUD_DAEMON=1` for the macOS/Linux Node hook on hosts with slow Node startup (#31). The hook reuses a local renderer, falls back to direct Node after about 1.5 seconds and limits failed launches to once per minute. Update both hooks when upgrading. Use `agy-hud daemon stop` to stop responsive renderers in the active cache.
+
 ## 0.1.25 — 2026-12-24
 
 - New `wide_layout` option, off by default, puts the optional token line on line 2 when the terminal is wide enough (#29, by @jiangwenhan). It joins the two only when both fit in full, with progress bars, quota labels, the Orchestrator role and the token detail. Otherwise the HUD keeps three lines. Near the width limit, changing numbers can switch the layout between two and three lines.

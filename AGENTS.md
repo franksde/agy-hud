@@ -343,6 +343,15 @@ that are easy to undo by accident:
   not-found branch can be reached on a machine that has a system node. It is not a user setting
   and stays out of the READMEs.
 
+## Resident renderer
+
+- Only the opt-in Unix hook may use external helpers. Bound stdin and all retries together.
+  Keep the payload for fallback even when the CLI leaves stdin open. Test sh and dash without a tty.
+- Keep the fingerprint in the hook and `daemonSocketPath` in sync. Check the socket even during
+  startup cooldown. A successful connect alone says nothing about a stopped server.
+- Bind a unique name before renaming. Node unlinks the original bind name on close. Check ownership
+  before removing the published socket. Stop renderers only over their private sockets.
+
 ## Bun
 
 Bun is an opt-in runtime for the same bundle, wired straight to `dist/agy-hud.js`; the hooks start Node

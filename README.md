@@ -107,12 +107,13 @@ Wire the HUD inside Antigravity CLI. On Windows, omit quotes and use 8.3 short p
 
 ### Upgrade
 
-`agy plugin install` does not update `statusLine.command`. Find the active `<plugin-root>` (the `agy-hud` directory in `statusLine.command`, not `hooks/` or `dist/`), download and extract the latest archive as above, and copy the bundle and Bun configuration:
+`agy plugin install` does not update `statusLine.command`. Find the active `<plugin-root>` (the `agy-hud` directory in `statusLine.command`), download and extract the latest archive as above, and update both hooks, the bundle and Bun configuration. Preserve the executable bit on the shell hook and the CRLF line endings on the Windows hook.
 
 ```sh
 grep -A2 '"statusLine"' ~/.gemini/antigravity-cli/settings.json
 cp agy-hud/dist/agy-hud.js <plugin-root>/dist/agy-hud.js
 cp agy-hud/bunfig.toml <plugin-root>/bunfig.toml
+cp -p agy-hud/hooks/status-line.sh agy-hud/hooks/status-line.cmd <plugin-root>/hooks/
 ```
 
 Verify with the `version` command for your current runtime. To switch runtimes, follow [Choose a runtime](#choose-a-runtime). If your config file lives inside the plugin directory, move it to `~/.config/agy-hud/config.json` before reinstalling (see [Git branch and config lookup](#git-branch-and-config-lookup)).
@@ -167,7 +168,7 @@ Background refreshes only fire when Antigravity CLI redraws the status line, nev
 - Rendering reads stdin, local config and cache files, local Git metadata, and the conversation database when the token line is enabled. In an Orchestrator session with the model shown, it also reads `~/.gemini/antigravity-cli/settings.json` (a regular file of at most 256 KiB) and uses only `orchestrator.planner` and `orchestrator.executor`. Each is shown only as a model family, and only when it is a plain model name, a CLI ID, or a `gemini-api://…/models/<id>` URI, of which only the ID is used. Paths, emails, other URLs and control characters are ignored.
 - `agy-hud` sends requests directly only to local Antigravity loopback services. For the `/usage` fallback, the official `agy` process makes the external request using your existing sign-in. `agy-hud` never stores loopback CSRF tokens or prints tokens, cookies, raw probe replies, or `/usage` error text.
 - The renderer never prints emails, session IDs, transcript paths, tokens, CSRF values, cookies, keys, or full workspace paths. It prints the conversation ID only when you turn on `show_conversation_id`, which is off by default. With it on, the ID also appears in screenshots and recordings of your terminal. Git branch detection reads `.git/HEAD` directly without running `git`.
-- When `node` is not on `PATH`, `hooks/status-line.sh` reads only version-manager directory names, nvm aliases, and the nodenv `version` file. Unless `AGY_HUD_DAEMON=1` is set, it writes nothing and launches only that Node binary.
+- In default mode, when `node` is missing from `PATH`, `hooks/status-line.sh` reads only version-manager directory names, nvm aliases, and the nodenv `version` file. It writes nothing and launches only that Node binary.
 - `doctor` reads local files and runs `agy plugin list --json` and, on Linux, `fc-list` for font discovery. It writes and sends nothing. Plain `doctor` abbreviates paths under your home directory to `~/…`. Other absolute paths are retained. Check both plain and JSON output for local paths before sharing.
 - `show_tokens` and `show_token_speed` open `~/.gemini/antigravity-cli/conversations/<id>.db` read-only, using Bun or a Node version that honors read-only `node:sqlite`. While the CLI has the database open, its `-wal` and `-shm` files exist and a plain read-only open is used. SQLite may update the existing `-shm` shared index, including its modification time and bytes, while leaving the database and `-wal` contents unchanged. Once the CLI closes the database, about 30 seconds after a turn, SQLite opens it with `immutable=1` without changing or creating files. On Node that needs 22.15+, 23.10+ or 24+, and older supported Node versions hide the line until the next turn. If the CLI closes the database in the instant between that check and the end of a plain read, SQLite leaves the two files in place, until the CLI next uses and closes that database; no data is lost. They decode only token counts, timings and the model's name in `gen_metadata`, and never read message content. `agy-hud` saves no token data.
 - When no title override is set, `first_prompt` and `both` can show the start of your first prompt by reading the first 16 KB of `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`. With `auto`, the HUD reads the transcript and shows the first prompt only when there is no title. The default `title` leaves the transcript unopened. Summaries saved with `title set` are stored as plain text, readable only by you on macOS and Linux.
@@ -179,7 +180,7 @@ Installing the plugin does not add `agy-hud` to `PATH`. Run the bundle with your
 
 ```sh
 node <plugin-root>/dist/agy-hud.js statusline < statusline_payload.json  # render HUD from stdin
-node <plugin-root>/dist/agy-hud.js daemon                                # opt-in Unix-socket renderer daemon (macOS / Linux)
+node <plugin-root>/dist/agy-hud.js daemon stop                           # stop resident renderers in this cache (macOS / Linux)
 node <plugin-root>/dist/agy-hud.js quota refresh                         # refresh local quota cache (non-zero if unreachable)
 node <plugin-root>/dist/agy-hud.js title set [--id <id>] <text>          # set this conversation's summary
 node <plugin-root>/dist/agy-hud.js title get [--id <id>]                 # print the custom summary
@@ -254,13 +255,15 @@ Output of `agy-hud` with `exit 0` means the hook found Node. Output of `agy-hud:
 
 ### Status line killed with `signal: killed` on slow Node startups (macOS / Linux)
 
-If endpoint scanning makes cold-starting Node take 1–3 s per redraw, either [switch to Bun](#choose-a-runtime) or enable the opt-in resident daemon in `hooks/status-line.sh` (requires `curl --unix-socket`):
+If endpoint scanning makes starting Node take seconds per redraw, you can [switch to Bun](#choose-a-runtime) or enable the resident renderer in the macOS/Linux Node hook. It needs curl with Unix sockets, OpenSSL, `timeout`, `date +%s%N` and standard shell utilities.
 
 ```text
 /statusline AGY_HUD_DAEMON=1 ~/.gemini/config/plugins/agy-hud/hooks/status-line.sh
 ```
 
-The daemon listens only on `~/.cache/agy-hud/statusline.sock` (`0600`), exits after 30 min idle, and restarts automatically after plugin upgrades (after changing env vars like `AGY_HUD_CONFIG`, run `pkill -f 'agy-hud.js daemon'`). Leaving `AGY_HUD_DAEMON` unset preserves the default behavior.
+The hook gives the daemon about 1.5 seconds including input, then runs Node directly. A slow start can finish in the background. Further starts are limited to one per minute while it is unavailable. Missing tools or an overly long socket path also select direct Node.
+
+Each plugin root and rendering environment gets a private socket in `$XDG_CACHE_HOME/agy-hud/d` (default `~/.cache/agy-hud/d`). A renderer exits after 30 minutes idle or a bundle change. Run `node <plugin-root>/dist/agy-hud.js daemon stop` to stop all responsive renderers in that cache. The next enabled redraw starts one again. Remove `AGY_HUD_DAEMON=1` to disable it.
 
 ### HUD does not appear or still shows the old version
 
